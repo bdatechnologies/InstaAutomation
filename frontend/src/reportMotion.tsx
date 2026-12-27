@@ -37,9 +37,18 @@ function whenSeen(el: Element, start: () => void): () => void {
 }
 
 /** A number that counts to its value. `format` gets the number on the way, and the value itself. */
-export function Rolling({ value, format = (v) => String(Math.round(v)) }: { value: number; format?: (v: number, to: number) => string }) {
+export function Rolling({
+  value,
+  format = (v) => String(Math.round(v)),
+  instant = false,
+}: {
+  value: number;
+  format?: (v: number, to: number) => string;
+  /** Start at `value` on mount (e.g. returning via a zoom transition) without rolling up from 0. */
+  instant?: boolean;
+}) {
   const ref = useRef<HTMLSpanElement>(null);
-  const shown = useRef(0);
+  const shown = useRef(instant ? value : 0);
   const latest = useRef(format);
   latest.current = format;
 

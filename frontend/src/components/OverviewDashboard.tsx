@@ -230,6 +230,7 @@ export function OverviewDashboard({
                 <div className="text-[22px] md:text-3xl font-semibold tracking-[-0.035em] tabular-nums leading-none text-white mt-1.5 md:mt-2.5">
                   <Rolling
                     value={stat.value}
+                    instant={Boolean(was)}
                     format={(v, to) =>
                       stat.percent ? `${v === to ? to : v.toFixed(Number.isInteger(to) ? 0 : 1)}%` : String(Math.round(v))
                     }

@@ -264,8 +264,15 @@ interface ThreadItem {
   profile_pic_url?: string | null;
 }
 
+interface ReplyToPreview {
+  id: number;
+  role: string;
+  preview: string;
+}
+
 interface MessageItem {
   id: number;
+  mid?: string | null;
   role: string;
   text: string;
   created_at_ms: number;
@@ -277,6 +284,8 @@ interface MessageItem {
   /** From a chat that was merged into this one. */
   merged_from?: string | null;
   agent?: { name: string; initials: string; avatar_url?: string | null } | null;
+  /** Quoted message this message replies to. */
+  reply_to?: ReplyToPreview | null;
   /** Still on its way (or not sent): not saved on the server yet. */
   outgoing?: OutgoingReply;
 }
@@ -345,6 +354,14 @@ interface PinnedMessage {
   pinned_by?: string;
 }
 
+interface StarredMessage {
+  message_id: number;
+  role: string;
+  preview: string;
+  starred_at_ms: number;
+  starred_by?: string;
+}
+
 interface LeadDetails {
   subscriber_id: string;
   priority?: boolean;
@@ -390,6 +407,7 @@ interface LeadDetails {
     closed_at?: number | null;
   } | null;
   pinned_messages?: PinnedMessage[];
+  starred_messages?: StarredMessage[];
   created_at_ms?: number | null;
   closed_at?: number | null;
   ended_by_visitor?: boolean;
@@ -933,10 +951,29 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const [pinBusy, setPinBusy] = useState(false);
   const [pinNotice, setPinNotice] = useState<string | null>(null);
   const [pinHighlightId, setPinHighlightId] = useState<number | null>(null);
+  // Starred messages, quote/reply, copy feedback, create-ticket-from-message, unread divider, jump-to-date.
+  const [starBusy, setStarBusy] = useState(false);
+  const [replyTo, setReplyTo] = useState<ReplyToPreview | null>(null);
+  const [copiedMsgId, setCopiedMsgId] = useState<number | null>(null);
+  const [ticketFromMsg, setTicketFromMsg] = useState<{ id: number; subject: string } | null>(null);
+  const [ticketCreating, setTicketCreating] = useState(false);
+  const [ticketError, setTicketError] = useState<string | null>(null);
+  const [ticketVersion, setTicketVersion] = useState(0);
+  const [unreadDividerMs, setUnreadDividerMs] = useState<number | null>(null);
+  const unreadCapturedForRef = useRef<string | null>(null);
+  const [jumpDate, setJumpDate] = useState('');
+  const [jumpDateBusy, setJumpDateBusy] = useState(false);
   useEffect(() => {
     setPinMenuMsgId(null);
     setPinIdx(0);
     setPinNotice(null);
+    setReplyTo(null);
+    setCopiedMsgId(null);
+    setTicketFromMsg(null);
+    setTicketError(null);
+    setJumpDate('');
+    setUnreadDividerMs(null);
+    unreadCapturedForRef.current = null;
   }, [activeSubId]);
   useEffect(() => {
     if (!pinNotice) return;
@@ -1004,20 +1041,171 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       setPinBusy(false);
     }
   };
-  const jumpToPin = (msgId: number) => {
+  const highlightAndScroll = (msgId: number) => {
     const el = messagesBoxRef.current?.querySelector<HTMLElement>(`[data-chat-msg-id="${msgId}"]`);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      setPinHighlightId(msgId);
-      window.setTimeout(() => setPinHighlightId((cur) => (cur === msgId ? null : cur)), 1600);
-    } else {
-      setPinNotice('Scroll up to load older messages to view this pin.');
+    if (!el) return false;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setPinHighlightId(msgId);
+    window.setTimeout(() => setPinHighlightId((cur) => (cur === msgId ? null : cur)), 1700);
+    return true;
+  };
+  const jumpToMessage = async (msgId: number) => {
+    if (highlightAndScroll(msgId)) return;
+    if (!activeSubId) return;
+    const subId = activeSubId;
+    try {
+      const res = await api(`/api/inbox/threads/${subId}/around?message_id=${msgId}&limit=100`);
+      if (!res.ok) {
+        setPinNotice('Could not load that message.');
+        return;
+      }
+      const d = await res.json();
+      if (activeSubRef.current !== subId) return;
+      const aroundMsgs: MessageItem[] = Array.isArray(d?.messages) ? d.messages : [];
+      if (aroundMsgs.length === 0) {
+        setPinNotice('Message not found in this chat.');
+        return;
+      }
+      setMessages(aroundMsgs);
+      setHasOlder(Boolean(d?.has_more));
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          highlightAndScroll(d?.anchor_message_id ?? msgId);
+        });
+      });
+    } catch {
+      setPinNotice('Could not reach the server.');
+    }
+  };
+  const jumpToPin = (msgId: number) => {
+    void jumpToMessage(msgId);
+  };
+  const applyStars = (subId: string, stars: StarredMessage[]) => {
+    setLeadDetails((cur) => {
+      if (!cur || cur.subscriber_id !== subId) return cur;
+      const next = { ...cur, starred_messages: stars };
+      rememberLeadDetails(next);
+      return next;
+    });
+  };
+  const toggleStarMessage = async (msgId: number) => {
+    if (!activeSubId || starBusy) return;
+    const subId = activeSubId;
+    const already = (leadDetails?.starred_messages ?? []).some((s) => s.message_id === msgId);
+    setStarBusy(true);
+    try {
+      const res = already
+        ? await api(`/api/inbox/threads/${subId}/stars/${msgId}`, { method: 'DELETE' })
+        : await api(`/api/inbox/threads/${subId}/stars`, {
+            method: 'POST',
+            ...jsonBody({ message_id: msgId }),
+          });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setPinNotice(typeof data?.detail === 'string' ? data.detail : 'Could not update star.');
+        return;
+      }
+      applyStars(subId, Array.isArray(data?.starred_messages) ? data.starred_messages : []);
+    } catch {
+      setPinNotice('Could not reach the server.');
+    } finally {
+      setStarBusy(false);
+    }
+  };
+  const copyMessageText = async (m: MessageItem) => {
+    const text = (m.text || '').trim();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedMsgId(m.id);
+      window.setTimeout(() => setCopiedMsgId((cur) => (cur === m.id ? null : cur)), 1400);
+    } catch {
+      setPinNotice('Could not copy message.');
+    }
+  };
+  const startReplyTo = (m: MessageItem) => {
+    const preview = (m.text || '').trim().slice(0, 120) || (getMessageAttachments(m).length > 0 ? 'Attachment' : '');
+    setReplyTo({ id: m.id, role: m.role, preview });
+    setIsInternalNote(false);
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+  const openTicketFromMessage = (m: MessageItem) => {
+    const text = (m.text || '').trim().replace(/\s+/g, ' ').slice(0, 160);
+    setTicketError(null);
+    setTicketFromMsg({ id: m.id, subject: text || 'Support request' });
+  };
+  const submitTicketFromMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSubId || !ticketFromMsg || ticketCreating) return;
+    const subject = ticketFromMsg.subject.trim();
+    if (!subject) {
+      setTicketError('Please enter a ticket subject.');
+      return;
+    }
+    setTicketCreating(true);
+    setTicketError(null);
+    try {
+      const res = await api('/api/tickets', {
+        method: 'POST',
+        ...jsonBody({ subscriber_id: activeSubId, subject }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        setTicketError(typeof data?.detail === 'string' ? data.detail : 'Could not create ticket.');
+        return;
+      }
+      setTicketFromMsg(null);
+      setTicketVersion((v) => v + 1);
+      setPinNotice('Ticket created.');
+    } catch {
+      setTicketError('Could not reach the server.');
+    } finally {
+      setTicketCreating(false);
+    }
+  };
+  const jumpToDate = async (dateStr: string) => {
+    setJumpDate(dateStr);
+    if (!dateStr || !activeSubId || jumpDateBusy) return;
+    const [y, mo, d] = dateStr.split('-').map(Number);
+    if (!y || !mo || !d) return;
+    const tsMs = new Date(y, mo - 1, d, 12, 0, 0, 0).getTime();
+    const subId = activeSubId;
+    setJumpDateBusy(true);
+    try {
+      const res = await api(`/api/inbox/threads/${subId}/around?ts_ms=${tsMs}&limit=100`);
+      if (!res.ok) {
+        setPinNotice('Could not jump to that date.');
+        return;
+      }
+      const data = await res.json();
+      if (activeSubRef.current !== subId) return;
+      const aroundMsgs: MessageItem[] = Array.isArray(data?.messages) ? data.messages : [];
+      if (aroundMsgs.length === 0) {
+        setPinNotice('No messages found around that date.');
+        return;
+      }
+      setMessages(aroundMsgs);
+      setHasOlder(Boolean(data?.has_more));
+      const anchor = data?.anchor_message_id ?? aroundMsgs[0]?.id;
+      if (anchor != null) {
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            highlightAndScroll(anchor);
+          });
+        });
+      }
+    } catch {
+      setPinNotice('Could not reach the server.');
+    } finally {
+      setJumpDateBusy(false);
     }
   };
   const pinnedList = (leadDetails?.pinned_messages ?? []).filter(
     (p) => p.expires_at_ms === null || p.expires_at_ms > Date.now(),
   );
   const pinnedIds = new Set(pinnedList.map((p) => p.message_id));
+  const starredList = leadDetails?.starred_messages ?? [];
+  const starredIds = new Set(starredList.map((s) => s.message_id));
   // Bounded LRU cache (last 100 opened contacts) so switching chats keeps Details mounted and instant.
   const leadDetailsCacheRef = useRef(new Map<string, LeadDetails>());
   const rememberLeadDetails = (lead: LeadDetails | null) => {
@@ -1030,8 +1218,21 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       if (oldest !== undefined) cache.delete(oldest);
     }
   };
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  // Bounded LRU cache (last 30 opened chats) so switching between recent chats is instant.
+  const messagesCacheRef = useRef(new Map<string, { messages: MessageItem[]; hasMore: boolean }>());
+  const rememberMessages = (subId: string, msgs: MessageItem[], hasMore: boolean) => {
+    const cache = messagesCacheRef.current;
+    cache.delete(subId);
+    cache.set(subId, { messages: msgs, hasMore });
+    if (cache.size > 30) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  };
   useEffect(() => {
     leadDetailsCacheRef.current.clear();
+    messagesCacheRef.current.clear();
   }, [projectId]);
   const { fields: customFields } = useCustomFields(projectId);
   const chatFields = customFields.filter((f) => f.applies_to === 'chat');
@@ -1189,6 +1390,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const [currentUser, setCurrentUser] = useState<string | null>(null);
   type SectionKey =
     | 'activity'
+    | 'starred'
     | 'actions'
     | 'info'
     | 'tags'
@@ -1199,6 +1401,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const [openSections, setOpenSections] = useState<Record<SectionKey, boolean>>(() => {
     const defaults: Record<SectionKey, boolean> = {
       activity: true,
+      starred: true,
       actions: false,
       info: false,
       tags: false,
@@ -1471,9 +1674,19 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       setReplyText(draftsRef.current[subId] ?? '');
       setSuggestNote(null);
       setRewriteUndo(null);
-      // Never show the previous chat under the new one while it loads: a reply typed
-      // against that screen would go to this customer.
-      setMessages([]);
+      // Use cached messages for instant chat switching, or clear while showing a quiet loading state.
+      const cachedMsgs = messagesCacheRef.current.get(subId);
+      if (cachedMsgs) {
+        messagesCacheRef.current.delete(subId);
+        messagesCacheRef.current.set(subId, cachedMsgs);
+        setMessages(cachedMsgs.messages);
+        setHasOlder(cachedMsgs.hasMore);
+        setMessagesLoading(false);
+      } else {
+        setMessages([]);
+        setHasOlder(false);
+        setMessagesLoading(true);
+      }
       setScheduled([]);
       // Keep the Details card mounted (macOS Inspector style): use cached details or row preview immediately.
       const cached = leadDetailsCacheRef.current.get(subId);
@@ -1512,20 +1725,32 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     const seen = document.visibilityState === 'visible' ? '' : '&seen=false';
     // Reloading the same chat keeps the older messages already loaded on screen.
     const limit = activeSubId === subId ? Math.max(100, messages.length) : 100;
-    if (activeSubId !== subId) setHasOlder(false);
     const show = (d: any) => {
-      setHasOlder(Boolean(d.has_more));
+      const nextHasMore = Boolean(d.has_more);
+      setHasOlder(nextHasMore);
       const page: MessageItem[] = d.messages || [];
       const first = page[0];
       const reading = activeSubId === subId && first && latestRef.current && !latestRef.current.following();
       // Reading further up: the oldest ones don't drop out from under you when new ones come in.
-      setMessages((cur) =>
-        reading ? [...cur.filter((m) => m.id < first.id && m.created_at_ms <= first.created_at_ms), ...page] : page,
-      );
+      setMessages((cur) => {
+        const next = reading ? [...cur.filter((m) => m.id < first.id && m.created_at_ms <= first.created_at_ms), ...page] : page;
+        rememberMessages(subId, next, nextHasMore);
+        return next;
+      });
+      setMessagesLoading(false);
       setScheduled(d.scheduled || []);
       const nextLead: LeadDetails | null = d.lead || null;
       rememberLeadDetails(nextLead);
       setLeadDetails(nextLead);
+      if (unreadCapturedForRef.current !== subId) {
+        unreadCapturedForRef.current = subId;
+        const lastRead: number | null = typeof d.last_read_at_ms === 'number' ? d.last_read_at_ms : null;
+        if (lastRead !== null && page.some((m) => m.role === 'lead' && m.created_at_ms > lastRead)) {
+          setUnreadDividerMs(lastRead);
+        } else {
+          setUnreadDividerMs(null);
+        }
+      }
       if (d.current_user || d.lead?.current_user) {
         setCurrentUser(d.current_user || d.lead.current_user);
       }
@@ -1539,11 +1764,13 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     try {
       res = await api(`/api/inbox/threads/${subId}?limit=${limit}${seen}`);
     } catch {
+      if (activeSubRef.current === subId) setMessagesLoading(false);
       return; // offline: the live connection reloads it when it's back
     }
     // The agent moved to another chat while this one loaded: drop the stale answer.
     if (activeSubRef.current !== subId) return;
     if (res.status === 404) {
+      setMessagesLoading(false);
       setActiveSubId((cur) => (cur === subId ? null : cur));
       setMissingChat(true);
       return;
@@ -1552,6 +1779,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       const d = await res.json();
       loaded = true;
       show(d);
+    } else {
+      setMessagesLoading(false);
     }
   };
 
@@ -2184,8 +2413,13 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     const email = leadDetails?.channel === 'email';
     const macro = pendingMacro;
     const text = replyText.trim();
+    const quoted = replyTo;
+    const ccPayload = email && ccEdited ? ccList : undefined;
+    const bccPayload = email && bccList.length ? bccList : undefined;
     finishSend(activeSubId);
     setPendingMacro(null);
+    setReplyTo(null);
+    setUnreadDividerMs(null);
     setCcEdited(false);
     setCcInput('');
     setCcOpen(false);
@@ -2193,9 +2427,35 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     setBccInput('');
     setBccOpen(false);
     setEmailExpanded(false);
+    if (quoted) {
+      const subId = activeSubId;
+      void (async () => {
+        try {
+          const res = await api(`/api/inbox/threads/${subId}/reply`, {
+            method: 'POST',
+            ...jsonBody({
+              text,
+              reply_to_id: quoted.id,
+              ...(ccPayload ? { cc: ccPayload } : {}),
+              ...(bccPayload ? { bcc: bccPayload } : {}),
+            }),
+          });
+          if (!res.ok) {
+            const data = await res.json().catch(() => null);
+            setPinNotice(typeof data?.detail === 'string' ? data.detail : 'Could not send reply.');
+            return;
+          }
+          if (macro) await executeMacroActions(subId, macro);
+          else if (activeSubRef.current === subId) await openThreadRef.current(subId);
+        } catch {
+          setPinNotice('Could not reach the server.');
+        }
+      })();
+      return;
+    }
     queueReply(text, macro, {
-      cc: email && ccEdited ? ccList : undefined,
-      bcc: email && bccList.length ? bccList : undefined,
+      cc: ccPayload,
+      bcc: bccPayload,
     });
   };
 
@@ -3012,6 +3272,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     if (!res.ok) setSuggestNote(await refusal(res, "Couldn't delete this conversation."));
     if (res.ok) {
       leadDetailsCacheRef.current.delete(activeSubId);
+      messagesCacheRef.current.delete(activeSubId);
       cardsWillMove();
       setActiveSubId(null);
       setLeadDetails(null);
@@ -3044,7 +3305,10 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     setConfirmAction(null);
     if (lastError) setSuggestNote(lastError);
     if (deleted.length > 0) {
-      deleted.forEach((id) => leadDetailsCacheRef.current.delete(id));
+      deleted.forEach((id) => {
+        leadDetailsCacheRef.current.delete(id);
+        messagesCacheRef.current.delete(id);
+      });
       setSelectedSubs((cur) => cur.filter((id) => !deleted.includes(id)));
       if (activeSubId && deleted.includes(activeSubId)) {
         cardsWillMove();
@@ -3658,6 +3922,74 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         />
       )}
       <PageTour steps={INBOX_TOUR} open={tour.open} onClose={tour.close} />
+      {ticketFromMsg && (
+        <div
+          className="fixed inset-0 z-[90] flex items-center justify-center bg-black/55 backdrop-blur-sm p-4 apple-backdrop"
+          onClick={() => !ticketCreating && setTicketFromMsg(null)}
+        >
+          <form
+            onSubmit={submitTicketFromMessage}
+            onClick={(e) => e.stopPropagation()}
+            className="apple-enter w-full max-w-md rounded-2xl bg-[#16171b] border border-white/[0.1] shadow-2xl p-5 space-y-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="msg-ticket-title"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="w-7 h-7 rounded-lg bg-violet-500/15 border border-violet-400/20 flex items-center justify-center">
+                  <TicketGlyph className="w-4 h-4 text-violet-300" />
+                </span>
+                <h3 id="msg-ticket-title" className="text-[14.5px] font-semibold text-white">
+                  Create ticket
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={ticketCreating}
+                onClick={() => setTicketFromMsg(null)}
+                aria-label="Close"
+                className="w-7 h-7 rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/[0.08]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor="msg-ticket-subject" className="block text-[11.5px] font-medium text-zinc-400">
+                Subject
+              </label>
+              <textarea
+                id="msg-ticket-subject"
+                rows={3}
+                autoFocus
+                value={ticketFromMsg.subject}
+                onChange={(e) => setTicketFromMsg((cur) => (cur ? { ...cur, subject: e.target.value } : cur))}
+                placeholder="Describe the customer issue..."
+                className="w-full rounded-xl bg-[#1c1d22] border border-white/[0.1] px-3 py-2 text-[13px] text-white placeholder-zinc-500 resize-none focus:outline-none focus:border-violet-400/60"
+              />
+            </div>
+            {ticketError && <p className="text-[12px] text-rose-300">{ticketError}</p>}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={ticketCreating}
+                onClick={() => setTicketFromMsg(null)}
+                className="apple-press h-8 px-3.5 rounded-full text-[12.5px] font-medium text-zinc-300 hover:text-white bg-white/[0.06] hover:bg-white/[0.11] disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={ticketCreating || !ticketFromMsg.subject.trim()}
+                className="apple-press h-8 px-4 rounded-full text-[12.5px] font-medium text-white bg-violet-500 hover:bg-violet-400 disabled:opacity-50 inline-flex items-center gap-1.5"
+              >
+                {ticketCreating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Create ticket
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
       {/* Pane 1: Inbox Filter Sub-Sidebar (Desktop lg+) */}
       <div data-tour="inbox-filters" data-vt="folders" className={`hidden ${compactFolders ? '2xl:flex' : 'lg:flex'} w-52 shrink-0 bg-[#141416] border border-[#262629] rounded-xl flex-col p-1.5 mr-1.5 min-h-0 overflow-y-auto overscroll-contain no-scrollbar relative`} ref={filtersColRef}>
         {/* Thin overlay scrollbar: never takes width, so folding groups doesn't squeeze the column. */}
@@ -5256,6 +5588,19 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                     {chatMatchIds.length > 0 ? `${Math.min(chatSearchIdx, chatMatchIds.length - 1) + 1} / ${chatMatchIds.length}` : 'No matches'}
                   </span>
                 )}
+                <div className="flex items-center gap-1 shrink-0 pl-2 border-l border-white/[0.08]">
+                  <CalendarClock className="w-3.5 h-3.5 text-zinc-500 shrink-0 hidden sm:block" />
+                  <input
+                    type="date"
+                    value={jumpDate}
+                    disabled={jumpDateBusy}
+                    onChange={(e) => void jumpToDate(e.target.value)}
+                    aria-label="Jump to date"
+                    title="Jump to date in chat"
+                    className="h-6 bg-white/[0.05] hover:bg-white/[0.08] border border-white/[0.08] rounded-md px-1.5 text-[11px] text-zinc-200 focus:outline-none focus:border-sky-400/60 disabled:opacity-50 [color-scheme:dark]"
+                  />
+                  {jumpDateBusy && <Loader2 className="w-3 h-3 animate-spin text-zinc-400 shrink-0" />}
+                </div>
                 <div className="flex items-center gap-0.5 shrink-0">
                   <button
                     type="button"
@@ -5456,6 +5801,13 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                   ].sort((a, b) => a.created_at_ms - b.created_at_ms);
 
                   if (timelineItems.length === 0) {
+                    if (messagesLoading) {
+                      return (
+                        <div className="py-16 flex items-center justify-center">
+                          <Loader2 className="w-4 h-4 animate-spin text-zinc-500" aria-label="Loading messages" />
+                        </div>
+                      );
+                    }
                     return (
                       <div className="py-16 text-center text-xs text-zinc-500">
                         No messages in this conversation yet.
@@ -5638,8 +5990,24 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
 
                     const prevMerged = prev?.kind === 'message' ? prev.message.merged_from || null : null;
                     const mergedStart = (m.merged_from || null) !== prevMerged;
+                    const showUnreadDivider =
+                      unreadDividerMs !== null &&
+                      m.role === 'lead' &&
+                      m.created_at_ms > unreadDividerMs &&
+                      !timelineItems
+                        .slice(0, idx)
+                        .some((t) => t.kind === 'message' && t.message.role === 'lead' && t.message.created_at_ms > unreadDividerMs);
                     return (
                       <div key={item.key} data-item={item.key} className={`space-y-4 ${cont && !mergedStart ? '-mt-3' : ''}`}>
+                        {showUnreadDivider && (
+                          <div className="flex items-center gap-3 py-1" role="separator" aria-label="New messages">
+                            <div className="h-px flex-1 bg-rose-400/35" />
+                            <span className="px-2.5 py-0.5 rounded-full bg-rose-500/15 text-[10.5px] font-semibold tracking-[0.01em] text-rose-300">
+                              New messages
+                            </span>
+                            <div className="h-px flex-1 bg-rose-400/35" />
+                          </div>
+                        )}
                         {mergedStart && (
                           <div className="flex items-center gap-3 py-1">
                             <div className="h-px flex-1 bg-violet-400/20" />
@@ -5708,6 +6076,29 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                                     }`
                               }
                             >
+                              {m.reply_to && (
+                                <button
+                                  type="button"
+                                  onClick={() => void jumpToMessage(m.reply_to!.id)}
+                                  title="Jump to quoted message"
+                                  className={`mb-1.5 w-full text-left rounded-xl px-2.5 py-1.5 border-l-2 transition-colors ${
+                                    isLead
+                                      ? 'bg-black/20 border-sky-400/80 hover:bg-black/30'
+                                      : 'bg-black/15 border-white/60 hover:bg-black/25'
+                                  }`}
+                                >
+                                  <span className={`block text-[10px] font-semibold leading-tight ${isLead ? 'text-sky-300' : 'text-white/90'}`}>
+                                    {m.reply_to.role === 'lead'
+                                      ? leadDetails?.first_name || leadDetails?.username || 'Customer'
+                                      : m.reply_to.role === 'bot' || m.reply_to.role === 'assistant'
+                                        ? 'Bot'
+                                        : 'Team'}
+                                  </span>
+                                  <span className={`block text-[11.5px] leading-snug truncate ${isLead ? 'text-zinc-300' : 'text-white/80'}`}>
+                                    {m.reply_to.preview || 'Message'}
+                                  </span>
+                                </button>
+                              )}
                               {mediaOnly ? null : isLead ? (
                                 <span className="whitespace-pre-wrap">
                                   {chatSearchOpen && chatSearchQuery.trim() ? (
@@ -5917,41 +6308,90 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                           {!m.outgoing && m.id > 0 && (
                             <div
                               onMouseDown={(e) => e.stopPropagation()}
-                              className={`relative shrink-0 self-center ${hasNext ? '' : 'mb-4'} transition-opacity ${
-                                pinMenuMsgId === m.id || pinnedIds.has(m.id)
+                              className={`relative shrink-0 self-center ${hasNext ? '' : 'mb-4'} transition-opacity duration-150 ${
+                                pinMenuMsgId === m.id
                                   ? 'opacity-100'
                                   : 'opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100'
                               } ${isLead ? 'order-last -ml-1' : '-order-1 -mr-1'}`}
                             >
-                              <button
-                                type="button"
-                                aria-label={pinnedIds.has(m.id) ? 'Unpin message' : 'Pin message'}
-                                title={pinnedIds.has(m.id) ? 'Unpin' : 'Pin message'}
-                                disabled={pinBusy}
-                                onClick={(e) => {
-                                  if (pinnedIds.has(m.id)) {
-                                    void unpinMessage(m.id);
-                                    return;
-                                  }
-                                  if (pinMenuMsgId === m.id) {
-                                    setPinMenuMsgId(null);
-                                    return;
-                                  }
-                                  const boxRect = messagesBoxRef.current?.getBoundingClientRect();
-                                  const btnRect = e.currentTarget.getBoundingClientRect();
-                                  setPinMenuAlign(boxRect && btnRect.left - boxRect.left > boxRect.width / 2 ? 'right' : 'left');
-                                  setPinMenuMsgId(m.id);
-                                }}
-                                className={`apple-press w-7 h-7 rounded-full flex items-center justify-center transition-colors ${
-                                  pinnedIds.has(m.id)
-                                    ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
-                                    : pinMenuMsgId === m.id
-                                      ? 'bg-white/[0.1] text-white'
-                                      : 'text-zinc-500 hover:text-zinc-100 hover:bg-white/[0.08]'
-                                }`}
-                              >
-                                <Pin className="w-3.5 h-3.5" />
-                              </button>
+                              <div className="msg-action-pill flex items-center gap-0.5 px-1 py-0.5 rounded-full bg-[#1a1b1f]/95 backdrop-blur-xl border border-white/[0.09] shadow-lg">
+                                <button
+                                  type="button"
+                                  aria-label="Reply to message"
+                                  title="Reply"
+                                  onClick={() => startReplyTo(m)}
+                                  className="apple-press w-6 h-6 rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/[0.09] transition-colors"
+                                >
+                                  <MessageCircleReply className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={starredIds.has(m.id) ? 'Unstar message' : 'Star message'}
+                                  title={starredIds.has(m.id) ? 'Unstar' : 'Star'}
+                                  disabled={starBusy}
+                                  onClick={() => void toggleStarMessage(m.id)}
+                                  className={`apple-press w-6 h-6 rounded-full flex items-center justify-center transition-colors disabled:opacity-50 ${
+                                    starredIds.has(m.id)
+                                      ? 'text-sky-300 bg-sky-500/15 hover:bg-sky-500/25'
+                                      : 'text-zinc-400 hover:text-white hover:bg-white/[0.09]'
+                                  }`}
+                                >
+                                  <Bookmark className={`w-3.5 h-3.5 ${starredIds.has(m.id) ? 'fill-current' : ''}`} />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={pinnedIds.has(m.id) ? 'Unpin message' : 'Pin message'}
+                                  title={pinnedIds.has(m.id) ? 'Unpin' : 'Pin message'}
+                                  disabled={pinBusy}
+                                  onClick={(e) => {
+                                    if (pinnedIds.has(m.id)) {
+                                      void unpinMessage(m.id);
+                                      return;
+                                    }
+                                    if (pinMenuMsgId === m.id) {
+                                      setPinMenuMsgId(null);
+                                      return;
+                                    }
+                                    const boxRect = messagesBoxRef.current?.getBoundingClientRect();
+                                    const btnRect = e.currentTarget.getBoundingClientRect();
+                                    setPinMenuAlign(boxRect && btnRect.left - boxRect.left > boxRect.width / 2 ? 'right' : 'left');
+                                    setPinMenuMsgId(m.id);
+                                  }}
+                                  className={`apple-press w-6 h-6 rounded-full flex items-center justify-center transition-colors disabled:opacity-50 ${
+                                    pinnedIds.has(m.id)
+                                      ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                                      : pinMenuMsgId === m.id
+                                        ? 'bg-white/[0.12] text-white'
+                                        : 'text-zinc-400 hover:text-white hover:bg-white/[0.09]'
+                                  }`}
+                                >
+                                  <Pin className="w-3.5 h-3.5" />
+                                </button>
+                                {(m.text || '').trim() && (
+                                  <button
+                                    type="button"
+                                    aria-label="Copy message"
+                                    title={copiedMsgId === m.id ? 'Copied' : 'Copy'}
+                                    onClick={() => void copyMessageText(m)}
+                                    className={`apple-press w-6 h-6 rounded-full flex items-center justify-center transition-colors ${
+                                      copiedMsgId === m.id
+                                        ? 'text-emerald-300 bg-emerald-500/15'
+                                        : 'text-zinc-400 hover:text-white hover:bg-white/[0.09]'
+                                    }`}
+                                  >
+                                    {copiedMsgId === m.id ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  aria-label="Create ticket from message"
+                                  title="Create ticket"
+                                  onClick={() => openTicketFromMessage(m)}
+                                  className="apple-press w-6 h-6 rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/[0.09] transition-colors"
+                                >
+                                  <TicketGlyph className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                               {pinMenuMsgId === m.id && (
                                 <div
                                   role="menu"
@@ -6200,6 +6640,36 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       <Eye className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                     )}
                     <span className="truncate">{collisionInfo.text}</span>
+                  </div>
+                )}
+
+                {replyTo && !isInternalNote && (
+                  <div className="mb-2 px-3 py-2 rounded-2xl bg-[#191a1e]/95 border border-white/[0.08] border-l-2 border-l-sky-400 flex items-center gap-2.5">
+                    <MessageCircleReply className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <button
+                      type="button"
+                      onClick={() => void jumpToMessage(replyTo.id)}
+                      className="flex-1 min-w-0 text-left"
+                      title="Jump to message"
+                    >
+                      <span className="block text-[10.5px] font-semibold text-sky-300">
+                        Replying to{' '}
+                        {replyTo.role === 'lead'
+                          ? leadDetails?.first_name || leadDetails?.username || 'Customer'
+                          : replyTo.role === 'bot' || replyTo.role === 'assistant'
+                            ? 'Bot'
+                            : 'Team'}
+                      </span>
+                      <span className="block text-[12px] text-zinc-300 truncate">{replyTo.preview || 'Message'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReplyTo(null)}
+                      aria-label="Cancel reply"
+                      className="w-6 h-6 rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/[0.08] shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 )}
 
@@ -7294,10 +7764,68 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
 
                 <TicketCard
                   subscriberId={leadDetails.subscriber_id}
-                  refreshToken={leadDetails}
+                  refreshToken={`${leadDetails.subscriber_id}:${ticketVersion}:${leadDetails.linked_tickets?.length ?? 0}`}
                   defaultSubject={[...messages].reverse().find((m) => m.role === 'lead')?.text ?? ''}
                   onOpenChat={(id) => void openThread(id)}
                 />
+                {starredList.length > 0 && (
+                  <div className="mx-1.5 mb-2 bg-white/[0.035] border border-white/[0.06] rounded-2xl overflow-hidden shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
+                    <button
+                      type="button"
+                      onClick={() => toggleSection('starred')}
+                      className="w-full px-3.5 py-2.5 flex items-center justify-between text-[12.5px] font-medium tracking-[-0.01em] text-zinc-100 hover:bg-white/[0.03] transition-colors"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Bookmark className="w-3.5 h-3.5 text-sky-400 fill-current" />
+                        <span>Starred messages</span>
+                        <span className="px-1.5 py-px rounded-full bg-white/[0.08] text-[10px] font-semibold tabular-nums text-zinc-300">
+                          {starredList.length}
+                        </span>
+                      </span>
+                      <ChevronDown
+                        className={`w-4 h-4 text-zinc-500 transition-transform duration-300 ease-(--pop) ${
+                          openSections.starred ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+                    <Fold open={openSections.starred}>
+                      <div className="border-t border-white/[0.05] divide-y divide-white/[0.05]">
+                        {starredList.map((s) => (
+                          <div key={s.message_id} className="group/star flex items-center gap-2 px-3.5 py-2 hover:bg-white/[0.03] transition-colors">
+                            <button
+                              type="button"
+                              onClick={() => void jumpToMessage(s.message_id)}
+                              className="flex-1 min-w-0 text-left"
+                              title="Jump to starred message"
+                            >
+                              <span className="block text-[10.5px] font-medium text-zinc-500">
+                                {s.role === 'lead'
+                                  ? leadDetails.first_name || leadDetails.username || 'Customer'
+                                  : s.role === 'bot' || s.role === 'assistant'
+                                    ? 'Bot'
+                                    : 'Team'}
+                                {s.starred_at_ms ? ` · ${formatDayLabel(s.starred_at_ms)}` : ''}
+                              </span>
+                              <span className="block text-[12px] text-zinc-200 group-hover/star:text-white truncate">
+                                {s.preview || 'Message'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={starBusy}
+                              onClick={() => void toggleStarMessage(s.message_id)}
+                              aria-label="Remove star"
+                              title="Unstar"
+                              className="w-6 h-6 rounded-full flex items-center justify-center text-zinc-500 hover:text-white hover:bg-white/[0.08] opacity-0 group-hover/star:opacity-100 focus:opacity-100 transition-opacity shrink-0"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </Fold>
+                  </div>
+                )}
                 {(leadDetails.linked_tickets?.length ?? 0) > 0 && (
                   <div className="mx-1.5 mb-2 bg-white/[0.035] border border-white/[0.06] rounded-2xl px-3.5 py-2.5 space-y-1.5">
                     <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">

@@ -58,6 +58,7 @@ from app.core.config import get_settings
 from app.core.database import engine
 from app.core.guards import LimitBody, app_csp, page_csp, same_site
 from app.core.redis import close_redis
+from app.core.telemetry import start_telemetry
 from app.services.flow.engine import set_default_schedule
 from app.workers.arq_settings import get_redis_settings
 
@@ -254,3 +255,4 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
+start_telemetry(app)

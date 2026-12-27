@@ -4,6 +4,8 @@ WORKDIR /frontend
 COPY frontend/package*.json ./
 RUN npm ci
 COPY frontend/ ./
+ARG VITE_OO_RUM_TOKEN=
+ARG VITE_OO_ENV=
 RUN npm run build
 
 # Stage 2: Production Python FastAPI + ARQ Runtime

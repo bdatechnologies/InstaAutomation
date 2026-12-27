@@ -30,6 +30,11 @@ dependencies = [
     "nh3>=0.2.18",
     "jinja2>=3.1.4",
     "cryptography>=43.0.0",
+    "opentelemetry-sdk>=1.46.1",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1",
+    "opentelemetry-instrumentation-fastapi>=0.67b1",
+    "opentelemetry-instrumentation-httpx>=0.67b1",
+    "opentelemetry-instrumentation-sqlalchemy>=0.67b1",
 ]
 
 [project.optional-dependencies]

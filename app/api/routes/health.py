@@ -1,6 +1,7 @@
 """Health check endpoint verifying PostgreSQL and Redis connectivity."""
 
 from fastapi import APIRouter, Depends, Response, status
+from opentelemetry.instrumentation.utils import suppress_instrumentation
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,7 +21,8 @@ async def health_check(
     redis_ok = "ok"
 
     try:
-        await db.execute(text("SELECT 1"))
+        with suppress_instrumentation():
+            await db.execute(text("SELECT 1"))
     except Exception:
         db_ok = "error"
 

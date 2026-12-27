@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import 'lenis/dist/lenis.css';
@@ -19,6 +20,8 @@ window.addEventListener('beforeinstallprompt', (e) => {
   window.haInstallPrompt = e as unknown as { prompt: () => Promise<void> };
 });
 letWindowsLeave();
+// Its own file, fetched only when monitoring is set up, so it never delays the app.
+if (import.meta.env.VITE_OO_RUM_TOKEN) void import('./monitoring').catch(() => undefined);
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

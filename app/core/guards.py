@@ -101,7 +101,8 @@ def app_csp(host: str) -> str:
         "img-src 'self' data: blob: https: http:",
         "media-src 'self' data: blob: https:",
         "font-src 'self' data:",
-        f"connect-src 'self' ws://{host} wss://{host} data: blob: https://res.cloudinary.com",
+        f"connect-src 'self' ws://{host} wss://{host} data: blob: https://res.cloudinary.com"
+        " https://monitor.bdatech.in",
         "frame-src 'self' https://www.youtube.com https://www.youtube-nocookie.com"
         " https://player.vimeo.com https://www.loom.com",
         "object-src 'none'",

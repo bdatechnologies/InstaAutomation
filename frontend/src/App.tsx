@@ -710,7 +710,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     if (projectId === null || role !== 'admin') return;
     if (tab !== 'contacts') return;
     let live = true;
-    const timer = window.setTimeout(() => {
+    const load = () =>
       api(`/api/contacts?q=${encodeURIComponent(contactSearch)}`)
         .then((r) => (r.ok ? r.json() : Promise.reject(new Error('Contacts failed'))))
         .then((data) => {
@@ -719,7 +719,14 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
           setContactsOf(projectId);
         })
         .catch(() => live && setContactsOf(projectId));
-    }, 250);
+    // Only debounce while typing a search; initial open and hard refresh load right away.
+    if (!contactSearch.trim()) {
+      void load();
+      return () => {
+        live = false;
+      };
+    }
+    const timer = window.setTimeout(load, 250);
     return () => {
       live = false;
       window.clearTimeout(timer);

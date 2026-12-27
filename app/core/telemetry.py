@@ -23,6 +23,7 @@ MAX_LOG_VALUE = 80
 
 # Uvicorn logs a crashed request after its span has closed.
 _request: ContextVar[Context | None] = ContextVar("request", default=None)
+_providers: list[Any] = []
 
 
 def _safe(value: object) -> object:
@@ -59,7 +60,7 @@ class _LogHandler(logging.Handler):
             context=None if in_span else _request.get(),
             severity_number=severity,
             severity_text=record.levelname,
-            body=body,
+            body=body.split("\n")[0],  # asyncio puts the exception's message on the next line
             attributes=attributes,
         )
 
@@ -106,10 +107,12 @@ def start_telemetry(app: FastAPI | None = None) -> None:
     tracer_provider.add_span_processor(PrivateUrls())
     tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
     trace.set_tracer_provider(tracer_provider)
-    metrics.set_meter_provider(MeterProvider([PeriodicExportingMetricReader(OTLPMetricExporter())]))
+    meter_provider = MeterProvider([PeriodicExportingMetricReader(OTLPMetricExporter())])
+    metrics.set_meter_provider(meter_provider)
     logger_provider = LoggerProvider()
     logger_provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
     logs.set_logger_provider(logger_provider)
+    _providers.extend((tracer_provider, meter_provider, logger_provider))
     handler = _LogHandler(logging.WARNING)
     logging.getLogger().addHandler(handler)
     logging.getLogger("uvicorn").addHandler(handler)  # it doesn't pass its lines on to the root
@@ -126,6 +129,12 @@ def start_telemetry(app: FastAPI | None = None) -> None:
             exclude_spans=["receive", "send"],
             server_request_hook=remember,
         )
+
+
+def stop_telemetry() -> None:
+    """Send what is still waiting: uvicorn stops its workers without running exit hooks."""
+    for provider in _providers:
+        provider.shutdown()
 
 
 def trace_jobs(settings: Any) -> None:

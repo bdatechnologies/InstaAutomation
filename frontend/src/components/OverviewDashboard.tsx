@@ -15,6 +15,7 @@ import { BoneRows } from './Skeleton';
 import { api } from '../api';
 import { useLiveReload } from '../live';
 import { Rolling } from '../reportMotion';
+import { isComingBack, preloadChat } from '../zoomTransition';
 import { ChannelDot, channelId } from './ChannelDot';
 import { avatarTint, type InboxFilter } from './LiveInbox';
 import { plainPreview } from './FormattedText';
@@ -45,7 +46,7 @@ interface OverviewThread {
 interface OverviewDashboardProps {
   projectId: number;
   summary: DashboardSummary;
-  onOpenThread: (subscriberId: string) => void;
+  onOpenThread: (subscriberId: string, row: string) => void;
   onOpenList: (list: InboxFilter | 'tickets') => void;
 }
 
@@ -66,17 +67,27 @@ function formatShortTime(ms: number | null | undefined): string {
   return `${Math.floor(hrs / 24)}d`;
 }
 
+/** Remembered across opening a chat so coming back renders the rows at once for the zoom-back animation. */
+let left: {
+  projectId: number;
+  threads: OverviewThread[];
+  tickets: Ticket[];
+  openTicketCount: number | null;
+  overdueTicketCount: number | null;
+} | null = null;
+
 export function OverviewDashboard({
   projectId,
   summary,
   onOpenThread,
   onOpenList,
 }: OverviewDashboardProps) {
-  const [threads, setThreads] = useState<OverviewThread[]>([]);
-  const [tickets, setTickets] = useState<Ticket[]>([]);
-  const [openTicketCount, setOpenTicketCount] = useState<number | null>(null);
-  const [overdueTicketCount, setOverdueTicketCount] = useState<number | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [was] = useState(() => (isComingBack() && left?.projectId === projectId ? left : null));
+  const [threads, setThreads] = useState<OverviewThread[]>(was?.threads ?? []);
+  const [tickets, setTickets] = useState<Ticket[]>(was?.tickets ?? []);
+  const [openTicketCount, setOpenTicketCount] = useState<number | null>(was?.openTicketCount ?? null);
+  const [overdueTicketCount, setOverdueTicketCount] = useState<number | null>(was?.overdueTicketCount ?? null);
+  const [loading, setLoading] = useState(!was);
   const [error, setError] = useState(false);
 
   const fetchLists = useCallback(
@@ -88,12 +99,29 @@ export function OverviewDashboard({
     ]),
     [],
   );
-  const show = useCallback(([th, tk, counts, overdueCounts]: Awaited<ReturnType<typeof fetchLists>>) => {
-    setThreads(Array.isArray(th) ? th : []);
-    setTickets(Array.isArray(tk) ? tk : []);
-    setOpenTicketCount(typeof counts?.all === 'number' ? counts.all : null);
-    setOverdueTicketCount(typeof overdueCounts?.all === 'number' ? overdueCounts.all : null);
-  }, []);
+  const show = useCallback(
+    ([th, tk, counts, overdueCounts]: Awaited<ReturnType<typeof fetchLists>>) => {
+      const nextThreads = Array.isArray(th) ? th : [];
+      const nextTickets = Array.isArray(tk) ? tk : [];
+      const nextOpenCount = typeof counts?.all === 'number' ? counts.all : null;
+      const nextOverdueCount = typeof overdueCounts?.all === 'number' ? overdueCounts.all : null;
+      left = {
+        projectId,
+        threads: nextThreads,
+        tickets: nextTickets,
+        openTicketCount: nextOpenCount,
+        overdueTicketCount: nextOverdueCount,
+      };
+      setThreads(nextThreads);
+      setTickets(nextTickets);
+      setOpenTicketCount(nextOpenCount);
+      setOverdueTicketCount(nextOverdueCount);
+    },
+    [projectId],
+  );
+  const remember = () => {
+    left = { projectId, threads, tickets, openTicketCount, overdueTicketCount };
+  };
   const shownProject = useRef(projectId);
   shownProject.current = projectId;
   useLiveReload(() => {
@@ -109,7 +137,7 @@ export function OverviewDashboard({
 
   useEffect(() => {
     let live = true;
-    setLoading(true);
+    if (!was) setLoading(true);
     setError(false);
     fetchLists()
       .then((lists) => {
@@ -321,17 +349,25 @@ export function OverviewDashboard({
                   <button
                     key={t.subscriber_id}
                     type="button"
-                    onClick={() => onOpenThread(t.subscriber_id)}
+                    data-zoom-id={`c:${t.subscriber_id}`}
+                    onPointerDown={() => preloadChat(t.subscriber_id)}
+                    onClick={() => {
+                      remember();
+                      onOpenThread(t.subscriber_id, `c:${t.subscriber_id}`);
+                    }}
                     className="w-full text-left px-5 py-3 hover:bg-white/[0.04] flex items-center gap-3 transition-colors"
                   >
-                    <div className={`relative w-9 h-9 rounded-full border flex items-center justify-center text-[12px] font-semibold shrink-0 ${avatarTint(t.subscriber_id)}`}>
+                    <div
+                      data-vt="face"
+                      className={`relative w-9 h-9 rounded-full border flex items-center justify-center text-[12px] font-semibold shrink-0 ${avatarTint(t.subscriber_id)}`}
+                    >
                       {initialsOf(t.username || t.first_name)}
                       <ChannelDot channel={t.on_email && channelId(t.channel) === 'web' ? 'email' : channelId(t.channel)} />
                     </div>
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="text-[13.5px] font-semibold text-white truncate">{name}</span>
+                          <span data-vt="name" className="text-[13.5px] font-semibold text-white truncate">{name}</span>
                           {t.needs_human && (
                             <span className="px-1.5 py-px rounded-full bg-amber-500/15 text-[10px] font-medium text-amber-300 shrink-0">
                               Needs reply
@@ -384,9 +420,13 @@ export function OverviewDashboard({
                   <button
                     key={tk.id}
                     type="button"
-                    onClick={() =>
-                      tk.subscriber_id ? onOpenThread(tk.subscriber_id) : onOpenList('tickets')
-                    }
+                    data-zoom-id={tk.subscriber_id ? `t:${tk.id}` : undefined}
+                    onPointerDown={() => tk.subscriber_id && preloadChat(tk.subscriber_id)}
+                    onClick={() => {
+                      remember();
+                      if (tk.subscriber_id) onOpenThread(tk.subscriber_id, `t:${tk.id}`);
+                      else onOpenList('tickets');
+                    }}
                     className="w-full text-left px-5 py-3 hover:bg-white/[0.04] flex items-center justify-between gap-3 transition-colors"
                   >
                     <div className="min-w-0 flex-1">

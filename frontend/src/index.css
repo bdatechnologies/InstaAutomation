@@ -1157,9 +1157,14 @@ aside .apple-press:active { transition-duration: 90ms, 0s, 0s, 0s; }
 :root[data-theme="light"] .team-dot { box-shadow: 0 0 0 2.5px #fff; }
 .team-menu {
   transform-origin: top right;
-  animation: team-menu-in 0.32s var(--pop);
+  will-change: transform;
+  animation: team-menu-in 0.32s var(--pop), profile-solid 0.05s linear;
 }
-@keyframes team-menu-in { from { opacity: 0; transform: scale(0.92); } }
+.team-menu.is-closing {
+  pointer-events: none;
+  animation: profile-close 0.11s cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+@keyframes team-menu-in { from { transform: scale(0.94); } }
 @media (prefers-reduced-motion: reduce) { .team-menu { animation: none; } }
 
 /* The name at the top of every page: one size everywhere. It is 40px tall with its padding, as

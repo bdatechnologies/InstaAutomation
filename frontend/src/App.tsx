@@ -339,6 +339,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     if (automationsMenuOpen) setSettingsMenuOpen(false);
   }, [automationsMenuOpen]);
   const [summary, setSummary] = useState<Summary | null>(null);
+  const [summaryOf, setSummaryOf] = useState<number | null>(null);
   const [summaryError, setSummaryError] = useState(false);
   const [flows, setFlows] = useState<FlowItem[]>([]);
   /** The project whose automations (and contacts) are known: until then, loading shapes. */
@@ -664,12 +665,16 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     if (projectId === null || role !== 'admin') return;
     if (tab !== 'dashboard') return;
     let live = true;
-    setSummary(null);
+    // Only clear on project switch; returning to the same project keeps the rows mounted for zoom-back.
+    if (summaryOf !== projectId) setSummary(null);
     setSummaryError(false);
     api('/api/analytics/summary')
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error('Summary failed'))))
       .then((data) => {
-        if (live) setSummary(data);
+        if (live) {
+          setSummary(data);
+          setSummaryOf(projectId);
+        }
       })
       .catch(() => {
         if (live) setSummaryError(true);
@@ -1911,11 +1916,14 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
               <OverviewDashboard
                 projectId={projectId}
                 summary={summary}
-                onOpenThread={(subId) => {
-                  setSelectedContactId(subId);
-                  setInboxBackTo({ tab: 'dashboard', label: 'Dashboard' });
-                  setTab('inbox');
-                }}
+                onOpenThread={(subId, row) =>
+                  zoomIntoChat(subId, row, () => {
+                    setOpenedContact(contacts.find((c) => c.subscriber_id === subId) ?? null);
+                    setSelectedContactId(subId);
+                    setInboxBackTo({ tab: 'dashboard', label: 'Dashboard', row });
+                    setTab('inbox');
+                  })
+                }
                 onOpenList={(list) => {
                   setSelectedContactId(null);
                   setOpenedContact(null);

@@ -132,7 +132,17 @@ function Face({ name, url, status }: { name: string; url?: string | null; status
 function CardMenu({ name, actions }: { name: string; actions: CardAction[] }) {
   const phone = usePhone();
   const [open, setOpen] = useState(false);
+  // Kept mounted briefly after closing so the menu can animate back into the button, like Profile.
+  const [shown, setShown] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (open) {
+      setShown(true);
+      return;
+    }
+    const t = window.setTimeout(() => setShown(false), 110);
+    return () => window.clearTimeout(t);
+  }, [open]);
   useEffect(() => {
     if (!open || phone) return;
     const close = (e: MouseEvent) => {
@@ -157,7 +167,7 @@ function CardMenu({ name, actions }: { name: string; actions: CardAction[] }) {
           a.onClick();
         }}
         className={`w-full flex items-center text-left transition-colors ${cls} ${
-          a.danger ? 'text-rose-300 hover:bg-rose-500/10' : 'text-zinc-100 hover:bg-white/[0.07]'
+          a.danger ? 'text-rose-300 hover:bg-rose-500/15' : 'text-zinc-200 hover:text-white hover:bg-white/[0.06]'
         }`}
       >
         <a.icon className={`${icon} shrink-0 ${a.danger ? '' : 'text-zinc-400'}`} />
@@ -185,12 +195,12 @@ function CardMenu({ name, actions }: { name: string; actions: CardAction[] }) {
           </div>
         </MobileBottomSheet>
       ) : (
-        open && (
+        (open || shown) && (
           <div
             role="menu"
-            className="team-menu absolute right-0 z-30 mt-1 w-56 rounded-xl bg-[#232327] border border-white/[0.08] p-1 shadow-[0_12px_40px_rgba(0,0,0,0.5)]"
+            className={`team-menu ${open ? '' : 'is-closing'} absolute right-0 z-30 mt-1.5 w-56 rounded-[20px] bg-[#1c1c1f] border border-white/[0.09] p-1.5 shadow-2xl`}
           >
-            {items('gap-2.5 px-2.5 py-2 rounded-lg text-[13px]', 'w-3.5 h-3.5')}
+            {items('gap-3 px-2.5 h-[38px] rounded-xl text-[13px]', 'w-4 h-4')}
           </div>
         )
       )}

@@ -74,7 +74,7 @@ function ListBlock<T>({ items, row, name, before }: { items: T[]; row: (item: T)
         if (inside) void zoomLanded().then(() => inside && setNear(true));
         else setNear(false);
       },
-      { root: el.closest('[data-zoom-scroll]'), rootMargin: `${NEAR_PX}px 0px` },
+      { root: el.closest('[data-list-scroll]') ?? el.closest('[data-zoom-scroll]'), rootMargin: `${NEAR_PX}px 0px` },
     );
     seen.observe(el);
     return () => {

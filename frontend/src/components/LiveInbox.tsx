@@ -1,4 +1,4 @@
-import { startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { inboxView } from '../inboxNotify';
 import { keepValue, useKeptState } from '../reloadMemory';
@@ -120,6 +120,7 @@ import { ListFilter, MessageCircle, Palette } from 'lucide-react';
 import { openChatThemePicker, useChatThemeStyle } from './chatThemes';
 import { useKeepInView } from './revealScroll';
 import { MobileBottomSheet, SheetGroup, SheetRow } from './MobileBottomSheet';
+import { ListBlocks } from './ListBlocks';
 import OverlayScrollbar from './OverlayScrollbar';
 import { JumpToLatest, type LatestHandle } from './JumpToLatest';
 import { InstagramGlyph, TelegramGlyph, WhatsAppGlyph } from './brandIcons';
@@ -811,24 +812,6 @@ const REWRITE_STYLES = [
   ['fix', 'Fix grammar'],
 ] as const;
 
-/** Rows of the chat list drawn at first, and added each time the end comes near. */
-const ROWS = 40;
-/** That many at a time while scrolling: small enough to fit between two frames. */
-const MORE_ROWS = 20;
-
-/** Rows in blocks (.list-block): a block far from the screen rests, so more rows don't slow it down. */
-function inBlocks(rows: ReactNode[]): ReactNode[] {
-  const blocks: ReactNode[] = [];
-  for (let i = 0; i < rows.length; i += MORE_ROWS) {
-    const some = rows.slice(i, i + MORE_ROWS);
-    blocks.push(
-      <div key={i} role="presentation" className="list-block" style={{ '--rows': some.length, '--row': '76px' } as CSSProperties}>
-        {some}
-      </div>,
-    );
-  }
-  return blocks;
-}
 /** One for all messages: making a formatter takes longer than using it. */
 const CLOCK = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
 /** Messages of a long chat drawn at first, and added each time its top comes near. */
@@ -3210,28 +3193,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     }
     return numbers;
   }, [threads]);
-  // Only the first rows are drawn, and more as you scroll towards the end: with thousands of
-  // chats every key press would otherwise redraw them all.
   const listView = JSON.stringify([filter, channelFilter, tagFilter, activeViewId, listSort, search]);
-  const [drawn, setDrawn] = useState({ view: listView, count: ROWS });
-  const drawnCount = drawn.view === listView ? drawn.count : ROWS;
-  const hasMoreRows = searchResults === null && drawnCount < filteredThreads.length;
-  useEffect(() => {
-    const list = threadListRef.current;
-    if (!list) return;
-    const fit = () => {
-      const left = list.scrollHeight - list.scrollTop - list.clientHeight;
-      // As a transition: the scrolling goes on while the next rows are made.
-      if (hasMoreRows && left < 1200) {
-        startTransition(() => setDrawn({ view: listView, count: drawnCount + MORE_ROWS }));
-      }
-      else if (drawnCount > ROWS && list.scrollTop < 100) setDrawn({ view: listView, count: ROWS });
-    };
-    // Not right away when back at the top: that is only noticed while scrolling.
-    if (hasMoreRows && list.scrollHeight - list.scrollTop - list.clientHeight < 1200) fit();
-    list.addEventListener('scroll', fit, { passive: true });
-    return () => list.removeEventListener('scroll', fit);
-  }, [listView, drawnCount, hasMoreRows]);
+  const firstThreadId = filteredThreads[0]?.subscriber_id ?? null;
   // A chat's row is only made again when something in it changes: otherwise every letter typed and
   // every batch of rows while scrolling would redraw all the others too. What a row does is looked
   // up when it is used, so a kept row never works with old values.
@@ -4180,7 +4143,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
             )}
           </div>
         </div>
-        <div className={`flex-1 overflow-y-auto no-scrollbar relative py-1 ${searchResults !== null ? 'divide-y divide-[#262629]' : ''}`} ref={threadListRef} style={{ overflowAnchor: 'none' }}>
+        <div className="relative flex-1 min-h-0 flex flex-col">
+        <div data-list-scroll className={`inbox-list flex-1 overflow-y-auto no-scrollbar relative py-1 ${searchResults !== null ? 'divide-y divide-[#262629]' : ''}`} ref={threadListRef} style={{ overflowAnchor: 'none' }}>
           {searchResults !== null && (
             <>
               <div className="px-3 py-2 text-[10px] uppercase tracking-wider text-zinc-500">
@@ -4235,7 +4199,13 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
               )}
             </>
           )}
-          {searchResults === null && inBlocks(filteredThreads.slice(0, drawnCount).map((t, rowNr) => {
+          {searchResults === null && (
+            <ListBlocks
+              name="inbox"
+              items={filteredThreads}
+              idOf={(t) => t.subscriber_id}
+              list={listView}
+              row={(t) => {
             const label = t.username ? `@${t.username}` : t.first_name || t.subscriber_id;
             const initials = initialsOf(t.username || t.first_name);
             const unreadCount = unreadSubs[t.subscriber_id] || 0;
@@ -4252,7 +4222,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
             const windowLow = t.channel !== 'web' && t.channel !== 'whatsapp' && t.channel !== 'telegram' && t.window_remaining_ms < 4 * 3_600_000;
             const hasChips = Boolean(t.needs_human || wait || windowLow || tags.length || peers.length);
             const status = statusOf(t);
-            const hint = rowNr === 0 && !tour.open && !activeSubId && !selectMode;
+            const hint = t.subscriber_id === firstThreadId && !tour.open && !activeSubId && !selectMode;
             const isPicked = activeSubId === t.subscriber_id;
             const of = [
               t, unreadCount, unsent, chatNo, wait?.mins, wait?.overdue, isPicked, hint, phone, selectMode,
@@ -4585,7 +4555,9 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
             );
             madeRows.current.set(t.subscriber_id, { of, row });
             return row;
-          }))}
+              }}
+            />
+          )}
           {searchResults === null && filteredThreads.length === 0 && loadingThreads && (
             <div className="bones p-3 space-y-2.5" aria-label="Loading conversations">
               {[0, 1, 2, 3].map((n) => (
@@ -4646,7 +4618,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
               )}
             </div>
           )}
-        {/* Last child, so the search results' row dividers never touch it. */}
+        </div>
+        {/* Outside the scrolling div so the thumb stays pinned and never jumps off-screen. */}
         <OverlayScrollbar scrollRef={threadListRef} topInset={0} keep="chats" />
         </div>
       </div>
@@ -5175,6 +5148,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
             {/* Chat wallpaper (Chat theme) runs behind the messages and the reply box. */}
             <div style={chatLook ?? undefined} className={`flex-1 min-h-0 flex flex-col ${chatLook ? 'chat-themed' : 'bg-[#0f1012]'}`}>
             {/* Message Stream: runs on a little behind the reply box, so messages slide under its edge. */}
+            <div className="relative flex-1 min-h-0 flex flex-col -mb-[34px]">
             <div
               ref={messagesBoxRef}
               // Scrolled by the browser itself: the app's gliding wheel answers late, and here the
@@ -5182,7 +5156,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
               data-lenis-prevent
               // Its own solid background lets the browser slide the messages as one picture instead of
               // painting them again on every frame.
-              className={`flex-1 px-3 md:px-6 pt-4 md:pt-5 -mb-[34px] pb-[50px] md:pb-[54px] overflow-y-auto no-scrollbar relative ${
+              className={`flex-1 min-h-0 px-3 md:px-6 pt-4 md:pt-5 pb-[50px] md:pb-[54px] overflow-y-auto no-scrollbar relative ${
                 chatLook ? 'will-change-scroll' : 'bg-[#0f1012]'
               }`}
             >
@@ -5831,7 +5805,9 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                 )}
                 <div ref={messagesEndRef} />
               </div>
-              <OverlayScrollbar scrollRef={messagesBoxRef} topInset={0} bottomInset={34} keep="chat" keepFromEnd />
+            </div>
+            {/* Outside the scrolling div so the thumb stays pinned and never flies off-screen. */}
+            <OverlayScrollbar scrollRef={messagesBoxRef} topInset={0} bottomInset={34} keep="chat" keepFromEnd />
             </div>
 
             {/* Antigravity-Inspired Floating Double-Layer Composer */}

@@ -1345,6 +1345,7 @@ aside .apple-press:active { transition-duration: 90ms, 0s, 0s, 0s; }
 /* Back from a chat the list is new, and not yet drawn rows can't be zoomed to. */
 .list-block:has(.zoom-row),
 .list-block:has(.zoom-row) .contact-row { content-visibility: visible; }
+.inbox-list { --row: 62px; }
 .ticket-list { --row: 64px; }
 .contact-list { --row: 61px; }
 .article-list { --row: 63px; }

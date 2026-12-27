@@ -115,6 +115,7 @@ import {
   GitMerge,
   Ticket as TicketGlyph,
   MessageCircleReply,
+  CornerUpLeft,
   Pin,
 } from 'lucide-react';
 import { ListFilter, MessageCircle, Palette } from 'lucide-react';
@@ -6238,22 +6239,22 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                           {!m.outgoing && m.id > 0 && (
                             <div
                               onMouseDown={(e) => e.stopPropagation()}
-                              className={`relative shrink-0 self-center ${hasNext ? '' : 'mb-4'} transition-opacity duration-150 ${
+                              className={`relative shrink-0 self-center ${hasNext ? '' : 'mb-4'} transition-[opacity,transform] duration-150 ease-out ${
                                 pinMenuMsgId === m.id
-                                  ? 'opacity-100'
-                                  : 'opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100'
+                                  ? 'opacity-100 scale-100'
+                                  : 'opacity-0 scale-[0.94] group-hover/msg:opacity-100 group-hover/msg:scale-100 focus-within:opacity-100 focus-within:scale-100'
                               } ${isLead ? 'order-last -ml-1' : '-order-1 -mr-1'}`}
                             >
-                              <div className="msg-action-pill flex items-center gap-0.5 px-1 py-0.5 rounded-full bg-[#1a1b1f]/95 backdrop-blur-xl border border-white/[0.09] shadow-lg">
+                              <div className="msg-action-pill flex items-center gap-[1px] p-[3px] rounded-full bg-[#1c1c20]/40 backdrop-blur-xl backdrop-saturate-150 border border-white/[0.18] shadow-[0_8px_24px_rgba(0,0,0,0.32),0_1px_2px_rgba(0,0,0,0.22),inset_0_1px_0_rgba(255,255,255,0.22)]">
                                 {leadDetails?.channel !== 'web' && (
                                   <button
                                     type="button"
                                     aria-label="Reply to message"
                                     title="Reply"
                                     onClick={() => startReplyTo(m)}
-                                    className="apple-press w-6 h-6 rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/[0.09] transition-colors"
+                                    className="w-7 h-7 rounded-full flex items-center justify-center text-white/80 hover:text-white hover:bg-white/[0.16] active:scale-[0.88] transition-[background-color,color,transform] duration-150"
                                   >
-                                    <MessageCircleReply className="w-3.5 h-3.5" />
+                                    <CornerUpLeft className="w-[14px] h-[14px]" strokeWidth={1.75} />
                                   </button>
                                 )}
                                 <button
@@ -6262,13 +6263,13 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                                   title={starredIds.has(m.id) ? 'Unstar' : 'Star'}
                                   disabled={starBusy}
                                   onClick={() => void toggleStarMessage(m.id)}
-                                  className={`apple-press w-6 h-6 rounded-full flex items-center justify-center transition-colors disabled:opacity-50 ${
+                                  className={`w-7 h-7 rounded-full flex items-center justify-center active:scale-[0.88] transition-[background-color,color,transform] duration-150 disabled:opacity-50 ${
                                     starredIds.has(m.id)
-                                      ? 'text-sky-300 bg-sky-500/15 hover:bg-sky-500/25'
-                                      : 'text-zinc-400 hover:text-white hover:bg-white/[0.09]'
+                                      ? 'text-sky-300 bg-sky-500/25 hover:bg-sky-500/35'
+                                      : 'text-white/80 hover:text-white hover:bg-white/[0.16]'
                                   }`}
                                 >
-                                  <Bookmark className={`w-3.5 h-3.5 ${starredIds.has(m.id) ? 'fill-current' : ''}`} />
+                                  <Bookmark className={`w-[14px] h-[14px] ${starredIds.has(m.id) ? 'fill-current' : ''}`} strokeWidth={1.75} />
                                 </button>
                                 <button
                                   type="button"
@@ -6289,15 +6290,15 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                                     setPinMenuAlign(boxRect && btnRect.left - boxRect.left > boxRect.width / 2 ? 'right' : 'left');
                                     setPinMenuMsgId(m.id);
                                   }}
-                                  className={`apple-press w-6 h-6 rounded-full flex items-center justify-center transition-colors disabled:opacity-50 ${
+                                  className={`w-7 h-7 rounded-full flex items-center justify-center active:scale-[0.88] transition-[background-color,color,transform] duration-150 disabled:opacity-50 ${
                                     pinnedIds.has(m.id)
-                                      ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                                      ? 'bg-amber-500/25 text-amber-300 hover:bg-amber-500/35'
                                       : pinMenuMsgId === m.id
-                                        ? 'bg-white/[0.12] text-white'
-                                        : 'text-zinc-400 hover:text-white hover:bg-white/[0.09]'
+                                        ? 'bg-white/[0.18] text-white'
+                                        : 'text-white/80 hover:text-white hover:bg-white/[0.16]'
                                   }`}
                                 >
-                                  <Pin className="w-3.5 h-3.5" />
+                                  <Pin className="w-[14px] h-[14px]" strokeWidth={1.75} />
                                 </button>
                                 {(m.text || '').trim() && (
                                   <button
@@ -6305,13 +6306,17 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                                     aria-label="Copy message"
                                     title={copiedMsgId === m.id ? 'Copied' : 'Copy'}
                                     onClick={() => void copyMessageText(m)}
-                                    className={`apple-press w-6 h-6 rounded-full flex items-center justify-center transition-colors ${
+                                    className={`w-7 h-7 rounded-full flex items-center justify-center active:scale-[0.88] transition-[background-color,color,transform] duration-150 ${
                                       copiedMsgId === m.id
-                                        ? 'text-emerald-300 bg-emerald-500/15'
-                                        : 'text-zinc-400 hover:text-white hover:bg-white/[0.09]'
+                                        ? 'text-emerald-300 bg-emerald-500/25'
+                                        : 'text-white/80 hover:text-white hover:bg-white/[0.16]'
                                     }`}
                                   >
-                                    {copiedMsgId === m.id ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                                    {copiedMsgId === m.id ? (
+                                      <Check className="w-[14px] h-[14px]" strokeWidth={1.75} />
+                                    ) : (
+                                      <Copy className="w-[14px] h-[14px]" strokeWidth={1.75} />
+                                    )}
                                   </button>
                                 )}
                               </div>

@@ -115,6 +115,7 @@ import {
   GitMerge,
   Ticket as TicketGlyph,
   MessageCircleReply,
+  Pin,
 } from 'lucide-react';
 import { ListFilter, MessageCircle, Palette } from 'lucide-react';
 import { openChatThemePicker, useChatThemeStyle } from './chatThemes';
@@ -335,6 +336,15 @@ function VisitorLocation({ place }: { place: VisitorPlace }) {
   );
 }
 
+interface PinnedMessage {
+  message_id: number;
+  role: string;
+  preview: string;
+  pinned_at_ms: number;
+  expires_at_ms: number | null;
+  pinned_by?: string;
+}
+
 interface LeadDetails {
   subscriber_id: string;
   priority?: boolean;
@@ -379,6 +389,7 @@ interface LeadDetails {
     rated_at_ms?: number | null;
     closed_at?: number | null;
   } | null;
+  pinned_messages?: PinnedMessage[];
   created_at_ms?: number | null;
   closed_at?: number | null;
   ended_by_visitor?: boolean;
@@ -915,6 +926,98 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const [missingChat, setMissingChat] = useState(false);
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [leadDetails, setLeadDetails] = useState<LeadDetails | null>(null);
+  // WhatsApp-style pinned messages (up to 3 per chat, 7d / 30d / always).
+  const [pinMenuMsgId, setPinMenuMsgId] = useState<number | null>(null);
+  const [pinMenuAlign, setPinMenuAlign] = useState<'left' | 'right'>('left');
+  const [pinIdx, setPinIdx] = useState(0);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinNotice, setPinNotice] = useState<string | null>(null);
+  const [pinHighlightId, setPinHighlightId] = useState<number | null>(null);
+  useEffect(() => {
+    setPinMenuMsgId(null);
+    setPinIdx(0);
+    setPinNotice(null);
+  }, [activeSubId]);
+  useEffect(() => {
+    if (!pinNotice) return;
+    const t = window.setTimeout(() => setPinNotice(null), 2600);
+    return () => window.clearTimeout(t);
+  }, [pinNotice]);
+  useEffect(() => {
+    if (pinMenuMsgId === null) return;
+    const close = () => setPinMenuMsgId(null);
+    document.addEventListener('mousedown', close);
+    return () => document.removeEventListener('mousedown', close);
+  }, [pinMenuMsgId]);
+  const applyPins = (subId: string, pins: PinnedMessage[]) => {
+    setLeadDetails((cur) => {
+      if (!cur || cur.subscriber_id !== subId) return cur;
+      const next = { ...cur, pinned_messages: pins };
+      rememberLeadDetails(next);
+      return next;
+    });
+    setPinIdx((i) => (pins.length ? i % pins.length : 0));
+  };
+  const pinMessage = async (msgId: number, duration: '7d' | '30d' | 'always') => {
+    if (!activeSubId || pinBusy) return;
+    const subId = activeSubId;
+    setPinBusy(true);
+    setPinMenuMsgId(null);
+    try {
+      const res = await api(`/api/inbox/threads/${subId}/pins`, {
+        method: 'POST',
+        ...jsonBody({ message_id: msgId, duration }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setPinNotice(typeof data?.detail === 'string' ? data.detail : 'Could not pin message.');
+        return;
+      }
+      applyPins(subId, Array.isArray(data?.pinned_messages) ? data.pinned_messages : []);
+    } catch {
+      setPinNotice('Could not reach the server.');
+    } finally {
+      setPinBusy(false);
+    }
+  };
+  const unpinMessage = async (msgId: number) => {
+    if (!activeSubId || pinBusy) return;
+    const subId = activeSubId;
+    setPinBusy(true);
+    setPinMenuMsgId(null);
+    try {
+      const res = await api(`/api/inbox/threads/${subId}/pins/${msgId}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => null);
+      if (res.ok) applyPins(subId, Array.isArray(data?.pinned_messages) ? data.pinned_messages : []);
+    } finally {
+      setPinBusy(false);
+    }
+  };
+  const unpinAllMessages = async () => {
+    if (!activeSubId || pinBusy) return;
+    const subId = activeSubId;
+    setPinBusy(true);
+    try {
+      const res = await api(`/api/inbox/threads/${subId}/pins`, { method: 'DELETE' });
+      if (res.ok) applyPins(subId, []);
+    } finally {
+      setPinBusy(false);
+    }
+  };
+  const jumpToPin = (msgId: number) => {
+    const el = messagesBoxRef.current?.querySelector<HTMLElement>(`[data-chat-msg-id="${msgId}"]`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setPinHighlightId(msgId);
+      window.setTimeout(() => setPinHighlightId((cur) => (cur === msgId ? null : cur)), 1600);
+    } else {
+      setPinNotice('Scroll up to load older messages to view this pin.');
+    }
+  };
+  const pinnedList = (leadDetails?.pinned_messages ?? []).filter(
+    (p) => p.expires_at_ms === null || p.expires_at_ms > Date.now(),
+  );
+  const pinnedIds = new Set(pinnedList.map((p) => p.message_id));
   // Bounded LRU cache (last 100 opened contacts) so switching chats keeps Details mounted and instant.
   const leadDetailsCacheRef = useRef(new Map<string, LeadDetails>());
   const rememberLeadDetails = (lead: LeadDetails | null) => {
@@ -5193,6 +5296,72 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
 
             {/* Chat wallpaper (Chat theme) runs behind the messages and the reply box. */}
             <div style={chatLook ?? undefined} className={`flex-1 min-h-0 flex flex-col ${chatLook ? 'chat-themed' : 'bg-[#0f1012]'}`}>
+            {pinnedList.length > 0 && (() => {
+              const shown = pinnedList[pinIdx % pinnedList.length] ?? pinnedList[0];
+              const leftDays = shown.expires_at_ms
+                ? Math.max(1, Math.ceil((shown.expires_at_ms - Date.now()) / 86_400_000))
+                : null;
+              return (
+                <div className="shrink-0 z-10 px-3 md:px-4 py-2 bg-[#16171b]/95 backdrop-blur-xl border-b border-white/[0.07] flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      jumpToPin(shown.message_id);
+                      if (pinnedList.length > 1) setPinIdx((i) => (i + 1) % pinnedList.length);
+                    }}
+                    className="flex-1 min-w-0 flex items-center gap-2.5 text-left group"
+                    title="Jump to pinned message"
+                  >
+                    <span className="w-6 h-6 rounded-full bg-amber-500/15 text-amber-300 flex items-center justify-center shrink-0">
+                      <Pin className="w-3.5 h-3.5" />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-300">
+                        <span>Pinned message</span>
+                        {pinnedList.length > 1 && (
+                          <span className="px-1.5 py-px rounded-full bg-white/[0.08] text-[10px] tabular-nums text-zinc-200">
+                            {(pinIdx % pinnedList.length) + 1}/{pinnedList.length}
+                          </span>
+                        )}
+                        {leftDays !== null && (
+                          <span className="text-[10px] font-normal text-zinc-400">· {leftDays}d left</span>
+                        )}
+                      </span>
+                      <span className="block text-[12.5px] text-zinc-200 group-hover:text-white truncate">
+                        {shown.preview}
+                      </span>
+                    </span>
+                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {pinnedList.length > 1 && (
+                      <button
+                        type="button"
+                        disabled={pinBusy}
+                        onClick={() => void unpinAllMessages()}
+                        className="apple-press px-2.5 h-7 rounded-full text-[11px] font-medium text-zinc-300 hover:text-white bg-white/[0.06] hover:bg-white/[0.11] disabled:opacity-50"
+                      >
+                        Unpin all
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={pinBusy}
+                      aria-label="Unpin message"
+                      title="Unpin"
+                      onClick={() => void unpinMessage(shown.message_id)}
+                      className="apple-press w-7 h-7 rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/[0.08] disabled:opacity-50"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+            {pinNotice && (
+              <div role="status" className="shrink-0 z-10 px-4 py-1.5 bg-amber-500/15 border-b border-amber-400/20 text-[12px] text-amber-200 text-center">
+                {pinNotice}
+              </div>
+            )}
             {/* Message Stream: runs on a little behind the reply box, so messages slide under its edge. */}
             <div className="relative flex-1 min-h-0 flex flex-col -mb-[34px]">
             <div
@@ -5495,7 +5664,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                             <span className="chat-meta text-[11px] font-medium text-zinc-500">{formatTime(item.created_at_ms)}</span>
                           </div>
                         )}
-                        <div className={`flex items-end gap-2.5 ${isLead ? 'justify-start' : 'justify-end'}`}>
+                        <div className={`group/msg flex items-end gap-2.5 ${isLead ? 'justify-start' : 'justify-end'}`}>
                           {isLead &&
                             (hasNext ? (
                               <div className="w-6 shrink-0" aria-hidden="true" />
@@ -5525,7 +5694,9 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                                 mediaOnly
                                   ? `text-[13.5px] break-words ${activeChatMatchId === m.id ? 'ring-2 ring-amber-400/70 rounded-xl' : ''}`
                                   : `px-3.5 py-2 text-[14px] leading-[1.45] break-words ${bubbleTone} rounded-[18px] ${
-                                      activeChatMatchId === m.id ? 'ring-2 ring-amber-400/70 ring-offset-1 ring-offset-transparent' : ''
+                                    activeChatMatchId === m.id || pinHighlightId === m.id
+                                      ? 'ring-2 ring-amber-400/70 ring-offset-1 ring-offset-transparent'
+                                      : ''
                                     } ${
                                       !cont && !hasNext
                                         ? isLead
@@ -5743,6 +5914,75 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                               </span>
                             )}
                           </div>
+                          {!m.outgoing && m.id > 0 && (
+                            <div
+                              onMouseDown={(e) => e.stopPropagation()}
+                              className={`relative shrink-0 self-center ${hasNext ? '' : 'mb-4'} transition-opacity ${
+                                pinMenuMsgId === m.id || pinnedIds.has(m.id)
+                                  ? 'opacity-100'
+                                  : 'opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100'
+                              } ${isLead ? 'order-last -ml-1' : '-order-1 -mr-1'}`}
+                            >
+                              <button
+                                type="button"
+                                aria-label={pinnedIds.has(m.id) ? 'Unpin message' : 'Pin message'}
+                                title={pinnedIds.has(m.id) ? 'Unpin' : 'Pin message'}
+                                disabled={pinBusy}
+                                onClick={(e) => {
+                                  if (pinnedIds.has(m.id)) {
+                                    void unpinMessage(m.id);
+                                    return;
+                                  }
+                                  if (pinMenuMsgId === m.id) {
+                                    setPinMenuMsgId(null);
+                                    return;
+                                  }
+                                  const boxRect = messagesBoxRef.current?.getBoundingClientRect();
+                                  const btnRect = e.currentTarget.getBoundingClientRect();
+                                  setPinMenuAlign(boxRect && btnRect.left - boxRect.left > boxRect.width / 2 ? 'right' : 'left');
+                                  setPinMenuMsgId(m.id);
+                                }}
+                                className={`apple-press w-7 h-7 rounded-full flex items-center justify-center transition-colors ${
+                                  pinnedIds.has(m.id)
+                                    ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                                    : pinMenuMsgId === m.id
+                                      ? 'bg-white/[0.1] text-white'
+                                      : 'text-zinc-500 hover:text-zinc-100 hover:bg-white/[0.08]'
+                                }`}
+                              >
+                                <Pin className="w-3.5 h-3.5" />
+                              </button>
+                              {pinMenuMsgId === m.id && (
+                                <div
+                                  role="menu"
+                                  style={{ transformOrigin: pinMenuAlign === 'right' ? 'bottom right' : 'bottom left' }}
+                                  className={`ios-up-enter absolute bottom-full mb-2 z-40 w-40 rounded-[16px] bg-[#1c1c1f] border border-white/[0.09] p-1.5 shadow-2xl ${
+                                    pinMenuAlign === 'right' ? 'right-0' : 'left-0'
+                                  }`}
+                                >
+                                  <div className="px-2.5 pt-1 pb-1 text-[10.5px] font-medium text-zinc-500">Pin for</div>
+                                  {(
+                                    [
+                                      ['7d', '7 days'],
+                                      ['30d', '30 days'],
+                                      ['always', 'Always'],
+                                    ] as const
+                                  ).map(([dur, label]) => (
+                                    <button
+                                      key={dur}
+                                      type="button"
+                                      role="menuitem"
+                                      onClick={() => void pinMessage(m.id, dur)}
+                                      className="w-full h-8 px-2.5 rounded-xl flex items-center gap-2.5 text-left text-[12.5px] text-zinc-200 hover:text-white hover:bg-white/[0.07] transition-colors"
+                                    >
+                                      <Pin className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                                      {label}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
                           {!isLead &&
                             (hasNext ? (
                               <div className="w-6 shrink-0" aria-hidden="true" />
@@ -7614,7 +7854,17 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                     onClick={() => toggleSection('notes')}
                     className="w-full px-3.5 py-2.5 flex items-center justify-between text-[12.5px] font-medium tracking-[-0.01em] text-zinc-100 hover:bg-white/[0.03] transition-colors"
                   >
-                    <span>Notes</span>
+                    <span className="flex items-center gap-2">
+                      <span>Notes</span>
+                      {(() => {
+                        const noteCount = (leadDetails.notes ?? []).filter((n) => n.kind !== 'system').length;
+                        return noteCount > 0 ? (
+                          <span className="px-1.5 py-px rounded-full bg-white/[0.08] text-[10px] font-semibold tabular-nums text-zinc-300">
+                            {noteCount}
+                          </span>
+                        ) : null;
+                      })()}
+                    </span>
                     <ChevronDown
                       className={`w-4 h-4 text-zinc-500 transition-transform duration-300 ease-(--pop) ${
                         openSections.notes ? 'rotate-180' : ''
@@ -7622,7 +7872,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                     />
                   </button>
                   <Fold open={openSections.notes}>
-                    <div className="border-t border-white/[0.05] px-3.5 py-3 space-y-2.5">
+                    <div className="border-t border-white/[0.05] px-2 py-2 space-y-2">
                       <div className="flex justify-end">
                         <button
                           type="button"
@@ -7686,12 +7936,18 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       {(() => {
                         const visibleNotes = (leadDetails.notes ?? []).filter((n) => n.kind !== 'system');
                         return visibleNotes.length > 0 ? (
-                        <div className="space-y-2">
-                          {visibleNotes.map((n) => (
+                        <div className="divide-y-0">
+                          {visibleNotes.map((n, i) => (
                             <div
                               key={n.id}
-                              className="bg-white/[0.04] border border-white/[0.07] rounded-xl p-3 space-y-1.5"
+                              className="relative px-2 py-2.5 space-y-1.5"
                             >
+                              {i > 0 && (
+                                <span
+                                  aria-hidden
+                                  className="pointer-events-none absolute top-0 left-2 right-2 h-px bg-white/[0.06]"
+                                />
+                              )}
                               <div className="flex items-center justify-between gap-2">
                                 <div className="flex items-center gap-2 min-w-0">
                                   <span className="w-5 h-5 rounded-full bg-emerald-950 border border-emerald-700/40 text-[10px] font-semibold text-emerald-300 flex items-center justify-center shrink-0">
@@ -7743,47 +7999,82 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                   </Fold>
                 </div>
 
-                {/* Accordion 6: Conversations */}
-                <div className="mx-1.5 mb-2 bg-white/[0.035] border border-white/[0.06] rounded-2xl overflow-hidden shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
-                  <button
-                    type="button"
-                    onClick={() => toggleSection('conversations')}
-                    className="w-full px-3.5 py-2.5 flex items-center justify-between text-[12.5px] font-medium tracking-[-0.01em] text-zinc-100 hover:bg-white/[0.03] transition-colors"
-                  >
-                    <span>Conversations</span>
-                    <ChevronDown
-                      className={`w-4 h-4 text-zinc-500 transition-transform duration-300 ease-(--pop) ${
-                        openSections.conversations ? 'rotate-180' : ''
-                      }`}
-                    />
-                  </button>
-                  <Fold open={openSections.conversations}>
-                    <div className="border-t border-white/[0.05] px-3.5 py-3 space-y-2">
-                      {threads
-                        .filter(
-                          (t) =>
-                            t.subscriber_id === leadDetails.subscriber_id ||
-                            (leadDetails.username && t.username === leadDetails.username) ||
-                            (leadDetails.email && t.email === leadDetails.email)
-                        )
-                        .map((t) => (
-                          <button
-                            key={t.subscriber_id}
-                            type="button"
-                            onClick={() => void openThread(t.subscriber_id)}
-                            className="w-full text-left bg-[#18191d] hover:bg-[#1f2026] border border-white/[0.07] rounded-xl px-3 py-2.5 flex items-center justify-between gap-2 transition-colors"
-                          >
-                            <span className="text-xs text-zinc-200 truncate">
-                              {plainPreview(t.last_message) || 'Active conversation'}
-                            </span>
-                            <span className="text-[10px] text-zinc-500 shrink-0 capitalize">
-                              {statusOf(t)}
-                            </span>
-                          </button>
-                        ))}
+                {/* Accordion 6: Conversations (shown only when this person has 2+ chats) */}
+                {(() => {
+                  const relatedThreads = threads.filter(
+                    (t) =>
+                      t.subscriber_id === leadDetails.subscriber_id ||
+                      (leadDetails.username && t.username === leadDetails.username) ||
+                      (leadDetails.email && t.email === leadDetails.email)
+                  );
+                  if (relatedThreads.length < 2) return null;
+                  return (
+                    <div className="mx-1.5 mb-2 bg-white/[0.035] border border-white/[0.06] rounded-2xl overflow-hidden shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
+                      <button
+                        type="button"
+                        onClick={() => toggleSection('conversations')}
+                        className="w-full px-3.5 py-2.5 flex items-center justify-between text-[12.5px] font-medium tracking-[-0.01em] text-zinc-100 hover:bg-white/[0.03] transition-colors"
+                      >
+                        <span className="flex items-center gap-2">
+                          <span>Conversations</span>
+                          <span className="px-1.5 py-px rounded-full bg-white/[0.08] text-[10px] font-semibold tabular-nums text-zinc-300">
+                            {relatedThreads.length}
+                          </span>
+                        </span>
+                        <ChevronDown
+                          className={`w-4 h-4 text-zinc-500 transition-transform duration-300 ease-(--pop) ${
+                            openSections.conversations ? 'rotate-180' : ''
+                          }`}
+                        />
+                      </button>
+                      <Fold open={openSections.conversations}>
+                        <div className="border-t border-white/[0.05] p-1.5">
+                          {relatedThreads.map((t, i) => {
+                            const current = t.subscriber_id === leadDetails.subscriber_id;
+                            const prevCurrent = i > 0 && relatedThreads[i - 1].subscriber_id === leadDetails.subscriber_id;
+                            const showLine = i > 0 && !current && !prevCurrent;
+                            const rowName = t.username ? `@${t.username}` : t.first_name || t.subscriber_id;
+                            return (
+                              <button
+                                key={t.subscriber_id}
+                                type="button"
+                                onClick={() => void openThread(t.subscriber_id)}
+                                className={`relative w-full text-left rounded-xl px-2 py-2.5 flex items-center gap-2.5 transition-colors ${
+                                  current
+                                    ? 'bg-sky-500/[0.14]'
+                                    : 'hover:bg-white/[0.04]'
+                                }`}
+                              >
+                                {showLine && (
+                                  <span
+                                    aria-hidden
+                                    className="pointer-events-none absolute top-0 left-[46px] right-2 h-px bg-white/[0.06]"
+                                  />
+                                )}
+                                <span className={`relative w-7 h-7 rounded-full border flex items-center justify-center text-[10px] font-semibold shrink-0 ${avatarTint(t.subscriber_id)}`}>
+                                  {initialsOf(t.username || t.first_name)}
+                                  <FaceImg url={t.profile_pic_url} />
+                                  <ChannelDot channel={channelOf(t)} />
+                                </span>
+                                <span className="min-w-0 flex-1">
+                                  <span className="flex items-center justify-between gap-2">
+                                    <span className="text-[12px] font-medium text-white truncate">{rowName}</span>
+                                    <span className={`text-[10px] shrink-0 capitalize ${current ? 'text-sky-300 font-medium' : 'text-zinc-500'}`}>
+                                      {current ? 'Current' : statusOf(t)}
+                                    </span>
+                                  </span>
+                                  <span className="block text-[11.5px] text-zinc-400 truncate mt-0.5">
+                                    {plainPreview(t.last_message) || 'Active conversation'}
+                                  </span>
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </Fold>
                     </div>
-                  </Fold>
-                </div>
+                  );
+                })()}
                 <OverlayScrollbar scrollRef={detailsScrollRef} topInset={0} />
               </div>
             </div>

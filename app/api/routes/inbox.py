@@ -853,6 +853,7 @@ async def get_thread(
             "email_bounce": meta.get("email_bounce"),
             "agent_seen_at_ms": meta.get("agent_seen_at_ms"),
             "conversation_rating": meta.get("conversation_rating"),
+            "pinned_messages": _active_pins(meta, now_ms),
             "fields": cf.shown_values(
                 meta.get("fields"), cf.definitions(project.custom_fields, "chat")
             ),
@@ -2080,6 +2081,123 @@ async def delete_note(
     lead.metadata_json = meta
     await db.commit()
     return {"status": "ok"}
+
+
+MAX_PINNED_MESSAGES = 3
+PIN_DURATIONS_MS: dict[str, int | None] = {
+    "7d": 7 * 86_400_000,
+    "30d": 30 * 86_400_000,
+    "always": None,
+}
+
+
+def _active_pins(meta: dict[str, Any], now_ms: int) -> list[dict[str, Any]]:
+    raw = meta.get("pinned_messages")
+    if not isinstance(raw, list):
+        return []
+    active: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("message_id"), int):
+            continue
+        exp = item.get("expires_at_ms")
+        if exp is not None and exp <= now_ms:
+            continue
+        active.append(item)
+    return active[:MAX_PINNED_MESSAGES]
+
+
+class PinMessageRequest(BaseModel):
+    message_id: int
+    duration: Literal["7d", "30d", "always"] = "always"
+
+
+@router.post("/api/inbox/threads/{subscriber_id}/pins")
+async def pin_message(
+    subscriber_id: str,
+    body: PinMessageRequest,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_inbox_project),
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Pin a message inside a chat (up to 3 active pins, 7d / 30d / always)."""
+    lead = await _get_lead(db, project, subscriber_id)
+    await lock_lead(db, lead)
+    meta = dict(lead.metadata_json or {})
+    merged_from = list(meta.get("merged_from") or [])
+    msg = await db.scalar(
+        select(Message).where(
+            Message.id == body.message_id,
+            Message.project_id == project.id,
+            Message.subscriber_id.in_([subscriber_id, *merged_from]),
+        )
+    )
+    if msg is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+
+    now_ms = int(time.time() * 1000)
+    pins = _active_pins(meta, now_ms)
+    span = PIN_DURATIONS_MS[body.duration]
+    expires_at_ms = None if span is None else now_ms + span
+    preview = " ".join((msg.text or "").split())[:140] or "Attachment"
+    entry = {
+        "message_id": msg.id,
+        "role": msg.role,
+        "preview": preview,
+        "pinned_at_ms": now_ms,
+        "expires_at_ms": expires_at_ms,
+        "pinned_by": str(user.get("sub") or ""),
+    }
+
+    existing_idx = next((i for i, p in enumerate(pins) if p.get("message_id") == msg.id), None)
+    if existing_idx is not None:
+        pins[existing_idx] = entry
+    else:
+        if len(pins) >= MAX_PINNED_MESSAGES:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="You can pin up to 3 messages. Unpin one first.",
+            )
+        pins.append(entry)
+
+    meta["pinned_messages"] = pins
+    lead.metadata_json = meta
+    await db.commit()
+    return {"pinned_messages": pins}
+
+
+@router.delete("/api/inbox/threads/{subscriber_id}/pins/{message_id}")
+async def unpin_message(
+    subscriber_id: str,
+    message_id: int,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_inbox_project),
+) -> dict[str, Any]:
+    """Unpin one message from a chat."""
+    lead = await _get_lead(db, project, subscriber_id)
+    await lock_lead(db, lead)
+    meta = dict(lead.metadata_json or {})
+    now_ms = int(time.time() * 1000)
+    pins = [p for p in _active_pins(meta, now_ms) if p.get("message_id") != message_id]
+    meta["pinned_messages"] = pins
+    lead.metadata_json = meta
+    await db.commit()
+    return {"pinned_messages": pins}
+
+
+@router.delete("/api/inbox/threads/{subscriber_id}/pins")
+async def unpin_all_messages(
+    subscriber_id: str,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_inbox_project),
+) -> dict[str, Any]:
+    """Unpin all messages from a chat."""
+    lead = await _get_lead(db, project, subscriber_id)
+    await lock_lead(db, lead)
+    meta = dict(lead.metadata_json or {})
+    meta["pinned_messages"] = []
+    lead.metadata_json = meta
+    await db.commit()
+    return {"pinned_messages": []}
 
 
 SUMMARIES_PER_MINUTE = 10

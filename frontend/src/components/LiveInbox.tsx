@@ -915,6 +915,21 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const [missingChat, setMissingChat] = useState(false);
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [leadDetails, setLeadDetails] = useState<LeadDetails | null>(null);
+  // Bounded LRU cache (last 100 opened contacts) so switching chats keeps Details mounted and instant.
+  const leadDetailsCacheRef = useRef(new Map<string, LeadDetails>());
+  const rememberLeadDetails = (lead: LeadDetails | null) => {
+    if (!lead) return;
+    const cache = leadDetailsCacheRef.current;
+    cache.delete(lead.subscriber_id);
+    cache.set(lead.subscriber_id, lead);
+    if (cache.size > 100) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  };
+  useEffect(() => {
+    leadDetailsCacheRef.current.clear();
+  }, [projectId]);
   const { fields: customFields } = useCustomFields(projectId);
   const chatFields = customFields.filter((f) => f.applies_to === 'chat');
   const chatFieldIds = new Set(chatFields.map((f) => f.id));
@@ -1357,7 +1372,34 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       // against that screen would go to this customer.
       setMessages([]);
       setScheduled([]);
-      setLeadDetails(null);
+      // Keep the Details card mounted (macOS Inspector style): use cached details or row preview immediately.
+      const cached = leadDetailsCacheRef.current.get(subId);
+      if (cached) {
+        leadDetailsCacheRef.current.delete(subId);
+        leadDetailsCacheRef.current.set(subId, cached);
+        setLeadDetails(cached);
+      } else {
+        const preview = threads.find((x) => x.subscriber_id === subId);
+        setLeadDetails(
+          preview
+            ? {
+                subscriber_id: preview.subscriber_id,
+                username: preview.username,
+                first_name: preview.first_name,
+                profile_pic_url: preview.profile_pic_url,
+                channel: preview.channel,
+                status: preview.status,
+                stage: preview.stage ?? '',
+                window_remaining_ms: preview.window_remaining_ms,
+                tags: preview.tags ?? [],
+                conversation_status: preview.conversation_status,
+                assigned_to: preview.assigned_to,
+                team_id: preview.team_id,
+                priority: preview.priority,
+              }
+            : null,
+        );
+      }
     }
     activeSubRef.current = subId;
     setActiveSubId(subId);
@@ -1378,7 +1420,9 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         reading ? [...cur.filter((m) => m.id < first.id && m.created_at_ms <= first.created_at_ms), ...page] : page,
       );
       setScheduled(d.scheduled || []);
-      setLeadDetails(d.lead || null);
+      const nextLead: LeadDetails | null = d.lead || null;
+      rememberLeadDetails(nextLead);
+      setLeadDetails(nextLead);
       if (d.current_user || d.lead?.current_user) {
         setCurrentUser(d.current_user || d.lead.current_user);
       }
@@ -2864,6 +2908,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     setConfirmAction(null);
     if (!res.ok) setSuggestNote(await refusal(res, "Couldn't delete this conversation."));
     if (res.ok) {
+      leadDetailsCacheRef.current.delete(activeSubId);
       cardsWillMove();
       setActiveSubId(null);
       setLeadDetails(null);
@@ -2896,6 +2941,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     setConfirmAction(null);
     if (lastError) setSuggestNote(lastError);
     if (deleted.length > 0) {
+      deleted.forEach((id) => leadDetailsCacheRef.current.delete(id));
       setSelectedSubs((cur) => cur.filter((id) => !deleted.includes(id)));
       if (activeSubId && deleted.includes(activeSubId)) {
         cardsWillMove();

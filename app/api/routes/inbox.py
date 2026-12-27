@@ -10,7 +10,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, status
 from pydantic import BaseModel, Field
-from sqlalchemy import String, case, cast, delete, desc, func, or_, select, update
+from sqlalchemy import String, case, cast, delete, desc, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -514,15 +514,44 @@ async def list_threads(
     )
     now_ms = int(time.time() * 1000)
     subs = [ld.subscriber_id for ld in leads]
-    last_ids = (
-        select(func.max(Message.id))
-        .where(Message.project_id == project.id, Message.subscriber_id.in_(subs))
-        .group_by(Message.subscriber_id)
-    )
-    last_msgs = {
-        m.subscriber_id: m
-        for m in (await db.scalars(select(Message).where(Message.id.in_(last_ids)))).all()
-    } if subs else {}
+    last_msgs: dict[str, Message] = {}
+    if subs:
+        if db.get_bind().dialect.name == "postgresql":
+            last_id_rows = (
+                await db.scalars(
+                    text(
+                        """
+                        SELECT lm.id
+                        FROM unnest(CAST(:subs AS text[])) AS c(subscriber_id)
+                        CROSS JOIN LATERAL (
+                            SELECT id
+                            FROM messages
+                            WHERE project_id = :pid AND subscriber_id = c.subscriber_id
+                            ORDER BY id DESC
+                            LIMIT 1
+                        ) lm
+                        """
+                    ),
+                    {"pid": project.id, "subs": subs},
+                )
+            ).all()
+            if last_id_rows:
+                last_msgs = {
+                    m.subscriber_id: m
+                    for m in (
+                        await db.scalars(select(Message).where(Message.id.in_(last_id_rows)))
+                    ).all()
+                }
+        else:
+            last_ids = (
+                select(func.max(Message.id))
+                .where(Message.project_id == project.id, Message.subscriber_id.in_(subs))
+                .group_by(Message.subscriber_id)
+            )
+            last_msgs = {
+                m.subscriber_id: m
+                for m in (await db.scalars(select(Message).where(Message.id.in_(last_ids)))).all()
+            }
     on_email = await _now_on_email(db, project.id, leads)
     waiting = await waiting_since_many(db, project, leads, now_ms)
     unread = await _unread_counts(db, project.id, subs, str(user.get("sub") or ""))

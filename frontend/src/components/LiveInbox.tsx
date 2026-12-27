@@ -854,11 +854,17 @@ const ARTICLE_HINTS = ['Article titles', 'Words in articles'];
 const MERGE_HINTS = ['Customer names', 'Email addresses', 'Last messages'];
 const LINK_HINTS = ['Ticket numbers', 'Subjects', 'Customer names', 'Email addresses'];
 
+/** Keeps the last loaded chat list per project across route unmounts so returning to Inbox is 0ms instant. */
+const threadsByProjectCache = new Map<number, ThreadItem[]>();
+
 export function LiveInbox({ projectId, initialSubscriberId = null, startList = null, startPerson = null, initialContact = null, backTo = null, onBackToList, onOpenHelpArticle, onConnectChannel }: LiveInboxProps) {
-  const [threads, setThreads] = useState<ThreadItem[]>([]);
-  const [loadingThreads, setLoadingThreads] = useState(true);
+  const [threads, setThreads] = useState<ThreadItem[]>(() => threadsByProjectCache.get(projectId) ?? []);
+  const [loadingThreads, setLoadingThreads] = useState(() => !threadsByProjectCache.has(projectId));
   /** The list has come in at least once, so an empty one really is empty. */
-  const [threadsLoaded, setThreadsLoaded] = useState(false);
+  const [threadsLoaded, setThreadsLoaded] = useState(() => threadsByProjectCache.has(projectId));
+  useEffect(() => {
+    if (threadsLoaded) threadsByProjectCache.set(projectId, threads);
+  }, [projectId, threads, threadsLoaded]);
   const [articleBusy, setArticleBusy] = useState(false);
   const [articleNote, setArticleNote] = useState<string | null>(null);
   const [filter, setFilter] = useKeptState<InboxFilter>('inbox.filter', startList ?? 'open');

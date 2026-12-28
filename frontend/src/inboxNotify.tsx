@@ -268,9 +268,10 @@ export function useInboxNotifications(opts: {
     let retry = 0;
     let retryTimer = 0;
 
-    const loadNames = async () => {
+    /** Who a notification is about: asked for that one chat, only when it's needed. */
+    const loadName = async (subId: string) => {
       try {
-        const res = await api('/api/inbox/threads');
+        const res = await api(`/api/inbox/threads?ids=${encodeURIComponent(subId)}`);
         if (!res.ok) return;
         for (const t of (await res.json()) as ThreadLite[]) names.set(t.subscriber_id, t);
       } catch {
@@ -287,7 +288,7 @@ export function useInboxNotifications(opts: {
       window.dispatchEvent(new Event(BELL_RING_EVENT));
       if (document.visibilityState !== 'visible' || tabRef.current !== 'inbox') setTitle(unreadRef.current + 1);
       if (!('Notification' in window) || Notification.permission !== 'granted') return;
-      if (!names.has(subId)) await loadNames(); // a new chat: fetch its name once
+      if (!names.has(subId)) await loadName(subId);
       const n = new Notification(nameOf(names.get(subId)), {
         body: previewOf(data),
         tag: `ha-${subId}`, // one notification per chat; newer messages replace it
@@ -370,7 +371,6 @@ export function useInboxNotifications(opts: {
       window.clearTimeout(retryTimer);
       connect();
     };
-    void loadNames();
     connect();
     document.addEventListener('visibilitychange', wake);
     window.addEventListener('online', wake);

@@ -4,11 +4,12 @@ Reports measure rounds, not whole contacts: someone who wrote last month and aga
 should not look like one chat that took a month.
 """
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import ColumnElement, and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.knowledge import BotReplyLog
@@ -16,6 +17,13 @@ from app.models.lead import Lead
 from app.models.message import Message
 
 DAY_MS = 86_400_000
+FEW_CHATS = 500
+
+
+def only_these(chats: Collection[str]) -> list[ColumnElement[bool]]:
+    """With few chats, go straight to their messages. Otherwise the database may read everything
+    written lately, in every project, to keep only a little of it."""
+    return [Message.subscriber_id.in_(list(chats))] if len(chats) <= FEW_CHATS else []
 
 
 def period_start_ms(now_ms: int, days: int, tz_offset_min: int) -> int:
@@ -120,6 +128,8 @@ async def load_rounds(
         .where(
             Message.project_id == project_id,
             Message.created_at_ms > func.coalesce(Lead.last_closed_at_ms, 0),
+            *only_these(leads),
+            Lead.is_test.is_(False),  # no report counts these: don't read their messages
         )
         .group_by(Message.subscriber_id)
         .having(

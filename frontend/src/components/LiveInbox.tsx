@@ -1490,10 +1490,9 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       setLoadingThreads(false);
       setThreadsLoaded(true);
     };
-    let loaded = false;
-    void takePreloadedList()?.then((d) => {
-      if (Array.isArray(d) && !loaded) show(d as ThreadItem[]);
-    });
+    // Asked for ahead: shown first, then refreshed for what changed since.
+    const early = await takePreloadedList();
+    if (Array.isArray(early)) show(early as ThreadItem[]);
     try {
       let res: Response;
       try {
@@ -1503,7 +1502,6 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       }
       if (res.ok) {
         const data: ThreadItem[] = await res.json();
-        loaded = true;
         show(data);
       }
     } finally {

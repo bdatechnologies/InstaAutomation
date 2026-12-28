@@ -36,11 +36,21 @@ interface OverviewThread {
   /** A website chat that now goes on by email. */
   on_email?: boolean;
   needs_human?: boolean;
-  conversation_status?: 'open' | 'snoozed' | 'closed';
-  status: string;
-  assigned_to?: string | null;
   last_message: string;
   last_message_at?: number | null;
+}
+
+/** The latest open chats and the counts above them. */
+interface InboxOverview {
+  threads: OverviewThread[];
+  needs_reply: number;
+  unassigned: number;
+}
+
+interface TicketOverview {
+  tickets: Ticket[];
+  open: number | null;
+  overdue: number | null;
 }
 
 interface OverviewDashboardProps {
@@ -68,13 +78,22 @@ function formatShortTime(ms: number | null | undefined): string {
 }
 
 /** Remembered across opening a chat so coming back renders the rows at once for the zoom-back animation. */
-let left: {
-  projectId: number;
-  threads: OverviewThread[];
-  tickets: Ticket[];
-  openTicketCount: number | null;
-  overdueTicketCount: number | null;
-} | null = null;
+let left: { projectId: number; inbox: InboxOverview | null; desk: TicketOverview | null } | null = null;
+
+const load = async <T,>(path: string): Promise<T> => {
+  const res = await api(path);
+  if (!res.ok) throw new Error(path);
+  return res.json() as Promise<T>;
+};
+const loadInbox = () => load<InboxOverview>('/api/inbox/overview');
+const loadTickets = async (): Promise<TicketOverview> => {
+  const [tickets, open, overdue] = await Promise.all([
+    load<Ticket[]>('/api/tickets?status=open'),
+    load<{ all?: number }>('/api/tickets/counts?status=open'),
+    load<{ all?: number }>('/api/tickets/counts?status=open&overdue=true'),
+  ]);
+  return { tickets, open: open.all ?? null, overdue: overdue.all ?? null };
+};
 
 export function OverviewDashboard({
   projectId,
@@ -83,97 +102,57 @@ export function OverviewDashboard({
   onOpenList,
 }: OverviewDashboardProps) {
   const [was] = useState(() => (isComingBack() && left?.projectId === projectId ? left : null));
-  const [threads, setThreads] = useState<OverviewThread[]>(was?.threads ?? []);
-  const [tickets, setTickets] = useState<Ticket[]>(was?.tickets ?? []);
-  const [openTicketCount, setOpenTicketCount] = useState<number | null>(was?.openTicketCount ?? null);
-  const [overdueTicketCount, setOverdueTicketCount] = useState<number | null>(was?.overdueTicketCount ?? null);
-  const [loading, setLoading] = useState(!was);
-  const [error, setError] = useState(false);
-
-  const fetchLists = useCallback(
-    () => Promise.all([
-      api('/api/inbox/threads').then((r) => (r.ok ? r.json() : Promise.reject(new Error('threads')))),
-      api('/api/tickets?status=open').then((r) => (r.ok ? r.json() : Promise.reject(new Error('tickets')))),
-      api('/api/tickets/counts?status=open').then((r) => (r.ok ? r.json() : Promise.reject(new Error('counts')))),
-      api('/api/tickets/counts?status=open&overdue=true').then((r) => (r.ok ? r.json() : Promise.reject(new Error('overdue')))),
-    ]),
-    [],
-  );
-  const show = useCallback(
-    ([th, tk, counts, overdueCounts]: Awaited<ReturnType<typeof fetchLists>>) => {
-      const nextThreads = Array.isArray(th) ? th : [];
-      const nextTickets = Array.isArray(tk) ? tk : [];
-      const nextOpenCount = typeof counts?.all === 'number' ? counts.all : null;
-      const nextOverdueCount = typeof overdueCounts?.all === 'number' ? overdueCounts.all : null;
-      left = {
-        projectId,
-        threads: nextThreads,
-        tickets: nextTickets,
-        openTicketCount: nextOpenCount,
-        overdueTicketCount: nextOverdueCount,
-      };
-      setThreads(nextThreads);
-      setTickets(nextTickets);
-      setOpenTicketCount(nextOpenCount);
-      setOverdueTicketCount(nextOverdueCount);
-    },
-    [projectId],
-  );
+  const [inbox, setInbox] = useState<InboxOverview | null>(was?.inbox ?? null);
+  const [desk, setDesk] = useState<TicketOverview | null>(was?.desk ?? null);
+  const [inboxError, setInboxError] = useState(false);
+  const [deskError, setDeskError] = useState(false);
   const remember = () => {
-    left = { projectId, threads, tickets, openTicketCount, overdueTicketCount };
+    left = { projectId, inbox, desk };
   };
-  const shownProject = useRef(projectId);
-  shownProject.current = projectId;
-  useLiveReload(() => {
-    const asked = projectId;
-    void fetchLists()
-      .then((lists) => {
-        if (shownProject.current !== asked) return;
-        show(lists);
-        setError(false);
-      })
-      .catch(() => undefined);
-  });
 
+  // Chats and tickets each show as soon as they are in: neither waits for the other.
+  const asked = useRef(0);
+  const refresh = useCallback(() => {
+    const mine = ++asked.current;
+    const part = <T,>(loading: Promise<T>, set: (value: T) => void, setFailed: (failed: boolean) => void) =>
+      void loading
+        .then((value) => {
+          if (asked.current !== mine) return;
+          set(value);
+          setFailed(false);
+        })
+        .catch(() => {
+          if (asked.current === mine) setFailed(true);
+        });
+    part(loadInbox(), setInbox, setInboxError);
+    part(loadTickets(), setDesk, setDeskError);
+  }, []);
+  useLiveReload(refresh);
+
+  const shownProject = useRef(projectId);
   useEffect(() => {
-    let live = true;
-    if (!was) setLoading(true);
-    setError(false);
-    fetchLists()
-      .then((lists) => {
-        if (live) show(lists);
-      })
-      .catch(() => {
-        if (!live) return;
-        setThreads([]);
-        setTickets([]);
-        setOpenTicketCount(null);
-        setOverdueTicketCount(null);
-        setError(true);
-      })
-      .finally(() => {
-        if (live) setLoading(false);
-      });
+    if (shownProject.current !== projectId) {
+      shownProject.current = projectId;
+      setInbox(null);
+      setDesk(null);
+    }
+    setInboxError(false);
+    setDeskError(false);
+    refresh();
     return () => {
-      live = false;
+      asked.current += 1; // answers for a page or project that was left are dropped
     };
-  }, [projectId, fetchLists, show]);
+  }, [projectId, refresh]);
 
   const now = Date.now();
-  const openThreads = threads.filter(
-    (t) => t.status !== 'blocked' && (t.conversation_status ?? 'open') === 'open'
-  );
-  const needsReplyCount = openThreads.filter((t) => t.needs_human).length;
-  const unassignedCount = openThreads.filter((t) => !t.assigned_to).length;
-  const totalOpenTickets = openTicketCount ?? tickets.length;
-  const overdueCount =
-    overdueTicketCount ??
-    tickets.filter((t) => {
-      const due = dueLabel(t, now);
-      return Boolean(due?.overdue);
-    }).length;
+  // A failed refresh keeps what is already shown.
+  const error = (inboxError && !inbox) || (deskError && !desk);
+  const tickets = desk?.tickets ?? [];
+  const totalOpenTickets = desk?.open ?? tickets.length;
+  const overdueCount = desk?.overdue ?? tickets.filter((t) => dueLabel(t, now)?.overdue).length;
+  const chats = (n: number | undefined) => (n === undefined ? '—' : `${n} ${n === 1 ? 'chat' : 'chats'}`);
 
-  const recentThreads = openThreads.slice(0, 5);
+  const recentThreads = inbox?.threads ?? [];
   const recentTickets = tickets.slice(0, 5);
 
   const kpis = [
@@ -263,7 +242,7 @@ export function OverviewDashboard({
               <div className="min-w-0">
                 <div className="text-xs text-zinc-400">Needs reply</div>
                 <div className="text-lg font-semibold tracking-[-0.02em] tabular-nums text-white">
-                  {loading ? '—' : error ? '—' : `${needsReplyCount} ${needsReplyCount === 1 ? 'chat' : 'chats'}`}
+                  {chats(inbox?.needs_reply)}
                 </div>
               </div>
             </div>
@@ -282,7 +261,7 @@ export function OverviewDashboard({
               <div className="min-w-0">
                 <div className="text-xs text-zinc-400">Unassigned open</div>
                 <div className="text-lg font-semibold tracking-[-0.02em] tabular-nums text-white">
-                  {loading ? '—' : error ? '—' : `${unassignedCount} ${unassignedCount === 1 ? 'chat' : 'chats'}`}
+                  {chats(inbox?.unassigned)}
                 </div>
               </div>
             </div>
@@ -302,7 +281,7 @@ export function OverviewDashboard({
                 <div className="text-xs text-zinc-400">Open tickets</div>
                 <div className="flex items-center gap-2">
                   <span className="text-lg font-semibold tracking-[-0.02em] tabular-nums text-white">
-                    {loading ? '—' : error ? '—' : totalOpenTickets}
+                    {desk ? totalOpenTickets : '—'}
                   </span>
                   {overdueCount > 0 && (
                     <span className="px-1.5 py-0.5 rounded-full bg-rose-500/15 text-[10px] font-medium text-rose-300">
@@ -336,9 +315,9 @@ export function OverviewDashboard({
               View all
             </button>
           </div>
-          {loading ? (
+          {!inbox && !inboxError ? (
             <BoneRows count={4} boxed={false} label="Loading conversations" />
-          ) : error ? (
+          ) : !inbox ? (
             <div className="p-8 text-center text-xs text-rose-300">Could not load conversations.</div>
           ) : recentThreads.length === 0 ? (
             <div className="p-8 text-center text-xs text-zinc-500">No open conversations right now.</div>
@@ -407,9 +386,9 @@ export function OverviewDashboard({
               View all
             </button>
           </div>
-          {loading ? (
+          {!desk && !deskError ? (
             <BoneRows count={4} lead="none" boxed={false} label="Loading tickets" />
-          ) : error ? (
+          ) : !desk ? (
             <div className="p-8 text-center text-xs text-rose-300">Could not load tickets.</div>
           ) : recentTickets.length === 0 ? (
             <div className="p-8 text-center text-xs text-zinc-500">No open tickets right now.</div>

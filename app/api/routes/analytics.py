@@ -29,7 +29,7 @@ from app.models.team import ProjectMember, TeamUser
 from app.models.ticket import Ticket
 from app.services import custom_fields as cf
 from app.services.audit import audited
-from app.services.chat_rounds import load_rounds, period_start_ms
+from app.services.chat_rounds import load_rounds, only_these, period_start_ms
 from app.services.conversations import delete_conversation, schedule_media_cleanup
 from app.services.tickets import ACTIVE, lead_phone
 
@@ -307,6 +307,8 @@ async def get_reports(
         else:
             in_report.append(given_to == wanted if wanted in team_names else false())
     lead_by_sub = {ld.subscriber_id: ld for ld in leads}
+
+    in_report += only_these(lead_by_sub)
 
     # The database counts the messages; reading them all here would hold up the whole app.
     def counted(*columns: Any) -> Any:

@@ -9,6 +9,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import live
+from app.services import whatsapp as wa
 from app.services.notifications import add_notifications
 from tests.test_chat_access import _admin, _login, _setup
 
@@ -78,3 +79,15 @@ async def test_access_and_project_changes_are_news(
     assert await _settle(news) == [("projects", None)]
     await api_client.delete(f"/api/team/{ids['ravi']}")
     assert ("account", ["ravi"]) in await _settle(news)
+
+
+async def test_whatsapp_status_reaches_open_pages(
+    api_client: AsyncClient, db_session: AsyncSession, news: list[tuple[str, Any]]
+) -> None:
+    """Linked or disconnected, also from the phone itself: no refresh needed to see it."""
+    project, _ = await _setup(api_client, db_session)
+    await _settle(news)
+    await wa.apply_status(db_session, project, {"status": "linked", "self_number": "911"})
+    assert await _settle(news) == [("whatsapp", None)]
+    await wa.apply_status(db_session, project, {"status": "off", "error": "Unlinked."})
+    assert await _settle(news) == [("whatsapp", None)]

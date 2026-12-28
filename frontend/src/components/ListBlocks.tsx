@@ -24,20 +24,30 @@ const sizeName = (name: string) => `${name} ${window.innerWidth}`;
 
 /**
  * An item stays in its block when others come or go, so no row is built again; a new one joins the
- * block of the item below it.
+ * block of the item below it. When many come at once (older chats loaded above an old one that was
+ * already there), they get blocks of their own, or they would all be drawn together.
  */
-function toBlocks<T>(items: T[], idOf: (item: T) => string | number, cur: Block<T>[]): Block<T>[] {
+export function toBlocks<T>(items: T[], idOf: (item: T) => string | number, cur: Block<T>[]): Block<T>[] {
   const at = new Map<string | number, number>();
   for (const b of cur) for (const item of b.items) at.set(idOf(item), b.key);
   const out: Block<T>[] = [];
   let next: number | null = null; // the block of the item below
+  const used = new Set<number>();
+  const renamed = new Map<number, number>(); // a block with new ones in its middle: its upper half
   for (let i = items.length - 1; i >= 0; i--) {
     const known = at.get(idOf(items[i]));
-    if (known !== undefined) next = known;
+    if (known !== undefined) next = renamed.get(known) ?? known;
     const last: Block<T> | undefined = out[out.length - 1];
     if (next !== null) {
-      if (last?.key === next) last.items.push(items[i]);
-      else out.push({ key: next, items: [items[i]] });
+      if (last?.key === next && (known !== undefined || last.items.length < SIZE * 2)) last.items.push(items[i]);
+      else {
+        if (used.has(next)) {
+          next = ++lastBlock;
+          if (known !== undefined) renamed.set(known, next);
+        }
+        used.add(next);
+        out.push({ key: next, items: [items[i]] });
+      }
     } else if (last && (i + 1) % SIZE) last.items.push(items[i]);
     else out.push({ key: ++lastBlock, items: [items[i]] });
   }

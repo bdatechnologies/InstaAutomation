@@ -129,7 +129,16 @@ import { InstagramGlyph, TelegramGlyph, WhatsAppGlyph } from './brandIcons';
 import { ChannelDot } from './ChannelDot';
 import EmojiPicker, { warmEmoji } from './EmojiPicker';
 import { appendSpoken, DictationStatus, MicButton, useDictation, VoiceBar } from './VoiceDictation';
-import { savedChatList, saveChatList } from '../chatListCache';
+import {
+  chatListPath,
+  listDepth,
+  MOST_CLOSED,
+  MOST_OPEN,
+  OLDER_STEP,
+  savedChatList,
+  saveChatList,
+  type ChatTotals,
+} from '../chatListCache';
 import { smallPhoto } from '../smallPhoto';
 import { useStillRows } from '../stillRows';
 
@@ -863,6 +872,17 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   useEffect(() => {
     if (threadsLoaded) saveChatList(projectId, threads);
   }, [projectId, threads, threadsLoaded]);
+  const [totals, setTotals] = useState<ChatTotals>(() => listDepth(projectId).totals);
+  const takeTotals = (res: Response) => {
+    try {
+      const t: ChatTotals = JSON.parse(res.headers.get('X-Chat-Totals') ?? '');
+      listDepth(projectId).totals = t;
+      setTotals(t);
+    } catch {
+      /* an older server: the counts are of what is loaded */
+    }
+  };
+  const [loadingOlderChats, setLoadingOlderChats] = useState(false);
   const [articleBusy, setArticleBusy] = useState(false);
   const [articleNote, setArticleNote] = useState<string | null>(null);
   const [filter, setFilter] = useKeptState<InboxFilter>('inbox.filter', startList ?? 'open');
@@ -925,6 +945,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     const saved = typeof window !== 'undefined' ? window.localStorage.getItem('instaflow:inbox_sort') : null;
     return LIST_SORTS.some((o) => o.value === saved) ? (saved as ListSort) : 'newest';
   });
+  // Sorted by oldest or longest waiting, the chats that aren't loaded belong at the top.
+  const olderOnTop = listSort === 'oldest' || listSort === 'waiting';
   const changeListSort = (next: ListSort) => {
     setListSort(next);
     try {
@@ -1496,16 +1518,53 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     try {
       let res: Response;
       try {
-        res = await api('/api/inbox/threads');
+        res = await api(chatListPath(projectId));
       } catch {
         return; // offline: the live connection catches up when it reconnects
       }
       if (res.ok) {
         const data: ThreadItem[] = await res.json();
+        if (nr >= asked.full) takeTotals(res);
         show(data);
       }
     } finally {
       setLoadingThreads(false);
+    }
+  };
+
+  const heldRow = useRef<{ row: HTMLElement; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const held = heldRow.current;
+    const box = threadListRef.current;
+    if (held?.row.isConnected && box) box.scrollTop += held.row.getBoundingClientRect().top - held.top;
+  }); // every redraw while they load: the guesses can be put right in any of them
+  /** The next thousand: the list asks for more from now on, also when it refreshes. */
+  const loadOlderChats = async (which: 'open' | 'closed') => {
+    if (loadingOlderChats) return;
+    const depth = listDepth(projectId);
+    const before = depth[which];
+    depth[which] = Math.min(which === 'open' ? MOST_OPEN : MOST_CLOSED, Math.floor(before / OLDER_STEP) * OLDER_STEP + OLDER_STEP);
+    setLoadingOlderChats(true);
+    // Rows never on screen only have a guessed height, put right as the new ones come: the chat
+    // at the top of the screen is held where it is.
+    const box = threadListRef.current;
+    const edge = box?.getBoundingClientRect().top ?? 0;
+    const holdRow = () => {
+      const row = Array.from(box?.querySelectorAll<HTMLElement>('[data-thread]') ?? []).find((e) => e.getBoundingClientRect().bottom > edge);
+      heldRow.current = row && !olderOnTop ? { row, top: row.getBoundingClientRect().top } : null;
+    };
+    if (olderOnTop) box?.scrollTo({ top: 0 }); // where they will be
+    holdRow();
+    box?.addEventListener('scroll', holdRow, { passive: true });
+    const asked = listRequests.current;
+    const last = asked.full;
+    try {
+      await loadThreads();
+    } finally {
+      if (asked.full === last) depth[which] = before; // it never came: the button asks again
+      setLoadingOlderChats(false);
+      box?.removeEventListener('scroll', holdRow);
+      requestAnimationFrame(() => (heldRow.current = null));
     }
   };
 
@@ -1514,14 +1573,16 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     const asked = listRequests.current;
     const nr = ++asked.last;
     let data: ThreadItem[];
+    let res: Response;
     try {
-      const res = await api(`/api/inbox/threads?${ids.map((id) => `ids=${encodeURIComponent(id)}`).join('&')}`);
+      res = await api(`/api/inbox/threads?${ids.map((id) => `ids=${encodeURIComponent(id)}`).join('&')}`);
       if (!res.ok) return;
       data = await res.json();
     } catch {
       return; // offline: the live connection catches up when it reconnects
     }
     if (nr < asked.full) return;
+    if (nr === asked.last) takeTotals(res);
     const mine = new Set(ids.filter((id) => (asked.chats.get(id) ?? 0) < nr));
     mine.forEach((id) => asked.chats.set(id, nr));
     const fresh = data.filter((t) => mine.has(t.subscriber_id));
@@ -3694,9 +3755,75 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     return { status, channel, tag, ...n };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [threads, filter, channelFilter, minute, effectiveCurrentUser]);
-  const countIn = (st: ConversationStatus) => counts.status[st] ?? 0;
-  const channelCount = (c: ChannelFilter) => counts.channel[c] ?? 0;
+  // Chats that exist but aren't loaded, worked out as the totals come in (always along with the
+  // chats), so what is done here still shows in the counts at once.
+  const hidden = useMemo(() => {
+    const left: Record<string, Record<string, number>> = {};
+    for (const [st, byChannel] of Object.entries(totals)) {
+      const here: Record<string, number> = (left[st] = {});
+      for (const [ch, n] of Object.entries(byChannel)) {
+        const c = channelOf({ channel: ch });
+        here[c] = (here[c] ?? 0) + n;
+      }
+    }
+    for (const t of threads) {
+      const here = t.status === 'blocked' ? undefined : left[statusOf(t)];
+      if (here) here[channelOf(t)] -= 1;
+    }
+    return left;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [totals]);
+  const hiddenIn = (st: string, c: ChannelFilter) =>
+    Object.entries(hidden[st] ?? {}).reduce((sum, [ch, n]) => (c === 'all' || c === ch ? sum + Math.max(0, n) : sum), 0);
+  const countIn = (st: ConversationStatus) => (counts.status[st] ?? 0) + hiddenIn(st, channelFilter);
+  /** Folders only the loaded chats are counted for: "12+" while older open ones aren't loaded. */
+  const plus = (n: number) => (n > 0 && hiddenIn('open', 'all') > 0 ? `${n}+` : String(n));
+  const countText = (f: { id: InboxFilter; count: number }) =>
+    f.id === 'unassigned' || f.id === 'overdue' ? plus(f.count) : String(f.count);
+  const statusPicked = filter === 'open' || filter === 'snoozed' || filter === 'closed';
+  const channelCount = (c: ChannelFilter) => (counts.channel[c] ?? 0) + (statusPicked ? hiddenIn(filter, c) : 0);
+  // Needs reply, Mine, Priority, Snoozed and Blocked always have all their open chats.
+  const olderKind: 'open' | 'closed' | null = activeView
+    ? activeView.filters.status === 'closed'
+      ? 'closed'
+      : activeView.filters.status === 'snoozed'
+        ? null
+        : 'open'
+    : filter === 'closed'
+      ? 'closed'
+      : filter === 'open' || filter === 'unassigned' || filter === 'overdue'
+        ? 'open'
+        : null;
+  const olderLeft = olderKind && threadsLoaded ? hiddenIn(olderKind, activeView ? 'all' : channelFilter) : 0;
+  /** The heading's number: exact for Open and Closed, "12+" where only the loaded ones are known. */
+  const listCount =
+    olderLeft === 0
+      ? filteredThreads.length
+      : !activeView && !tagFilter && statusPicked
+        ? filteredThreads.length + olderLeft
+        : `${filteredThreads.length}+`;
+  const canLoadOlder =
+    olderKind !== null && listDepth(projectId)[olderKind] < (olderKind === 'open' ? MOST_OPEN : MOST_CLOSED);
+  const olderRow = searchResults === null && olderKind && olderLeft > 0 && (
+    <div data-older className="px-3 py-4 flex flex-col items-center gap-2 text-center">
+      <p className="text-xs text-zinc-500">
+        {olderLeft.toLocaleString('en-US')} older {olderKind} {olderLeft === 1 ? 'chat isn’t' : 'chats aren’t'} loaded yet.
+        {!canLoadOlder && ' Search finds them.'}
+      </p>
+      {canLoadOlder && (
+        <button
+          type="button"
+          disabled={loadingOlderChats}
+          onClick={() => void loadOlderChats(olderKind)}
+          className="h-8 px-3.5 rounded-full bg-white/[0.07] hover:bg-white/[0.11] text-[13px] font-medium text-zinc-200 disabled:opacity-60 transition-colors"
+        >
+          {loadingOlderChats ? 'Loading…' : 'Load older chats'}
+        </button>
+      )}
+    </div>
+  );
   const tagPicked = activeView ? null : tagFilter;
+  const more = olderLeft > 0;
   const tagRows = useMemo(
     () =>
       allTags.map((tg) => {
@@ -3718,12 +3845,12 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
               <span className="truncate">{tg}</span>
             </span>
             {cnt > 0 && (
-              <span className="text-[12px] tabular-nums text-zinc-500">{cnt}</span>
+              <span className="text-[12px] tabular-nums text-zinc-500">{more ? `${cnt}+` : cnt}</span>
             )}
           </button>
         );
       }),
-    [allTags, counts, tagPicked],
+    [allTags, counts, tagPicked, more],
   );
   const channelOptions: { id: ChannelFilter; label: string; icon: ReactNode; soon?: boolean }[] = [
     { id: 'all', label: 'All channels', icon: <Inbox className="w-4 h-4 text-sky-400" /> },
@@ -3969,7 +4096,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                     f.id === 'overdue' ? 'text-amber-400 font-semibold' : 'text-zinc-500'
                   }`}
                 >
-                  {f.count}
+                  {countText(f)}
                 </span>
               )}
             </button>
@@ -4043,7 +4170,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                 </span>
                 {viewCount(v.filters) > 0 && (
                   <span className={`text-[12px] tabular-nums text-zinc-500 ${v.can_edit ? 'group-hover:opacity-0' : ''}`}>
-                    {viewCount(v.filters)}
+                    {plus(viewCount(v.filters))}
                   </span>
                 )}
               </button>
@@ -4092,7 +4219,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                     {v.mine && <span className="shrink-0 text-[9px] uppercase tracking-wide text-sky-300/80">You</span>}
                   </span>
                   {viewCount(v.filters) > 0 && (
-                    <span className="text-[12px] tabular-nums text-zinc-500">{viewCount(v.filters)}</span>
+                    <span className="text-[12px] tabular-nums text-zinc-500">{plus(viewCount(v.filters))}</span>
                   )}
                 </button>
               ))}
@@ -4142,7 +4269,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                 <span className="text-[11px] text-zinc-600">Soon</span>
               ) : (
                 channelCount(c.id) > 0 && (
-                  <span className="text-[12px] tabular-nums text-zinc-500">{channelCount(c.id)}</span>
+                  <span className="text-[12px] tabular-nums text-zinc-500">{!activeView && (filter === 'unassigned' || filter === 'overdue') ? plus(channelCount(c.id)) : channelCount(c.id)}</span>
                 )
               )}
             </button>
@@ -4204,7 +4331,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                     : filterOptions.find((f) => f.id === filter)?.label || 'Open'}
               </span>
               {searchResults === null && (
-                <span className="shrink-0 text-[15px] font-medium tabular-nums text-zinc-500">{filteredThreads.length}</span>
+                <span className="shrink-0 text-[15px] font-medium tabular-nums text-zinc-500">{listCount}</span>
               )}
               <ChevronDown className="w-4 h-4 shrink-0 text-zinc-400" />
             </button>
@@ -4213,7 +4340,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                 'Search'
               ) : (
                 <>
-                  {filteredThreads.length}{' '}
+                  {listCount}{' '}
                   {activeViewId === PERSON_VIEW ? (filteredThreads.length === 1 ? 'chat' : 'chats') : activeView ? activeView.name : filterOptions.find((f) => f.id === filter)?.label || 'Open'}
                   {!activeView && tagFilter ? ` · #${tagFilter}` : ''}
                 </>
@@ -4340,7 +4467,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       key={f.id}
                       icon={<span className="block text-sky-400 [&>svg]:w-[18px] [&>svg]:h-[18px]">{FOLDER_ICONS[f.id]}</span>}
                       label={f.label}
-                      detail={String(f.count)}
+                      detail={countText(f)}
                       active={!activeView && filter === f.id}
                       onClick={() => {
                         setActiveViewId(null);
@@ -4353,7 +4480,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                   <SheetRow
                     icon={<User className="w-[18px] h-[18px] text-sky-400" />}
                     label={personView.name}
-                    detail={String(viewCount(personView.filters))}
+                    detail={plus(viewCount(personView.filters))}
                     active
                     onClick={() => setListsOpen(false)}
                   />
@@ -4368,7 +4495,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                         key={v.id}
                         icon={team ? <TeamIcon team={team} /> : <UsersRound className="w-[18px] h-[18px] text-sky-400" />}
                         label={v.name}
-                        detail={String(viewCount(v.filters))}
+                        detail={plus(viewCount(v.filters))}
                         active={activeViewId === v.id}
                         onClick={() => {
                           setActiveViewId(v.id);
@@ -4385,7 +4512,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                     key={v.id}
                     icon={<Star className="w-[18px] h-[18px] text-sky-400" />}
                     label={v.name}
-                    detail={String(viewCount(v.filters))}
+                    detail={plus(viewCount(v.filters))}
                     active={activeViewId === v.id}
                     onClick={() => {
                       setActiveViewId(v.id);
@@ -4455,7 +4582,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
               >
                 {v.id === PERSON_VIEW ? <User className="w-3 h-3" /> : v.id < 0 ? <UsersRound className="w-3 h-3" /> : v.shared && <Users className="w-3 h-3" />}
                 <span className="max-w-[9rem] truncate">{v.name}</span>
-                <span className="text-[10px] text-zinc-400">{viewCount(v.filters)}</span>
+                <span className="text-[10px] text-zinc-400">{plus(viewCount(v.filters))}</span>
               </button>
             ))}
             {activeView?.can_edit && (
@@ -4493,7 +4620,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                 }`}
               >
                 <span>{f.shortLabel}</span>
-                <span className="text-[10px] text-zinc-400">{f.count}</span>
+                <span className="text-[10px] text-zinc-400">{countText(f)}</span>
               </button>
             ))}
             {views.length === 0 && (
@@ -4607,6 +4734,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
               )}
             </>
           )}
+          {olderOnTop && olderRow}
           {searchResults === null && (
             <ListBlocks
               name="inbox"
@@ -4979,7 +5107,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
               ))}
             </div>
           )}
-          {searchResults === null && filteredThreads.length === 0 && !loadingThreads && (
+          {!olderOnTop && olderRow}
+          {searchResults === null && filteredThreads.length === 0 && !loadingThreads && !olderRow && (
             <div className="h-full flex flex-col justify-center">
               {!threadsLoaded ? (
                 <EmptyState small icon={Inbox} title="Couldn’t load your chats" action={{ label: 'Try again', onClick: () => void loadThreads() }} />

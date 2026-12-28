@@ -1,5 +1,6 @@
 import { flushSync } from 'react-dom';
 import { api, getProjectId, holdAnswersDuring } from './api';
+import { chatListPath } from './chatListCache';
 
 /**
  * The iPhone "zoom" between a row (a contact, a ticket, an automation) and what it opens (its chat,
@@ -27,7 +28,8 @@ const load = (path: string): Promise<unknown> =>
 
 /** Ask for the Inbox's chat list ahead of the Inbox itself, which takes it if it's opened by then. */
 export function preloadList(forMs = 3000) {
-  list = { project: getProjectId(), until: Date.now() + forMs, data: load('/api/inbox/threads') };
+  const project = getProjectId();
+  list = { project, until: Date.now() + forMs, data: load(project === null ? '/api/inbox/threads' : chatListPath(project)) };
 }
 
 /** Signing out: nothing loaded ahead is left for the next person. */

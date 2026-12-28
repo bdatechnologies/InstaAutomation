@@ -11,7 +11,19 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import String, case, cast, delete, desc, func, or_, select, text, update
+from sqlalchemy import (
+    ColumnElement,
+    String,
+    case,
+    cast,
+    delete,
+    desc,
+    func,
+    or_,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -465,45 +477,89 @@ async def _unread_counts(
     return {sid: int(n) for sid, n in rows if n}
 
 
-# The Inbox list holds every open/snoozed chat up to this many, plus the latest closed ones.
-MAX_ACTIVE_THREADS = 2000
+# What the Inbox list starts with; "Load older chats" asks for more. The most it may ask for
+# keeps one answer under the 32,767 values a database query can take.
+MAX_ACTIVE_THREADS = 1000
 MAX_CLOSED_THREADS = 200
+MAX_MUST_SEE = 2000
+MOST_OPEN = 20_000
+MOST_CLOSED = 10_000
 
 
 @router.get("/api/inbox/threads")
 async def list_threads(
     ids: Annotated[list[str] | None, Query(max_length=50)] = None,
+    open_limit: Annotated[int | None, Query(ge=1, le=MOST_OPEN)] = None,
+    closed_limit: Annotated[int | None, Query(ge=1, le=MOST_CLOSED)] = None,
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_inbox_project),
     user: dict[str, Any] = Depends(get_current_user),
 ) -> JSONResponse:
-    """The Inbox's chat list (see `_thread_rows`). Plain values already, so it is sent as it
-    is: checking and converting each one again took longer than the rest for a long list."""
-    return JSONResponse(await _thread_rows(db, project, user, ids))
+    """The Inbox's chat list (see `_thread_rows`), with the real totals in a header. Plain
+    values already, so it is sent as it is: checking and converting each one again took longer
+    than the rest for a long list."""
+    rows = await _thread_rows(db, project, user, ids, open_limit, closed_limit)
+    totals = json.dumps(await _chat_totals(db, project))
+    return JSONResponse(rows, headers={"X-Chat-Totals": totals})
+
+
+def _must_see(user: dict[str, Any]) -> ColumnElement[bool]:
+    """Chats the list shows however old they are: someone is waiting for the team, or they are
+    in a folder of this person's own."""
+    me = str(user.get("sub") or "")
+    meta = Lead.metadata_json
+    return or_(
+        Lead.needs_human.is_(True),
+        Lead.conversation_status == SNOOZED,
+        Lead.status == BLOCKED,
+        meta["priority"].as_boolean().is_(True),
+        meta["assigned_to"].as_string() == me,
+        cast(meta["unread_mentions"], String).contains(f'"{me}"', autoescape=True),
+    )
+
+
+async def _chat_totals(db: AsyncSession, project: Project) -> dict[str, dict[str, int]]:
+    """How many chats there really are, by status and channel (blocked ones aside)."""
+    rows = await db.execute(
+        select(Lead.conversation_status, Lead.channel, func.count())
+        .where(Lead.project_id == project.id, Lead.status != BLOCKED, *visible_clause(project))
+        .group_by(Lead.conversation_status, Lead.channel)
+    )
+    totals: dict[str, dict[str, int]] = {}
+    for state, channel, n in rows.all():
+        totals.setdefault(state, {})[channel] = int(n)
+    return totals
 
 
 async def _thread_rows(
-    db: AsyncSession, project: Project, user: dict[str, Any], ids: list[str] | None = None
+    db: AsyncSession,
+    project: Project,
+    user: dict[str, Any],
+    ids: list[str] | None = None,
+    open_limit: int | None = None,
+    closed_limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """List the project's chats ordered by most recent inbound activity: every open or
-    snoozed chat (the work queue: none may go missing, the folder counts come from this),
-    plus the most recent closed ones. With `ids`, only those chats: the screen asks for the
-    ones that just changed instead of the whole list."""
+    """List the project's chats ordered by most recent inbound activity: the newest open ones,
+    every older one that must be seen (`_must_see`), and the newest closed ones. With `ids`,
+    only those chats: the screen asks for the ones that just changed instead of the whole list."""
     only = [Lead.subscriber_id.in_(ids)] if ids else []
     order = (desc(Lead.last_inbound_at).nulls_last(), desc(Lead.created_at))
-    active = (
-        await db.scalars(
-            select(Lead)
-            .where(
-                Lead.project_id == project.id,
-                Lead.conversation_status != "closed",
-                *visible_clause(project),
-                *only,
-            )
-            .order_by(*order)
-            .limit(MAX_ACTIVE_THREADS)
+    not_closed = (
+        select(Lead)
+        .where(
+            Lead.project_id == project.id,
+            Lead.conversation_status != "closed",
+            *visible_clause(project),
+            *only,
         )
-    ).all()
+        .order_by(*order)
+    )
+    first = open_limit or MAX_ACTIVE_THREADS
+    active = list((await db.scalars(not_closed.limit(first))).all())
+    if len(active) == first:  # there may be older ones
+        have = {ld.subscriber_id for ld in active}
+        must_see = not_closed.where(_must_see(user)).limit(MAX_MUST_SEE)
+        active += [ld for ld in (await db.scalars(must_see)).all() if ld.subscriber_id not in have]
     closed = (
         await db.scalars(
             select(Lead)
@@ -514,7 +570,7 @@ async def _thread_rows(
                 *only,
             )
             .order_by(*order)
-            .limit(MAX_CLOSED_THREADS)
+            .limit(closed_limit or MAX_CLOSED_THREADS)
         )
     ).all()
     leads = sorted(

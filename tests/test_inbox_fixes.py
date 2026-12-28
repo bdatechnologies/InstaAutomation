@@ -2,6 +2,7 @@
 when the bot steps back, delete/notes permissions, quiet loads, and the live connection's
 access checks."""
 
+import json
 import time
 from typing import Any
 
@@ -72,6 +73,53 @@ async def test_open_chats_never_drop_off_the_list(
     first = next(t for t in threads if t["subscriber_id"] == "web:old-open0")
     assert first["last_message"] == "hi web:old-open0"
     assert first["waiting_since_ms"] == 100  # bot off: the customer waits for a person
+
+
+async def test_older_chats_load_on_request_and_urgent_ones_always(
+    api_client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, _ = await _setup(api_client, db_session)
+    monkeypatch.setattr(inbox_routes, "MAX_ACTIVE_THREADS", 2)
+    monkeypatch.setattr(inbox_routes, "MAX_CLOSED_THREADS", 1)
+    me = get_settings().ADMIN_USERNAME
+    for i in range(12):
+        _chat(db_session, project, f"web:{i}", 100 + i)
+    for i in range(3):
+        _chat(db_session, project, f"web:c{i}", 10 + i, status="closed")
+    await db_session.commit()
+    old: dict[str, dict[str, Any]] = {
+        "web:0": {"needs_human": True},
+        "web:1": {"conversation_status": "snoozed"},
+        "web:2": {"status": "blocked"},
+        "web:3": {"metadata_json": {"priority": True}},
+        "web:4": {"metadata_json": {"assigned_to": me}},
+        "web:5": {"metadata_json": {"unread_mentions": [me]}},
+        "web:6": {"metadata_json": {"assigned_to": "ravi", "priority": False,
+                                    "unread_mentions": [me + "2"]}},
+    }
+    for sid, values in old.items():
+        lead = await db_session.get(Lead, (project.id, sid))
+        assert lead is not None
+        for key, value in values.items():
+            setattr(lead, key, value)
+    await db_session.commit()
+
+    async def listed(**params: Any) -> tuple[set[str], dict[str, dict[str, int]]]:
+        res = await api_client.get("/api/inbox/threads", params=params)
+        assert res.status_code == 200
+        subs = [t["subscriber_id"] for t in res.json()]
+        assert len(subs) == len(set(subs))
+        return set(subs), json.loads(res.headers["X-Chat-Totals"])
+
+    urgent = {f"web:{i}" for i in range(6)}
+    totals = {"open": {"web": 10}, "snoozed": {"web": 1}, "closed": {"web": 3}}
+    assert await listed() == (urgent | {"web:10", "web:11", "web:c2"}, totals)
+    assert await listed(ids=["web:7"]) == ({"web:7"}, totals)
+    newest = {f"web:{i}" for i in range(7, 12)}
+    assert (await listed(open_limit=5, closed_limit=2))[0] == urgent | newest | {"web:c2", "web:c1"}
+    assert len((await listed(open_limit=12, closed_limit=10))[0]) == 15
+    too_many = await api_client.get("/api/inbox/threads", params={"open_limit": 20_001})
+    assert too_many.status_code == 422
 
 
 async def test_only_the_changed_chats_can_be_asked_for(

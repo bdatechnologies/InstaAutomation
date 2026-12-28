@@ -1302,8 +1302,10 @@ async def merge_chats(
         raise HTTPException(status_code=400, detail="Pick a different chat to merge.")
     main = await _get_lead(db, project, subscriber_id)
     other = await _get_lead(db, project, other_id)
-    await lock_lead(db, main)
-    await lock_lead(db, other)
+    # Always in the same order: merging the same two both ways at once would otherwise lock
+    # each one's half and wait for the other forever.
+    for lead in sorted((main, other), key=lambda ld: ld.subscriber_id):
+        await lock_lead(db, lead)
     main_meta = dict(main.metadata_json or {})
     other_meta = dict(other.metadata_json or {})
     if main_meta.get("merged_into"):

@@ -113,7 +113,8 @@ export function PageTour({ steps, open, onClose }: { steps: TourStep[]; open: bo
   const [cardEl, setCardEl] = useState<HTMLDivElement | null>(null);
 
   // Steps whose element isn't on screen (e.g. a button that only shows later) are skipped.
-  const shown = steps.filter((s) => !s.target || findTarget(s) !== null);
+  // Closed, nothing is measured: this runs each time the page around it is drawn.
+  const shown = open ? steps.filter((s) => !s.target || findTarget(s) !== null) : [];
   const step = shown[Math.min(index, shown.length - 1)];
   const last = index >= shown.length - 1;
 

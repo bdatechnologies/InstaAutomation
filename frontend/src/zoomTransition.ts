@@ -1,5 +1,5 @@
 import { flushSync } from 'react-dom';
-import { api, getProjectId, holdAnswersDuring } from './api';
+import { api, getProjectId, holdAnswersDuring, stillness } from './api';
 import { chatListPath } from './chatListCache';
 
 /**
@@ -9,8 +9,8 @@ import { chatListPath } from './chatListCache';
  * A row is marked with data-zoom-id ("c:<chat>", "t:<ticket>" or "f:<automation>"), what flies with data-vt="face"
  * and "name", and the part of the page that scrolls with data-zoom-scroll.
  *
- * Uses the browser's View Transitions (what moves where is in index.css, "zoom"). Browsers
- * without it, and people who ask for less motion, simply switch pages.
+ * Uses the browser's View Transitions (what moves where is in index.css, "zoom"). Phones, where it
+ * is barely seen, browsers without it, and people who ask for less motion, simply switch pages.
  */
 
 /** The most the click may wait for the chat's messages, so they're there as it opens. */
@@ -21,10 +21,12 @@ let preload: { key: string; at: number; data: Promise<unknown> } | null = null;
 let list: { project: number | null; until: number; data: Promise<unknown> } | null = null;
 const keyOf = (id: string) => `${getProjectId()}:${id}`;
 
+/** Reading a long answer takes a moment too, so it is held once more: the zoom may have begun. */
 const load = (path: string): Promise<unknown> =>
-  api(path)
+  api(path, {}, true)
     .then((r) => (r.ok ? r.json() : null))
-    .catch(() => null);
+    .catch(() => null)
+    .then((data) => stillness(true).then(() => data));
 
 /** Ask for the Inbox's chat list ahead of the Inbox itself, which takes it if it's opened by then. */
 export function preloadList(forMs = 3000) {
@@ -64,10 +66,7 @@ let flow: { id: number; at: number; data: Promise<unknown> } | null = null;
 
 /** Start loading an automation as its row is pressed. */
 export function preloadFlow(id: number) {
-  const data = api(`/api/flows/${id}`)
-    .then((r) => (r.ok ? r.json() : null))
-    .catch(() => null);
-  flow = { id, at: Date.now(), data };
+  flow = { id, at: Date.now(), data: load(`/api/flows/${id}`) };
 }
 
 /** The automation being preloaded, once, if it is this one and only just asked for. */
@@ -95,6 +94,14 @@ let latest: ViewTransition | null = null;
 export const zoomLanded = (): Promise<unknown> =>
   document.documentElement.dataset.zoom && latest ? latest.finished.catch(() => undefined) : Promise.resolve();
 
+/** The list behind a chat that is opening: only what will be seen is drawn, and on phones nothing. */
+export const rowsToOpenWith = (): number | null => {
+  if (!opening) return null;
+  return isPhone() ? 0 : 1;
+};
+let opening = false;
+const isPhone = () => window.innerWidth < 768;
+
 /** How far down the list that is being landed on was scrolled; null when not coming back. */
 export const landingAt = () => (landing ? left.top : null);
 let landing = false;
@@ -102,16 +109,19 @@ let landing = false;
 let left = { row: '', top: 0 }; // how far the list was scrolled when a row was opened
 
 function run(direction: 'open' | 'back', update: () => void | Promise<void>, instant: () => void) {
-  if (!document.startViewTransition || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+  const root = document.documentElement;
+  if (!document.startViewTransition || isPhone() || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    delete root.dataset.zoomParts;
+    delete root.dataset.zoomTo;
+    document.querySelectorAll(`.${ROW}`).forEach((el) => el.classList.remove(ROW));
     instant();
     return;
   }
-  const root = document.documentElement;
   root.dataset.zoom = direction;
   const transition = document.startViewTransition(update);
   latest = transition;
-  // From the moment the new page is in place (its first load is worth waiting for) until it lands.
-  transition.updateCallbackDone.then(() => holdAnswersDuring(transition.finished)).catch(() => undefined);
+  // From the click until it lands, only the chat itself is let in, while the page is being built.
+  holdAnswersDuring(transition.finished, transition.updateCallbackDone);
   transition.ready.catch(() => undefined); // skipped (a newer one started, or the tab is hidden)
   void transition.finished
     .catch(() => undefined)
@@ -135,7 +145,12 @@ export function zoomIntoFlow(id: number, show: () => void) {
   zoomIntoRow(`f:${id}`, show);
 }
 
-function zoomIntoRow(rowId: string, show: () => void) {
+function zoomIntoRow(rowId: string, page: () => void) {
+  const show = () => {
+    opening = !rowId.startsWith('f:');
+    flushSync(page);
+    opening = false;
+  };
   document.querySelectorAll(`.${ROW}`).forEach((el) => el.classList.remove(ROW));
   const row = rowOf(rowId);
   row?.classList.add(ROW);
@@ -145,7 +160,7 @@ function zoomIntoRow(rowId: string, show: () => void) {
   run(
     'open',
     async () => {
-      flushSync(show);
+      show();
       const until = performance.now() + WAIT_MS;
       while (performance.now() < until && !document.querySelector('[data-vt="chat"][data-loaded="true"]')) {
         await new Promise((r) => window.setTimeout(r, 10));

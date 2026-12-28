@@ -29,7 +29,7 @@ export function SearchHints({
     return () => window.clearInterval(timer);
   }, [opensReady, words.length]);
   return (
-    <span ref={ref} aria-hidden className={`search-hints pointer-events-none absolute inset-y-0 flex items-center text-zinc-500 ${className}`}>
+    <span ref={ref} aria-hidden className={`search-hints pointer-events-none absolute inset-y-0 flex items-center text-zinc-400 ${className}`}>
       <span className="search-hints-words">
         {at.last >= 0 && (
           <span key={`out-${at.last}-${at.now}`} className="search-hint-out">

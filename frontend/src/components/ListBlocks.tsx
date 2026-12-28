@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { landingAt, zoomLanded } from '../zoomTransition';
+import { landingAt, rowsToOpenWith, zoomLanded } from '../zoomTransition';
 
 /** Long lists in blocks: far from the screen only a block's height is left (Tickets, Contacts,
     Help Center, Knowledge). */
@@ -60,6 +60,8 @@ function ListBlock<T>({ items, row, name, before }: { items: T[]; row: (item: T)
   // Back from a chat: only the rows that will be on screen, so the chat starts moving at once.
   const [near, setNear] = useState(() => {
     const [at, high] = [landingAt(), seenRows.get(sizeName(name))];
+    const opening = rowsToOpenWith();
+    if (at === null && opening !== null) return before < opening;
     if (at === null || !high) return before < FIRST;
     return before * high < at + window.innerHeight && (before + items.length) * high > at;
   });

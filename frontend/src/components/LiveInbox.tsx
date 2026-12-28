@@ -5,7 +5,7 @@ import { keepValue, useKeptState } from '../reloadMemory';
 import { TicketCard } from './TicketCard';
 import { SlidingPill } from './SlidingPill';
 import { NOTIFICATIONS_REFRESH_EVENT } from './NotificationBell';
-import { api, getProjectId, jsonBody, downloadFile, TZ_OFFSET_MIN } from '../api';
+import { api, getProjectId, jsonBody, downloadFile, stillness, TZ_OFFSET_MIN } from '../api';
 import {
   addReply,
   deliverReply,
@@ -27,7 +27,7 @@ import { QUICK_KEYS, openQuickSearch } from './QuickSearch';
 import { moveNewMessages, useListEntry, useListMotion, type ShownChat } from '../inboxMotion';
 import { useSpringyMessages } from '../springyChat';
 import { useChatCards } from '../chatCards';
-import { preloadChat, takePreloadedChat, takePreloadedList } from '../zoomTransition';
+import { preloadChat, takePreloadedChat, takePreloadedList, zoomLanded } from '../zoomTransition';
 import { DarkSelect } from './DarkSelect';
 import { InfoTip } from './SettingsUi';
 import { FieldInput, useCustomFields, type FieldValue } from './CustomFields';
@@ -531,8 +531,18 @@ function snoozeOptions(): { label: string; until: number }[] {
   ];
 }
 
+/** Made once: making a formatter takes far longer than using it, and every row of a list has a time. */
+const WHEN = new Intl.DateTimeFormat([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+const LIST_TIME = new Intl.DateTimeFormat([], { hour: 'numeric', minute: '2-digit' });
+const LIST_DAY = new Intl.DateTimeFormat([], { weekday: 'short' });
+const LIST_DATE = new Intl.DateTimeFormat([], { day: 'numeric', month: 'short' });
+const LIST_YEAR = new Intl.DateTimeFormat([], { day: 'numeric', month: 'short', year: 'numeric' });
+const DAY_LABEL = new Intl.DateTimeFormat([], { month: 'short', day: 'numeric' });
+const FULL_DATE = new Intl.DateTimeFormat([], { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+const HOVER_DATE = new Intl.DateTimeFormat([], { dateStyle: 'medium', timeStyle: 'short' });
+
 function formatWhen(ms: number): string {
-  return new Date(ms).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+  return WHEN.format(ms);
 }
 
 function initialsOf(name: string | null | undefined): string {
@@ -556,14 +566,10 @@ export function formatListTime(ms: number, now: number): string {
   const at = new Date(ms);
   const today = new Date(now);
   const dayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
-  if (ms >= dayStart) return at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  if (ms >= dayStart) return LIST_TIME.format(ms);
   if (ms >= dayStart - 86_400_000) return 'Yesterday';
-  if (ms >= dayStart - 6 * 86_400_000) return at.toLocaleDateString([], { weekday: 'short' });
-  return at.toLocaleDateString([], {
-    day: 'numeric',
-    month: 'short',
-    ...(at.getFullYear() !== today.getFullYear() ? { year: 'numeric' } : {}),
-  });
+  if (ms >= dayStart - 6 * 86_400_000) return LIST_DAY.format(ms);
+  return (at.getFullYear() !== today.getFullYear() ? LIST_YEAR : LIST_DATE).format(ms);
 }
 
 const GROUP_MS = 2 * 60 * 1000; // same sender within 2 minutes: one group, one time
@@ -592,7 +598,7 @@ function formatDayLabel(ms: number): string {
   const diffDays = Math.round((startOfDay(now) - startOfDay(d)) / 86_400_000);
   if (diffDays === 0) return 'Today';
   if (diffDays === 1) return 'Yesterday';
-  return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: d.getFullYear() !== now.getFullYear() ? 'numeric' : undefined });
+  return (d.getFullYear() !== now.getFullYear() ? LIST_YEAR : DAY_LABEL).format(ms);
 }
 
 const CHANNEL_NAMES: Record<string, string> = {
@@ -622,13 +628,7 @@ function formatRelative(ms: number): string {
 
 function formatFullDate(ms: number | null | undefined): string {
   if (!ms) return '-';
-  return new Date(ms).toLocaleString([], {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  });
+  return FULL_DATE.format(ms);
 }
 
 function getMessageAttachments(m: MessageItem): { type: string; url: string; name?: string; size?: number }[] {
@@ -1514,7 +1514,13 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     };
     // Asked for ahead: shown first, then refreshed for what changed since.
     const early = await takePreloadedList();
-    if (Array.isArray(early)) show(early as ThreadItem[]);
+    // Nothing would be gained by drawing it now: the list is behind the chat (phones), or there.
+    let fresh = false;
+    if (Array.isArray(early)) {
+      if (savedChatList(projectId) || !threadListRef.current?.offsetParent) {
+        void zoomLanded().then(() => window.setTimeout(() => !fresh && show(early as ThreadItem[]), 60));
+      } else show(early as ThreadItem[]);
+    }
     try {
       let res: Response;
       try {
@@ -1524,6 +1530,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       }
       if (res.ok) {
         const data: ThreadItem[] = await res.json();
+        await stillness();
+        fresh = true;
         if (nr >= asked.full) takeTotals(res);
         show(data);
       }
@@ -2319,7 +2327,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     window.clearTimeout(trimTimer.current);
     window.clearTimeout(olderTimer.current);
     // Adding messages takes a moment, so it is done while the scrolling pauses.
-    olderTimer.current = window.setTimeout(() => olderSoonRef.current(box), 120);
+    olderTimer.current = window.setTimeout(() => void zoomLanded().then(() => olderSoonRef.current(box)), 120);
     if (!isLongChat) return;
     const kept = drawnFromRef.current;
     if (box.scrollHeight - box.scrollTop - box.clientHeight < 64) {
@@ -4668,7 +4676,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                 <button
                   type="button"
                   onClick={openQuickSearch}
-                  aria-label="Quick search: pages and customers"
+                  aria-label={`${QUICK_KEYS} Go to any page or customer`}
                   className="quick-key max-md:hidden group"
                 >
                   {QUICK_KEYS}
@@ -4853,7 +4861,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                         <Star aria-label="Priority" className="w-3 h-3 shrink-0 self-center text-amber-400 fill-amber-400" />
                       )}
                       {chatNo ? (
-                        <span title="Another chat from the same person" className="shrink-0 text-[10.5px] text-zinc-500">
+                        <span title="Another chat from the same person" className="shrink-0 text-[10.5px] text-zinc-400">
                           Chat {chatNo}
                         </span>
                       ) : null}
@@ -4861,8 +4869,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                     {t.last_message_at ? (
                       <time
                         dateTime={new Date(t.last_message_at).toISOString()}
-                        title={`Last message ${new Date(t.last_message_at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`}
-                        className={`shrink-0 text-[12px] tabular-nums ${isUnread ? 'text-[#0a84ff] font-semibold' : 'text-zinc-500'}`}
+                        title={`Last message ${HOVER_DATE.format(t.last_message_at)}`}
+                        className={`shrink-0 text-[12px] tabular-nums ${isUnread ? 'text-[#0a84ff] font-semibold' : 'text-zinc-400'}`}
                       >
                         {formatListTime(t.last_message_at, nowTick)}
                       </time>
@@ -5276,7 +5284,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-1.5 text-[12px] text-zinc-500 truncate mt-px">
+                  <div className="flex items-center gap-1.5 text-[12px] text-zinc-400 truncate mt-px">
                     {who?.channel === 'web' ? (
                       <>
                         <BotGlyph className="w-3 h-3 shrink-0" />
@@ -5302,7 +5310,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       <span className="shrink-0">· Ended by visitor</span>
                     )}
                     {leadDetails?.assigned_to && (
-                      <span className="hidden sm:inline shrink-0 text-zinc-500">
+                      <span className="hidden sm:inline shrink-0 text-zinc-400">
                         · Assigned to {teamMembers.find((m) => m.username === leadDetails.assigned_to)?.display_name || leadDetails.assigned_to}
                       </span>
                     )}
@@ -8779,7 +8787,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                           >
                             <span className="shrink-0 text-[11.5px] tabular-nums text-zinc-500">#TKT-{t.id}</span>
                             <span className="flex-1 min-w-0 truncate text-[13px] text-white">{t.subject}</span>
-                            <span className="shrink-0 text-[10.5px] text-zinc-500">{already ? 'Linked' : t.status}</span>
+                            <span className="shrink-0 text-[10.5px] text-zinc-400">{already ? 'Linked' : t.status}</span>
                           </button>
                         );
                       })}
@@ -9199,7 +9207,7 @@ function ReplyTicks({
   if (at && bounce && bounce.at_ms >= at) {
     const label = `Not delivered${bounce.to ? ` to ${bounce.to}` : ''} · ${bounce.reason}`;
     return (
-      <span title={label} aria-label={label} className="shrink-0 inline-flex text-red-400">
+      <span role="img" title={label} aria-label={label} className="shrink-0 inline-flex text-red-400">
         <AlertTriangle className="w-3.5 h-3.5" strokeWidth={2} />
       </span>
     );
@@ -9216,6 +9224,7 @@ function ReplyTicks({
   const label = `${who} · ${state === 'read' ? seenWord : state === 'delivered' ? 'Delivered' : 'Sent'}`;
   return (
     <span
+      role="img"
       title={label}
       aria-label={label}
       className={`shrink-0 inline-flex transition-colors duration-300 ${state === 'read' ? 'text-[#53bdeb]' : 'text-[#8696a0]'}`}

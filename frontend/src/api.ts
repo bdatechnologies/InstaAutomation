@@ -212,26 +212,38 @@ export function setProjectId(id: number): void {
 }
 
 let motion: Promise<void> | null = null;
+let preparing = false;
 
 /**
  * While something big is moving on screen, answers wait until it has landed: each one redraws
- * the page, and that is what makes an animation stutter.
+ * the page, and that is what makes an animation stutter. Until `ready`, what was asked for ahead
+ * (the chat being opened) still gets through: the animation starts with it in place.
  */
-export function holdAnswersDuring(moving: Promise<unknown>): void {
-  const landed = Promise.race([moving, new Promise((r) => window.setTimeout(r, 1500))])
+export function holdAnswersDuring(moving: Promise<unknown>, ready?: Promise<unknown>): void {
+  const landed = Promise.race([moving, new Promise((r) => window.setTimeout(r, ready ? 3000 : 1500))])
     .catch(() => undefined)
     .then(() => new Promise<void>((r) => window.setTimeout(r, 40))) // let the last frame show first
     .then(() => {
       if (motion === landed) motion = null;
     });
   motion = landed;
+  preparing = !!ready;
+  const go = () => {
+    if (motion === landed) preparing = false;
+  };
+  ready?.then(go, go);
 }
 
-export async function api(path: string, init: RequestInit = {}): Promise<Response> {
+/** Waits while something big is moving. `ahead`: this was asked for ahead, see above. */
+export async function stillness(ahead = false): Promise<void> {
+  while (motion && !(ahead && preparing)) await motion;
+}
+
+export async function api(path: string, init: RequestInit = {}, ahead = false): Promise<Response> {
   const headers = new Headers(init.headers);
   if (currentProjectId !== null && !headers.has('X-Project-Id')) headers.set('X-Project-Id', String(currentProjectId));
   const res = await fetch(path, { ...init, headers });
-  while (motion) await motion;
+  await stillness(ahead);
   return res;
 }
 

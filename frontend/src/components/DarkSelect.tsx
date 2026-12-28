@@ -81,7 +81,7 @@ export function DarkSelect({
     <div ref={rootRef} className={`relative ${className}`}>
       <button
         type="button"
-        aria-label={ariaLabel}
+        aria-label={ariaLabel && current ? `${ariaLabel}: ${current.label}` : ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open}
         disabled={disabled}

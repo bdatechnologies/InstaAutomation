@@ -1,7 +1,7 @@
 import { Component, Fragment, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type MouseEvent as ReactMouseEvent } from 'react';
 import Lenis from 'lenis';
 import { stopSending } from './outbox';
-import { zoomBackToRow, zoomIntoChat, zoomIntoFlow } from './zoomTransition';
+import { zoomBackToRow, zoomIntoChat, zoomIntoFlow, zoomLanded } from './zoomTransition';
 import { forgetReload, keptValue, useKeptState } from './reloadMemory';
 import { BoneApp, BonePage } from './components/Skeleton';
 import type { Account } from './Gate';
@@ -245,8 +245,10 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     const desktopMq = window.matchMedia('(pointer: fine) and (min-width: 768px)');
     const motionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
     let lenis: Lenis | null = null;
+    let gone = false;
 
     const sync = () => {
+      if (gone) return;
       const shouldEnable = desktopMq.matches && !motionMq.matches;
       if (shouldEnable && !lenis) {
         lenis = new Lenis({
@@ -271,13 +273,14 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     stopGlideRef.current = () => {
       lenis?.destroy();
       lenis = null;
-      sync();
+      void zoomLanded().then(sync); // it measures the page, which would hold up a zoom
     };
     desktopMq.addEventListener('change', sync);
     motionMq.addEventListener('change', sync);
     return () => {
       desktopMq.removeEventListener('change', sync);
       motionMq.removeEventListener('change', sync);
+      gone = true;
       lenis?.destroy();
     };
   }, []);
@@ -1465,7 +1468,6 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
             <button
               ref={projectBtnRef}
               type="button"
-              aria-label={`Project: ${currentProject?.name ?? ''}`}
               aria-haspopup={projects.length > 1 ? 'menu' : undefined}
               aria-hidden={sidebarOpen}
               tabIndex={sidebarOpen ? -1 : undefined}
@@ -1488,7 +1490,8 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
               }}
               className="w-full h-9 rounded-lg border border-[#262629] flex items-center text-xs font-bold text-white uppercase apple-press bg-[#1c1c1f] hover:bg-[#262629] aria-expanded:bg-[#262629]"
             >
-              <span className="side-letter w-9 text-center">{(currentProject?.name ?? '?').charAt(0)}</span>
+              <span className="sr-only">Project: {currentProject?.name ?? ''}</span>
+              <span aria-hidden className="side-letter w-9 text-center">{(currentProject?.name ?? '?').charAt(0)}</span>
             </button>
             {/* Open, the picker lies over the letter. */}
             <div className="side-over absolute inset-0">

@@ -17,25 +17,38 @@ const WAIT_MS = 90;
 const ROW = 'zoom-row';
 
 let preload: { key: string; at: number; data: Promise<unknown> } | null = null;
-let list: { project: number | null; at: number; data: Promise<unknown> } | null = null;
+let list: { project: number | null; until: number; data: Promise<unknown> } | null = null;
 const keyOf = (id: string) => `${getProjectId()}:${id}`;
+
+const load = (path: string): Promise<unknown> =>
+  api(path)
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null);
+
+/** Ask for the Inbox's chat list ahead of the Inbox itself, which takes it if it's opened by then. */
+export function preloadList(forMs = 3000) {
+  list = { project: getProjectId(), until: Date.now() + forMs, data: load('/api/inbox/threads') };
+}
+
+/** Signing out: nothing loaded ahead is left for the next person. */
+export function forgetPreloads() {
+  preload = null;
+  list = null;
+  flow = null;
+}
 
 /** Start loading a chat as the row is pressed. Not yet "seen": the Inbox does that on opening. */
 export function preloadChat(id: string, withList = true) {
-  const load = (path: string): Promise<unknown> =>
-    api(path)
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null);
   const at = Date.now();
   preload = { key: keyOf(id), at, data: load(`/api/inbox/threads/${id}?limit=100&seen=false`) };
-  if (withList) list = { project: getProjectId(), at, data: load('/api/inbox/threads') };
+  if (withList) preloadList();
 }
 
 /** The Inbox's chat list, asked for along with the chat. */
 export function takePreloadedList(): Promise<unknown> | null {
   const l = list;
   list = null;
-  return l && l.project === getProjectId() && Date.now() - l.at < 3000 ? l.data : null;
+  return l && l.project === getProjectId() && Date.now() < l.until ? l.data : null;
 }
 
 /** The chat being preloaded, once, if it is this one and only just asked for. */

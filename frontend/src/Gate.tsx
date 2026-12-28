@@ -3,6 +3,8 @@ import type { AppProps } from './App';
 import LoginPage from './components/LoginPage';
 import { BoneApp } from './components/Skeleton';
 import { forgetChatLists } from './chatListCache';
+import { getProjectId } from './api';
+import { forgetPreloads, preloadList } from './zoomTransition';
 import { resolveTheme, saveTheme, savedTheme } from './theme';
 
 /* The front door. Someone who isn't signed in gets only the login page, which is small and quick.
@@ -51,6 +53,8 @@ const askSession = (): Promise<Account | null> =>
 // Both start before React does, so nothing waits in line.
 const firstAnswer = askSession();
 if (signedInBefore() || window.location.pathname !== '/') void loadApp().catch(() => undefined);
+// The Inbox refreshed: its chats load along with the app, not after it.
+if (signedInBefore() && window.location.pathname.startsWith('/inbox') && getProjectId() !== null) preloadList(10_000);
 
 export default function Gate() {
   const [account, setAccount] = useState<Account | null | undefined>(undefined);
@@ -84,6 +88,7 @@ export default function Gate() {
   const showLogin = useCallback(() => {
     remember(false);
     forgetChatLists();
+    forgetPreloads();
     const { pathname, search } = window.location;
     wanted.current = '';
     if (pathname !== '/' && !search) {

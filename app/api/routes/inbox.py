@@ -9,6 +9,7 @@ import uuid
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import String, case, cast, delete, desc, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -475,6 +476,14 @@ async def list_threads(
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_inbox_project),
     user: dict[str, Any] = Depends(get_current_user),
+) -> JSONResponse:
+    """The Inbox's chat list (see `_thread_rows`). Plain values already, so it is sent as it
+    is: checking and converting each one again took longer than the rest for a long list."""
+    return JSONResponse(await _thread_rows(db, project, user, ids))
+
+
+async def _thread_rows(
+    db: AsyncSession, project: Project, user: dict[str, Any], ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
     """List the project's chats ordered by most recent inbound activity: every open or
     snoozed chat (the work queue: none may go missing, the folder counts come from this),
@@ -630,6 +639,47 @@ async def list_threads(
             }
         )
     return threads
+
+
+OVERVIEW_THREADS = 5
+
+
+@router.get("/api/inbox/overview")
+async def inbox_overview(
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_inbox_project),
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """What the dashboard shows of the Inbox: the latest open chats, and how many open ones
+    need a reply or have nobody on them. Counted in the database, so it stays quick however
+    many chats there are (the whole list is only for the Inbox itself)."""
+    open_chats = (
+        Lead.project_id == project.id,
+        Lead.conversation_status == "open",
+        Lead.status != BLOCKED,
+        *visible_clause(project),
+    )
+    assignee = Lead.metadata_json["assigned_to"].as_string()
+    needs_reply, unassigned = (
+        await db.execute(
+            select(
+                func.count().filter(Lead.needs_human.is_(True)),
+                func.count().filter(func.coalesce(assignee, "") == ""),
+            )
+            .select_from(Lead)
+            .where(*open_chats)
+        )
+    ).one()
+    latest = (
+        await db.scalars(
+            select(Lead.subscriber_id)
+            .where(*open_chats)
+            .order_by(desc(Lead.last_inbound_at).nulls_last(), desc(Lead.created_at))
+            .limit(OVERVIEW_THREADS)
+        )
+    ).all()
+    threads = await _thread_rows(db, project, user, list(latest)) if latest else []
+    return {"threads": threads, "needs_reply": needs_reply, "unassigned": unassigned}
 
 
 def _snippet(text: str, q: str, width: int = 70) -> str:

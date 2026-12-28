@@ -114,10 +114,12 @@ async def notify_new_message(project_id: int, subscriber_id: str, text: str) -> 
         return
     try:
         async with AsyncSessionLocal() as db:
+            # Locked, so two messages at once take turns: the second finds the first one's entry
+            # and refreshes it, instead of both adding one.
             lead = await db.scalar(
-                select(Lead).where(
-                    Lead.project_id == project_id, Lead.subscriber_id == subscriber_id
-                )
+                select(Lead)
+                .where(Lead.project_id == project_id, Lead.subscriber_id == subscriber_id)
+                .with_for_update()
             )
             await add_notifications(
                 db,

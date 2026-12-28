@@ -785,11 +785,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     enabled: true,
     tab,
     username,
-    openThread: (subId) => {
-      setSelectedContactId(null);
-      window.setTimeout(() => setSelectedContactId(subId), 0); // re-open even if it was the last one
-      setTab('inbox');
-    },
+    openThread: (pid, subId) => openFromBell(pid, subId, 'message'),
   });
 
   const handleLogout = async () => {

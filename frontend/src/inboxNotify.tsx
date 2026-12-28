@@ -221,7 +221,8 @@ export function useInboxNotifications(opts: {
   enabled: boolean;
   tab: string;
   username: string;
-  openThread: (subscriberId: string) => void;
+  /** The project comes along: another one may be open by the time a pop-up is clicked. */
+  openThread: (projectId: number, subscriberId: string) => void;
 }) {
   const { projectId, enabled, tab } = opts;
   const usernameRef = useRef(opts.username);
@@ -296,7 +297,7 @@ export function useInboxNotifications(opts: {
       });
       n.onclick = () => {
         window.focus();
-        openRef.current(subId);
+        openRef.current(projectId, subId);
         n.close();
       };
     };
@@ -313,7 +314,7 @@ export function useInboxNotifications(opts: {
       });
       n.onclick = () => {
         window.focus();
-        openRef.current(subId);
+        openRef.current(projectId, subId);
         n.close();
       };
     };

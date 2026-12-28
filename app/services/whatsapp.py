@@ -29,6 +29,8 @@ from app.models.message import Message
 from app.models.project import Project
 from app.services import tickets as ticket_svc
 from app.services.conversations import (
+    add_contact,
+    already_saved,
     lock_lead,
     mark_receipt,
     publish_status,
@@ -488,18 +490,22 @@ async def import_message(
     if lead is None and not is_wanted(project, text):
         return None  # someone private: nothing about them is kept
     name = str(event.get("name") or "").strip()[:256]
-    prior_lead_missing = lead is None
+    prior_lead_missing = False
     if lead is None:
-        lead = Lead(
-            project_id=project.id,
-            subscriber_id=subscriber_id,
-            channel="whatsapp",
-            first_name=name or (f"+{number}" if number else "WhatsApp contact"),
+        lead, prior_lead_missing = await add_contact(
+            db,
+            Lead(
+                project_id=project.id,
+                subscriber_id=subscriber_id,
+                channel="whatsapp",
+                first_name=name or (f"+{number}" if number else "WhatsApp contact"),
+            ),
         )
-        db.add(lead)
     elif name and (not lead.first_name or lead.first_name.startswith("+")):
         lead.first_name = name
     await lock_lead(db, lead)
+    if await already_saved(db, project.id, mid):
+        return None  # sent again while the first try was still being saved
     meta = dict(lead.metadata_json or {})
     meta["wa_chat"] = chat
     if number:

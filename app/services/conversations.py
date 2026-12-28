@@ -7,6 +7,7 @@ the contact reopens it, and a snooze ends on its own when its time is up.
 from typing import Any
 
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.redis import publish_inbox_event
@@ -49,6 +50,37 @@ async def lock_lead(db: AsyncSession, lead: Lead) -> None:
     """
     await db.flush()
     await db.refresh(lead, with_for_update=True)
+
+
+async def add_contact(db: AsyncSession, lead: Lead) -> tuple[Lead, bool]:
+    """Save a new contact. Returns it, and whether it really was new.
+
+    Someone's first two messages can be handled at the same moment: both find no contact and
+    both add one. The second then gets the first one's, instead of failing and losing its message.
+    """
+    project_id, subscriber_id = lead.project_id, lead.subscriber_id
+    try:
+        async with db.begin_nested():
+            db.add(lead)
+        return lead, True
+    except IntegrityError:
+        found = await db.scalar(
+            select(Lead).where(Lead.project_id == project_id, Lead.subscriber_id == subscriber_id)
+        )
+        if found is None:
+            raise
+        return found, False
+
+
+async def already_saved(db: AsyncSession, project_id: int, mid: str | None) -> bool:
+    """Whether this message is in the chat. Certain only while its contact is locked: the same
+    message delivered twice at once is otherwise missed by both."""
+    if not mid:
+        return False
+    found = await db.scalar(
+        select(Message.id).where(Message.project_id == project_id, Message.mid == mid)
+    )
+    return found is not None
 
 
 async def mark_receipt(

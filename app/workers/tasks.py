@@ -32,6 +32,8 @@ from app.services.bot.respond import run_bot
 from app.services.comment_sync import sync_missed_comments
 from app.services.comments import handle_comment
 from app.services.conversations import (
+    add_contact,
+    already_saved,
     lock_lead,
     mark_receipt,
     publish_status,
@@ -167,20 +169,24 @@ async def _process_entry(
         lead = await db.scalar(
             select(Lead).where(Lead.project_id == project.id, Lead.subscriber_id == ev.lead_id)
         )
-        is_new = lead is None
+        is_new = False
         if lead is None:
             profile = await fetch_profile(token, ev.lead_id) if token else None
-            lead = Lead(
-                project_id=project.id,
-                subscriber_id=ev.lead_id,
-                username=profile.username if profile else None,
-                first_name=profile.name if profile else None,
-                profile_pic_url=profile.profile_pic if profile else None,
-                last_inbound_at=ev.at_ms if ev.kind == "inbound" else None,
+            lead, is_new = await add_contact(
+                db,
+                Lead(
+                    project_id=project.id,
+                    subscriber_id=ev.lead_id,
+                    username=profile.username if profile else None,
+                    first_name=profile.name if profile else None,
+                    profile_pic_url=profile.profile_pic if profile else None,
+                ),
             )
-            db.add(lead)
-            await db.flush()
-        elif ev.kind == "inbound":
+        await lock_lead(db, lead)
+        if await already_saved(db, project.id, ev.mid):
+            await db.commit()  # Instagram delivered it twice at once; lets go of the contact
+            continue
+        if ev.kind == "inbound":
             lead.last_inbound_at = ev.at_ms
         reopened = ev.kind == "inbound" and reopen_on_message(lead, ev.at_ms)
         # A tapped ticket chip (rate, reopen, yes/no) is not a new message about the problem.
@@ -192,7 +198,6 @@ async def _process_entry(
         )
 
         if ev.kind == "inbound":
-            await lock_lead(db, lead)
             meta = dict(lead.metadata_json or {})
             if not meta.get("entry_source"):
                 if ev.is_story_reply:

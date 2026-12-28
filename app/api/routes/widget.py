@@ -74,6 +74,7 @@ from app.services.bot import ticket_flow
 from app.services.chatbot_rules import apply_chatbot_rules
 from app.services.conversations import (
     CLOSED,
+    add_contact,
     apply_status,
     delete_conversation,
     lock_lead,
@@ -1444,13 +1445,15 @@ async def widget_message(
         select(Lead).where(Lead.project_id == project.id, Lead.subscriber_id == subscriber_id)
     )
     if lead is None:
-        lead = Lead(
-            project_id=project.id,
-            subscriber_id=subscriber_id,
-            channel="web",
-            first_name=f"Website visitor {visitor.visitor_id[-4:]}",
+        lead, _ = await add_contact(
+            db,
+            Lead(
+                project_id=project.id,
+                subscriber_id=subscriber_id,
+                channel="web",
+                first_name=f"Website visitor {visitor.visitor_id[-4:]}",
+            ),
         )
-        db.add(lead)
     _apply_identity(lead, visitor)
     lead.last_inbound_at = now_ms
     reopened = reopen_on_message(lead, now_ms)

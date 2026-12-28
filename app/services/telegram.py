@@ -25,7 +25,13 @@ from app.models.lead import Lead
 from app.models.message import Message
 from app.models.project import Project
 from app.services import tickets as ticket_svc
-from app.services.conversations import lock_lead, publish_status, reopen_on_message
+from app.services.conversations import (
+    add_contact,
+    already_saved,
+    lock_lead,
+    publish_status,
+    reopen_on_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -208,19 +214,23 @@ async def import_message(
     name = str(event.get("name") or "").strip()[:256]
     username = str(event.get("username") or "").strip().lstrip("@")[:64]
     number = "".join(ch for ch in str(event.get("number") or "") if ch.isdigit())[:20]
-    is_new = lead is None
+    is_new = False
     if lead is None:
-        lead = Lead(
-            project_id=project.id,
-            subscriber_id=subscriber_id,
-            channel="telegram",
-            first_name=name or (f"@{username}" if username else "Telegram contact"),
-            username=username or None,
+        lead, is_new = await add_contact(
+            db,
+            Lead(
+                project_id=project.id,
+                subscriber_id=subscriber_id,
+                channel="telegram",
+                first_name=name or (f"@{username}" if username else "Telegram contact"),
+                username=username or None,
+            ),
         )
-        db.add(lead)
     elif name and (not lead.first_name or lead.first_name.startswith("@")):
         lead.first_name = name
     await lock_lead(db, lead)
+    if await already_saved(db, project.id, mid):
+        return None  # sent again while the first try was still being saved
     meta = dict(lead.metadata_json or {})
     meta["tg_chat"] = chat
     if number:

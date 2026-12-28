@@ -12,7 +12,7 @@ from app.models.lead import Lead
 from app.models.project import Project
 from app.models.setting import ErrorLog
 from app.services.alerts import record_send_failure
-from app.services.conversations import lock_lead
+from app.services.conversations import add_contact, lock_lead
 from app.services.flow.engine import ScheduleDelayFn, start_flow_for_lead
 from app.services.flow.matcher import match_comment_flow
 from app.services.meta.client import MetaAPIError, send_public_reply
@@ -69,16 +69,17 @@ async def handle_comment(
         select(Lead).where(Lead.project_id == project.id, Lead.subscriber_id == c.subscriber_id)
     )
     if lead is None:
-        lead = Lead(
-            project_id=project.id,
-            subscriber_id=c.subscriber_id,
-            username=c.username,
-            status="active",
-            stage="opener",
-            last_inbound_at=c.created_at_ms,
+        lead, _ = await add_contact(
+            db,
+            Lead(
+                project_id=project.id,
+                subscriber_id=c.subscriber_id,
+                username=c.username,
+                status="active",
+                stage="opener",
+                last_inbound_at=c.created_at_ms,
+            ),
         )
-        db.add(lead)
-        await db.flush()
     if not (lead.metadata_json or {}).get("entry_source"):
         await lock_lead(db, lead)
         meta = dict(lead.metadata_json or {})

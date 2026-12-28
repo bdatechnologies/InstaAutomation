@@ -18,6 +18,8 @@ from app.models.message import Message
 
 DAY_MS = 86_400_000
 FEW_CHATS = 500
+AT_ONCE = 500
+MANY_CHATS = 10_000
 
 
 def only_these(chats: Collection[str]) -> list[ColumnElement[bool]]:
@@ -90,23 +92,8 @@ class Round:
         return None if start is None else first[0] - start
 
 
-async def load_rounds(
-    db: AsyncSession, project_id: int, leads: dict[str, Any], since_ms: int
-) -> dict[str, Round]:
-    """The round of every chat that had a message, or was closed, since `since_ms`.
-
-    Rounds are read from their beginning, also when that was before `since_ms`. Of the messages
-    only what a report asks about is there: everything up to the team's first reply, then the
-    customer's first one if that came later. Without a team reply: the customer's first and the
-    bot's first. Reading every message of thousands of chats took seconds.
-    """
-    rounds: dict[str, Round] = {}
-
-    def round_of(sid: str | None, at: int) -> Round | None:
-        lead = leads.get(sid or "")
-        if lead is None or at <= (lead.last_closed_at_ms or 0):
-            return None  # not in this report, or from before the chat was last closed
-        return rounds.setdefault(lead.subscriber_id, Round())
+def _first_messages(project_id: int, since_ms: int, chats: list[ColumnElement[bool]]) -> Any:
+    """Per chat its first messages, and with each everything up to the team's first reply."""
 
     def first(role: str) -> Any:
         return func.min(case((Message.role == role, Message.created_at_ms)))
@@ -128,7 +115,7 @@ async def load_rounds(
         .where(
             Message.project_id == project_id,
             Message.created_at_ms > func.coalesce(Lead.last_closed_at_ms, 0),
-            *only_these(leads),
+            *chats,
             Lead.is_test.is_(False),  # no report counts these: don't read their messages
         )
         .group_by(Message.subscriber_id)
@@ -146,25 +133,59 @@ async def load_rounds(
         Message.created_at_ms > firsts.c.closed_ms,
         Message.created_at_ms <= firsts.c.agent_ms,
     )
-    summed: dict[str, tuple[int | None, int | None, int | None]] = {}
-    for sid, lead_ms, bot_ms, agent_ms, role, at, author in (
-        await db.execute(
-            select(
-                firsts.c.sid,
-                firsts.c.lead_ms,
-                firsts.c.bot_ms,
-                firsts.c.agent_ms,
-                Message.role,
-                Message.created_at_ms,
-                Message.author,
-            )
-            .select_from(firsts.outerjoin(Message, upto))
-            .order_by(Message.created_at_ms, Message.id)
+    return (
+        select(
+            firsts.c.sid,
+            firsts.c.lead_ms,
+            firsts.c.bot_ms,
+            firsts.c.agent_ms,
+            Message.role,
+            Message.created_at_ms,
+            Message.author,
         )
-    ).all():
-        summed[sid] = (lead_ms, bot_ms, agent_ms)
-        if at is not None and (rnd := round_of(sid, at)) is not None:
-            rnd.messages.append((role, at, author))
+        .select_from(firsts.outerjoin(Message, upto))
+        .order_by(Message.created_at_ms, Message.id)
+    )
+
+
+async def load_rounds(
+    db: AsyncSession, project_id: int, leads: dict[str, Any], since_ms: int
+) -> dict[str, Round]:
+    """The round of every chat that had a message, or was closed, since `since_ms`.
+
+    Rounds are read from their beginning, also when that was before `since_ms`. Of the messages
+    only what a report asks about is there: everything up to the team's first reply, then the
+    customer's first one if that came later. Without a team reply: the customer's first and the
+    bot's first. Reading every message of thousands of chats took seconds.
+    """
+    rounds: dict[str, Round] = {}
+
+    def round_of(sid: str | None, at: int) -> Round | None:
+        lead = leads.get(sid or "")
+        if lead is None or at <= (lead.last_closed_at_ms or 0):
+            return None  # not in this report, or from before the chat was last closed
+        return rounds.setdefault(lead.subscriber_id, Round())
+
+    # Which chats can be in it, found by date. Only their messages are read then, some chats at a
+    # time: asked in one go, the database reads every message of the project instead.
+    wrote = select(Message.subscriber_id).where(
+        Message.project_id == project_id, Message.created_at_ms >= since_ms
+    )
+    active = set((await db.scalars(wrote.distinct())).all()) & leads.keys()
+    active |= {sid for sid, lead in leads.items() if (lead.closed_at or 0) >= since_ms}
+    summed: dict[str, tuple[int | None, int | None, int | None]] = {}
+    ids = sorted(active)
+    parts: list[list[str] | None] = [ids[i : i + AT_ONCE] for i in range(0, len(ids), AT_ONCE)]
+    for part in parts if len(ids) <= MANY_CHATS else [None]:
+        chats: list[ColumnElement[bool]] = (
+            only_these(leads) if part is None else [Message.subscriber_id.in_(part)]
+        )
+        for sid, lead_ms, bot_ms, agent_ms, role, at, author in (
+            await db.execute(_first_messages(project_id, since_ms, chats))
+        ).all():
+            summed[sid] = (lead_ms, bot_ms, agent_ms)
+            if at is not None and (rnd := round_of(sid, at)) is not None:
+                rnd.messages.append((role, at, author))
     for sid, (lead_ms, bot_ms, agent_ms) in summed.items():
         later = [
             (role, at, None)

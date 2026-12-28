@@ -776,10 +776,13 @@ async def search_conversations(
                     Lead.first_name.ilike(pattern, escape="\\"),
                     Lead.username.ilike(pattern, escape="\\"),
                     Lead.email.ilike(pattern, escape="\\"),
-                    Lead.subscriber_id.ilike(pattern, escape="\\"),
-                    cast(Lead.metadata_json, String).ilike(pattern, escape="\\"),
+                    # Only what can be shown as a match. The rest of it (pages visited, the browser)
+                    # would use up the 200 with people nobody was looking for.
+                    Lead.metadata_json["phone"].as_string().ilike(pattern, escape="\\"),
+                    cast(Lead.metadata_json["notes"], String).ilike(pattern, escape="\\"),
                 ),
             )
+            .order_by(desc(Lead.last_inbound_at).nulls_last())
             .limit(200)
         )
     ).all()

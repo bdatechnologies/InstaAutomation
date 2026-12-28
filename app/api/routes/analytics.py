@@ -113,29 +113,28 @@ async def list_contacts(
     project: Project = Depends(get_project),
 ) -> list[dict[str, Any]]:
     """Searchable contact list for the selected project, latest message first."""
-    stmt = select(Lead).where(Lead.project_id == project.id)
+    wanted = [Lead.project_id == project.id]
     search = q.strip().lstrip("@")
     if search:
         pattern = f"%{search}%"
-        stmt = stmt.where(
+        wanted.append(
             or_(
                 Lead.username.ilike(pattern),
                 Lead.first_name.ilike(pattern),
                 Lead.email.ilike(pattern),
             )
         )
-    leads = list((await db.scalars(stmt.order_by(desc(Lead.created_at)).limit(MAX_LISTED))).all())
+    listed = select(Lead).where(*wanted).order_by(desc(Lead.created_at)).limit(MAX_LISTED)
+    leads = list((await db.scalars(listed)).all())
     subs = [lead.subscriber_id for lead in leads]
     # A long list is quicker without naming everyone in it: the whole project is read instead.
     named = 0 < len(subs) <= 500
 
-    last_ids = select(func.max(Message.id)).where(Message.project_id == project.id)
     tag_rows = select(LeadTag.subscriber_id, LeadTag.tag).where(LeadTag.project_id == project.id)
     open_tickets = select(Ticket.subscriber_id, func.count()).where(
         Ticket.project_id == project.id, Ticket.status.in_(ACTIVE)
     )
     if named:
-        last_ids = last_ids.where(Message.subscriber_id.in_(subs))
         tag_rows = tag_rows.where(LeadTag.subscriber_id.in_(subs))
         open_tickets = open_tickets.where(Ticket.subscriber_id.in_(subs))
 
@@ -143,12 +142,23 @@ async def list_contacts(
     tickets: dict[str, int] = {}
     tags: dict[str, list[str]] = {}
     if subs:
-        found = await db.execute(
-            select(Message.subscriber_id, Message.created_at_ms).where(
-                Message.id.in_(last_ids.group_by(Message.subscriber_id))
+        # Each person's newest message, looked up one by one: reading all messages to find them
+        # took half a second with a million of them.
+        newest = (
+            select(Message.created_at_ms)
+            .where(
+                Message.project_id == Lead.project_id,
+                Message.subscriber_id == Lead.subscriber_id,
             )
+            .order_by(desc(Message.id))
+            .limit(1)
+            .correlate(Lead)
+            .scalar_subquery()
         )
-        last_at = {sid: at for sid, at in found.all()}
+        people = select(Lead.subscriber_id, newest).where(
+            *wanted, Lead.created_at >= leads[-1].created_at
+        )
+        last_at = {sid: at for sid, at in (await db.execute(people)).all() if at is not None}
         counted = await db.execute(open_tickets.group_by(Ticket.subscriber_id))
         tickets = {sid: n for sid, n in counted.all()}
         for sid, tag in (await db.execute(tag_rows.order_by(LeadTag.created_at))).all():
@@ -275,7 +285,7 @@ async def get_reports(
     team_names = {t.id: t.name for t in teams}
 
     def team_of(ld: Any) -> int | None:
-        tid = (ld.metadata_json or {}).get("team_id")
+        tid = ld.team_id
         return tid if tid in team_names else None
 
     # Only the columns the report reads: with tens of thousands of chats, whole rows take seconds.
@@ -292,7 +302,10 @@ async def get_reports(
                     Lead.closed_at,
                     Lead.last_closed_at_ms,
                     Lead.handed_at_ms,
-                    Lead.metadata_json,
+                    *(
+                        Lead.metadata_json[key].label(key)
+                        for key in ("team_id", "assigned_to", "conversation_rating")
+                    ),
                 ).where(Lead.project_id == pid, Lead.is_test.is_(False))
             )
         ).all()
@@ -452,7 +465,7 @@ async def get_reports(
     for ld in leads:
         if ld.conversation_status == "closed" and ld.closed_at and ld.closed_at >= since_ms:
             closed_in_range += 1
-            owner = (ld.metadata_json or {}).get("assigned_to")
+            owner = ld.assigned_to
             if not owner:
                 signed = [
                     w for w in per_sub.get(ld.subscriber_id, []) if w.role == "agent" and w.author
@@ -545,7 +558,7 @@ async def get_reports(
             )
 
     for ld in leads:
-        cr = (ld.metadata_json or {}).get("conversation_rating")
+        cr = ld.conversation_rating
         if isinstance(cr, dict):
             val = cr.get("rating")
             at_ms = int(cr.get("rated_at_ms") or 0)
@@ -613,7 +626,7 @@ async def get_reports(
     teams_out.sort(key=lambda r: (r["team_id"] is None, -r["conversations"], r["name"].lower()))
 
     return {
-        "fields": await _field_breakdown(db, project, list(per_sub), lead_by_sub, since_ms),
+        "fields": await _field_breakdown(db, project, set(per_sub), since_ms),
         "days": days,
         "summary": {
             "conversations": len(per_sub),
@@ -651,8 +664,7 @@ async def get_reports(
 async def _field_breakdown(
     db: AsyncSession,
     project: Project,
-    active_subs: list[str],
-    lead_by_sub: dict[str, Any],
+    active_subs: set[str],
     since_ms: int,
 ) -> list[dict[str, Any]]:
     """How often each answer was picked for dropdown and yes/no fields, in the period.
@@ -664,9 +676,14 @@ async def _field_breakdown(
     ]
     if not fields:
         return []
-    chat_values = [
-        ((lead_by_sub[s].metadata_json or {}).get("fields") or {}) for s in active_subs
-    ]
+    chat_values: list[dict[str, Any]] = []
+    if any(f["applies_to"] == "chat" for f in fields):
+        filled = select(Lead.subscriber_id, Lead.metadata_json["fields"]).where(
+            Lead.project_id == project.id, Lead.is_test.is_(False)
+        )
+        chat_values = [
+            answers or {} for sid, answers in (await db.execute(filled)).all() if sid in active_subs
+        ]
     ticket_values: list[dict[str, Any]] = []
     if any(f["applies_to"] == "ticket" for f in fields):
         ticket_values = [

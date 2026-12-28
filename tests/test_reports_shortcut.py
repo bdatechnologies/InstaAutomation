@@ -36,6 +36,11 @@ async def test_same_report_for_few_and_many_chats(
     monkeypatch.setattr(chat_rounds, "FEW_CHATS", 0)
     many = (await api_client.get("/api/reports?days=7")).json()
     assert few == many
+    # Read a few chats at a time, or (with very many) all of them in one go.
+    monkeypatch.setattr(chat_rounds, "AT_ONCE", 1)
+    assert (await api_client.get("/api/reports?days=7")).json() == few
+    monkeypatch.setattr(chat_rounds, "MANY_CHATS", 0)
+    assert (await api_client.get("/api/reports?days=7")).json() == few
     # The test chat is in neither: not its messages, nor its 40-minute wait.
     assert few["summary"]["conversations"] == 2 and few["summary"]["human_replies"] == 2
     assert few["summary"]["median_human_reply_ms"] == 4 * MIN

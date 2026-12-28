@@ -1,6 +1,7 @@
 // OpenObserve browser monitoring. main.tsx imports this only when VITE_OO_RUM_TOKEN is set.
 import { openobserveLogs } from '@openobserve/browser-logs';
 import { openobserveRum } from '@openobserve/browser-rum';
+import { bare } from './privateUrls';
 
 const oo = {
   clientToken: import.meta.env.VITE_OO_RUM_TOKEN,
@@ -10,8 +11,6 @@ const oo = {
   env: import.meta.env.VITE_OO_ENV || import.meta.env.MODE,
   apiVersion: 'v1' as const,
 };
-// Searches, signed media links and the set-password token sit after the ? or #.
-const bare = (text: string) => text.replace(/(https?:\/\/[^\s?#"']+)[?#][^\s"')]*/g, '$1');
 const bareView = (view: { url?: string; referrer?: string }) => {
   if (view.url) view.url = bare(view.url);
   if (view.referrer) view.referrer = bare(view.referrer);
@@ -33,7 +32,14 @@ openobserveRum.init({
     const lcp = event.type === 'view' ? event.view.performance?.lcp : undefined;
     if (lcp?.resource_url) lcp.resource_url = bare(lcp.resource_url);
     if (event.type === 'resource') event.resource.url = bare(event.resource.url);
+    if (event.type === 'long_task') {
+      for (const script of event.long_task.scripts ?? []) {
+        if (script.source_url) script.source_url = bare(script.source_url);
+        if (script.invoker) script.invoker = bare(script.invoker);
+      }
+    }
     if (event.type === 'error') {
+      if (event.error.resource) event.error.resource.url = bare(event.error.resource.url);
       event.error.message = bare(event.error.message);
       if (event.error.stack) event.error.stack = bare(event.error.stack);
     }

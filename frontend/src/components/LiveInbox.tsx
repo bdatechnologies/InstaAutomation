@@ -129,6 +129,7 @@ import { InstagramGlyph, TelegramGlyph, WhatsAppGlyph } from './brandIcons';
 import { ChannelDot } from './ChannelDot';
 import EmojiPicker, { warmEmoji } from './EmojiPicker';
 import { appendSpoken, DictationStatus, MicButton, useDictation, VoiceBar } from './VoiceDictation';
+import { savedChatList, saveChatList } from '../chatListCache';
 import { smallPhoto } from '../smallPhoto';
 import { useStillRows } from '../stillRows';
 
@@ -221,7 +222,7 @@ interface HelpArticleChoice {
 
 type EmailBounce = { at_ms: number; reason: string; to?: string };
 
-interface ThreadItem {
+export interface ThreadItem {
   /** A website chat that has moved to email: its channel mark shows the mail icon. */
   on_email?: boolean;
   subscriber_id: string;
@@ -854,16 +855,13 @@ const ARTICLE_HINTS = ['Article titles', 'Words in articles'];
 const MERGE_HINTS = ['Customer names', 'Email addresses', 'Last messages'];
 const LINK_HINTS = ['Ticket numbers', 'Subjects', 'Customer names', 'Email addresses'];
 
-/** Keeps the last loaded chat list per project across route unmounts so returning to Inbox is 0ms instant. */
-const threadsByProjectCache = new Map<number, ThreadItem[]>();
-
 export function LiveInbox({ projectId, initialSubscriberId = null, startList = null, startPerson = null, initialContact = null, backTo = null, onBackToList, onOpenHelpArticle, onConnectChannel }: LiveInboxProps) {
-  const [threads, setThreads] = useState<ThreadItem[]>(() => threadsByProjectCache.get(projectId) ?? []);
-  const [loadingThreads, setLoadingThreads] = useState(() => !threadsByProjectCache.has(projectId));
+  const [threads, setThreads] = useState<ThreadItem[]>(() => savedChatList(projectId) ?? []);
+  const [loadingThreads, setLoadingThreads] = useState(() => !savedChatList(projectId));
   /** The list has come in at least once, so an empty one really is empty. */
-  const [threadsLoaded, setThreadsLoaded] = useState(() => threadsByProjectCache.has(projectId));
+  const [threadsLoaded, setThreadsLoaded] = useState(() => !!savedChatList(projectId));
   useEffect(() => {
-    if (threadsLoaded) threadsByProjectCache.set(projectId, threads);
+    if (threadsLoaded) saveChatList(projectId, threads);
   }, [projectId, threads, threadsLoaded]);
   const [articleBusy, setArticleBusy] = useState(false);
   const [articleNote, setArticleNote] = useState<string | null>(null);

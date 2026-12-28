@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ComponentType, type Form
 import type { AppProps } from './App';
 import LoginPage from './components/LoginPage';
 import { BoneApp } from './components/Skeleton';
+import { forgetChatLists } from './chatListCache';
 import { resolveTheme, saveTheme, savedTheme } from './theme';
 
 /* The front door. Someone who isn't signed in gets only the login page, which is small and quick.
@@ -82,6 +83,7 @@ export default function Gate() {
 
   const showLogin = useCallback(() => {
     remember(false);
+    forgetChatLists();
     const { pathname, search } = window.location;
     wanted.current = '';
     if (pathname !== '/' && !search) {

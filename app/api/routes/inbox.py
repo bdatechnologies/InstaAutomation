@@ -86,6 +86,11 @@ from app.services.tickets import (
 
 router = APIRouter(tags=["inbox"])
 
+# Bigger numbers than the database can hold are refused here, not by a crash.
+MAX_ID = 2**31 - 1
+MAX_MS = 8_640_000_000_000_000  # the last date a browser knows
+BodyId = Annotated[int, Field(ge=1, le=MAX_ID)]
+
 MAX_SNOOZE_MS = 90 * 24 * 60 * 60 * 1000
 
 
@@ -106,7 +111,7 @@ class ManualReplyRequest(BaseModel):
     # The Inbox's own id for this reply: trying again with the same one never sends it twice.
     client_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]{8,64}$")
     # Quote / Reply to a specific message (by DB id or provider mid).
-    reply_to_id: int | None = None
+    reply_to_id: BodyId | None = None
     reply_to_mid: str | None = Field(default=None, max_length=256)
 
 
@@ -743,7 +748,7 @@ async def get_thread(
     subscriber_id: str,
     seen: bool = True,
     limit: int = 100,
-    before_id: int | None = None,
+    before_id: Annotated[int | None, Query(ge=0, le=MAX_ID)] = None,
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_inbox_project),
     user: dict[str, Any] = Depends(get_current_user),
@@ -934,6 +939,15 @@ async def get_thread(
     }
 
 
+def _ref_id(ref: str) -> int | None:
+    """The message id in a "msg:<id>" quote. A number no message can have finds nothing."""
+    digits = ref.removeprefix("msg:")
+    if digits == ref or not (digits.isascii() and digits.isdigit()) or len(digits) > 10:
+        return None
+    number = int(digits)
+    return number if 0 < number <= MAX_ID else None
+
+
 def _reply_preview(msg: Message) -> dict[str, Any]:
     preview = " ".join((msg.text or "").split())[:140] or "Attachment"
     return {"id": msg.id, "role": msg.role, "preview": preview}
@@ -947,8 +961,9 @@ def _resolve_reply_to(
     if not ref:
         return None
     target: Message | None = None
-    if ref.startswith("msg:") and ref[4:].isdigit():
-        target = by_id.get(int(ref[4:]))
+    ref_id = _ref_id(ref)
+    if ref_id is not None:
+        target = by_id.get(ref_id)
     else:
         target = by_mid.get(ref)
     return _reply_preview(target) if target is not None else None
@@ -969,10 +984,10 @@ async def _batch_reply_lookup(
         ref = m.reply_to_mid
         if not ref:
             continue
-        if ref.startswith("msg:") and ref[4:].isdigit():
-            mid_int = int(ref[4:])
-            if mid_int not in by_id:
-                missing_ids.add(mid_int)
+        ref_id = _ref_id(ref)
+        if ref_id is not None:
+            if ref_id not in by_id:
+                missing_ids.add(ref_id)
         elif ref not in by_mid:
             missing_mids.add(ref)
     if missing_ids or missing_mids:
@@ -1000,8 +1015,8 @@ async def _batch_reply_lookup(
 @router.get("/api/inbox/threads/{subscriber_id}/around")
 async def get_thread_around(
     subscriber_id: str,
-    ts_ms: int | None = None,
-    message_id: int | None = None,
+    ts_ms: Annotated[int | None, Query(ge=0, le=MAX_MS)] = None,
+    message_id: Annotated[int | None, Query(ge=1, le=MAX_ID)] = None,
     limit: int = 100,
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_inbox_project),
@@ -1628,7 +1643,6 @@ async def send_manual_reply(
     elif body.reply_to_mid:
         cleaned_ref = body.reply_to_mid.strip()[:256]
         if cleaned_ref:
-            reply_to_mid = cleaned_ref
             target = await db.scalar(
                 select(Message).where(
                     Message.project_id == project.id,
@@ -1636,7 +1650,9 @@ async def send_manual_reply(
                     Message.mid == cleaned_ref,
                 )
             )
+            # Only a message of this chat is kept as the quote, never whatever was sent.
             if target is not None:
+                reply_to_mid = cleaned_ref
                 reply_to_info = _reply_preview(target)
 
     outbound_msg = Message(
@@ -2397,7 +2413,7 @@ def _active_pins(meta: dict[str, Any], now_ms: int) -> list[dict[str, Any]]:
 
 
 class PinMessageRequest(BaseModel):
-    message_id: int
+    message_id: BodyId
     duration: Literal["7d", "30d", "always"] = "always"
 
 
@@ -2506,7 +2522,7 @@ def _active_stars(meta: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 class StarMessageRequest(BaseModel):
-    message_id: int
+    message_id: BodyId
 
 
 @router.post("/api/inbox/threads/{subscriber_id}/stars")

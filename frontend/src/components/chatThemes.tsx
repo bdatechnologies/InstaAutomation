@@ -61,7 +61,7 @@ type Accent = keyof typeof ACCENTS;
 // dark mode and on a pale one in light mode, each mode with its own bubble colour for the team.
 // The bot takes the green, or the indigo in themes that are green themselves.
 const BOTS = {
-  green: { bot: '#144d37', botLight: '#1daa61' },
+  green: { bot: '#144d37', botLight: '#17803c' },
   indigo: { bot: '#433597', botLight: '#5e47de' },
 };
 type DoodleLook = { me: string; line: string };
@@ -124,17 +124,17 @@ export const CHAT_THEMES: ChatTheme[] = [
   plainTheme('plain-lagoon', 'Lagoon', 'teal', '#0b1f21', '#071416', '#e4f2f1'),
 
   // Doodles (original line art, tinted). Older saved choices keep working by their id.
-  doodleTheme('green', 'Green', { me: '#144d37', line: '#2d2d2d' }, { me: '#d9fdd3', wall: '#f5f1eb', line: '#eee6dd', ink: '#111b21' }, 'indigo'),
-  doodleTheme('emerald', 'Emerald', { me: '#166f46', line: '#2d2d2d' }, { me: '#1daa61', wall: '#f5f1eb', line: '#eee6dd' }, 'indigo'),
-  doodleTheme('purple', 'Indigo', { me: '#433597', line: '#29294d' }, { me: '#5e47de', wall: '#ffebf1', line: '#efe1f9' }),
-  doodleTheme('magenta', 'Purple', { me: '#713082', line: '#36213d' }, { me: '#c15add', wall: '#ffebe6', line: '#f7e0f0' }),
-  doodleTheme('orange', 'Rust', { me: '#853b23', line: '#3b2621' }, { me: '#e56d53', wall: '#fcf4e5', line: '#fbebe1' }),
-  doodleTheme('teal', 'Teal', { me: '#045d56', line: '#153638' }, { me: '#028377', wall: '#f5f1eb', line: '#e1ebe8' }, 'indigo'),
-  doodleTheme('blue', 'Blue', { me: '#044890', line: '#152e45' }, { me: '#2d68eb', wall: '#e6effa', line: '#d2e2fc' }),
-  doodleTheme('ocean', 'Ocean', { me: '#0b4b79', line: '#133142' }, { me: '#0b4b79', wall: '#edf3f7', line: '#dee9f2' }),
-  doodleTheme('olive', 'Olive', { me: '#3c503a', line: '#2a362a' }, { me: '#3c503a', wall: '#f4f5f0', line: '#e8ede6' }, 'indigo'),
-  doodleTheme('red', 'Crimson', { me: '#7d112e', line: '#3d1e2b' }, { me: '#731a2f', wall: '#f1ede7', line: '#ebe5db' }),
-  doodleTheme('slate', 'Grey', { me: '#4c4c4c', line: '#2d2d2d' }, { me: '#333333', wall: '#eaebeb', line: '#e1e2e2' }),
+  doodleTheme('green', 'Green', { me: '#144d37', line: '#2d2d2d' }, { me: '#d9fdd3', wall: '#f5f1eb', line: '#d2c8ba', ink: '#111b21' }, 'indigo'),
+  doodleTheme('emerald', 'Emerald', { me: '#166f46', line: '#2d2d2d' }, { me: '#17803c', wall: '#f5f1eb', line: '#d2c8ba' }, 'indigo'),
+  doodleTheme('purple', 'Indigo', { me: '#433597', line: '#29294d' }, { me: '#5e47de', wall: '#ffebf1', line: '#d2bde0' }),
+  doodleTheme('magenta', 'Purple', { me: '#713082', line: '#36213d' }, { me: '#9b35b8', wall: '#ffebe6', line: '#ddbdd2' }),
+  doodleTheme('orange', 'Rust', { me: '#853b23', line: '#3b2621' }, { me: '#c2492e', wall: '#fcf4e5', line: '#dec8b2' }),
+  doodleTheme('teal', 'Teal', { me: '#045d56', line: '#153638' }, { me: '#028377', wall: '#f5f1eb', line: '#b8d0c9' }, 'indigo'),
+  doodleTheme('blue', 'Blue', { me: '#044890', line: '#152e45' }, { me: '#2d68eb', wall: '#e6effa', line: '#b1c9ea' }),
+  doodleTheme('ocean', 'Ocean', { me: '#0b4b79', line: '#133142' }, { me: '#0b4b79', wall: '#edf3f7', line: '#bbd0df' }),
+  doodleTheme('olive', 'Olive', { me: '#3c503a', line: '#2a362a' }, { me: '#3c503a', wall: '#f4f5f0', line: '#c5d0c2' }, 'indigo'),
+  doodleTheme('red', 'Crimson', { me: '#7d112e', line: '#3d1e2b' }, { me: '#731a2f', wall: '#f1ede7', line: '#cfc2b4' }),
+  doodleTheme('slate', 'Grey', { me: '#4c4c4c', line: '#2d2d2d' }, { me: '#333333', wall: '#eaebeb', line: '#c4c7c7' }),
 
   // Soft "photo-like" colour blends.
   gradientTheme(
@@ -358,8 +358,9 @@ export function chatThemeStyle(pref: ChatThemePref, light: boolean): CSSProperti
     t.group === 'custom' && pref.image ? `center / cover no-repeat url("${pref.image}")` : light ? t.light : t.dark;
   const veil = light ? '255,255,255' : '0,0,0';
   const dim = Math.min(0.85, Math.max(0, pref.dim));
+  const veilAlpha = light ? dim * 0.45 : dim;
   return {
-    background: dim ? `linear-gradient(rgba(${veil},${dim}), rgba(${veil},${dim})), ${wallpaper}` : wallpaper,
+    background: veilAlpha ? `linear-gradient(rgba(${veil},${veilAlpha}), rgba(${veil},${veilAlpha})), ${wallpaper}` : wallpaper,
     ['--chat-me' as string]: (light && t.meLight) || t.me,
     ['--chat-bot' as string]: (light && t.botLight) || t.bot,
     ...(light && t.inkLight ? { ['--chat-ink' as string]: t.inkLight } : {}),

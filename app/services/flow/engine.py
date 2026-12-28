@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -175,14 +176,18 @@ async def begin_flow(
             return None
         existing.created_at_ms = now_ms
     else:
-        db.add(
-            FlowStart(
-                flow_id=flow.id,
-                subscriber_id=lead.subscriber_id,
-                status="sending",
-                created_at_ms=now_ms,
-            )
-        )
+        try:
+            async with db.begin_nested():
+                db.add(
+                    FlowStart(
+                        flow_id=flow.id,
+                        subscriber_id=lead.subscriber_id,
+                        status="sending",
+                        created_at_ms=now_ms,
+                    )
+                )
+        except IntegrityError:
+            return None  # another message of theirs started it at this very moment
     await db.flush()
 
     graph = flow.published_graph or flow.draft_graph or {}

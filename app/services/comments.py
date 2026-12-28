@@ -5,7 +5,7 @@ import random
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.redis import acquire_dm_rate_slot
+from app.core.redis import acquire_dm_rate_slot, get_redis
 from app.models.comment import CommentEvent
 from app.models.flow import Flow
 from app.models.lead import Lead
@@ -17,6 +17,10 @@ from app.services.flow.engine import ScheduleDelayFn, start_flow_for_lead
 from app.services.flow.matcher import match_comment_flow
 from app.services.meta.client import MetaAPIError, send_public_reply
 from app.services.meta.parser import ParsedComment
+
+# How long a comment stays taken if the worker dies halfway. Shorter than the backfill looks back
+# (comment_sync.OVERLAP_MS), so it is still answered after that.
+BUSY_SECONDS = 300
 
 
 async def handle_comment(
@@ -32,8 +36,37 @@ async def handle_comment(
     """Match a comment to a flow and send its DM, recording the outcome.
 
     Returns the stored status (sent | repeat | queued | failed | ignored), or None if this
-    comment was already handled before (by the webhook or an earlier backfill pass).
+    comment was already handled before (by the webhook or an earlier backfill pass), or is
+    being handled right now: it is only noted down after its DM, so two deliveries of the same
+    comment at once would both send one.
     """
+    busy = f"instaflow:{project.id}:comment-busy:{c.comment_id}"
+    if not await get_redis().set(busy, "1", nx=True, ex=BUSY_SECONDS):
+        return None
+    try:
+        return await _handle_comment(
+            db,
+            c,
+            project=project,
+            flows=flows,
+            hourly_dm_limit=hourly_dm_limit,
+            now_ms=now_ms,
+            schedule_delay=schedule_delay,
+        )
+    finally:
+        await get_redis().delete(busy)
+
+
+async def _handle_comment(
+    db: AsyncSession,
+    c: ParsedComment,
+    *,
+    project: Project,
+    flows: list[Flow],
+    hourly_dm_limit: int,
+    now_ms: int,
+    schedule_delay: ScheduleDelayFn | None,
+) -> str | None:
     existing = await db.scalar(
         select(CommentEvent).where(
             CommentEvent.project_id == project.id, CommentEvent.comment_id == c.comment_id

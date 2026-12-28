@@ -1,5 +1,6 @@
 """FastAPI application factory and lifespan manager."""
 
+import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -58,6 +59,7 @@ from app.core.config import get_settings
 from app.core.database import engine
 from app.core.guards import LimitBody, app_csp, page_csp, same_site
 from app.core.redis import close_redis
+from app.core.telemetry import start_telemetry, stop_telemetry
 from app.services.flow.engine import set_default_schedule
 from app.workers.arq_settings import get_redis_settings
 
@@ -103,6 +105,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             await app.state.arq.aclose()
         await close_redis()
         await engine.dispose()
+        await asyncio.to_thread(stop_telemetry)
 
 
 def create_app() -> FastAPI:
@@ -254,3 +257,4 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
+start_telemetry(app)

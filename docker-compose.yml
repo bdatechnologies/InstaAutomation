@@ -1,9 +1,15 @@
 services:
   api:
-    build:
+    build: &build
       context: .
       dockerfile: Dockerfile
+      args:
+        VITE_OO_RUM_TOKEN: ${VITE_OO_RUM_TOKEN:-}
+        VITE_OO_ENV: ${VITE_OO_ENV:-}
     restart: unless-stopped
+    environment:
+      OTEL_SERVICE_NAME: helpassist-api
+      OTEL_SEMCONV_STABILITY_OPT_IN: http
     expose:
       - "8000"
     env_file:
@@ -15,10 +21,11 @@ services:
         condition: service_healthy
 
   worker:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: *build
     restart: unless-stopped
+    environment:
+      OTEL_SERVICE_NAME: helpassist-worker
+      OTEL_SEMCONV_STABILITY_OPT_IN: http
     command: ["arq", "app.workers.arq_settings.WorkerSettings"]
     env_file:
       - .env

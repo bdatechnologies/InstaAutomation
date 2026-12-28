@@ -7,6 +7,7 @@ from arq.connections import RedisSettings
 from arq.cron import cron
 
 from app.core.config import get_settings
+from app.core.telemetry import trace_jobs
 from app.workers.tasks import (
     analyze_tickets,
     backfill_missed_comments,
@@ -89,3 +90,6 @@ class WorkerSettings:
     max_jobs: int = 50
     job_timeout: int = 60
     health_check_interval: int = 60
+
+
+trace_jobs(WorkerSettings)

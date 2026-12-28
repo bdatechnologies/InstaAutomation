@@ -68,7 +68,7 @@ logger = logging.getLogger(__name__)
 
 
 class CompressBigAnswers:
-    """Zip the chat list and the app's own files, about a tenth of the size to download.
+    """Zip the chat list, the contacts and the app's own files, about a tenth of the size to download.
 
     Only those: media is already compressed, and players ask for it in pieces.
     """
@@ -80,7 +80,7 @@ class CompressBigAnswers:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path", "")
         big = scope["type"] == "http" and (
-            path == "/api/inbox/threads" or path.startswith(("/assets/", "/widget/doodles/"))
+            path in ("/api/inbox/threads", "/api/contacts") or path.startswith(("/assets/", "/widget/doodles/"))
         )
         await (self.zipped if big else self.plain)(scope, receive, send)
 

@@ -1760,7 +1760,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
             aria-haspopup="dialog"
             aria-expanded={profileOpen}
             title={sidebarOpen ? undefined : `${username} · Account & Theme`}
-            className={`apple-press w-full h-10 rounded-xl flex items-center gap-2.5 transition-colors overflow-hidden ${profileOpen ? 'bg-white/[0.08]' : 'hover:bg-white/[0.05]'
+            className={`w-full h-10 rounded-xl flex items-center gap-2.5 transition-colors duration-150 overflow-hidden ${profileOpen ? 'bg-white/[0.08]' : 'hover:bg-white/[0.05] active:bg-white/[0.1]'
               } px-[3px]`}
           >
             <div className="relative w-8 h-8 shrink-0 rounded-full bg-emerald-900/60 border border-emerald-700/60 flex items-center justify-center text-xs font-semibold text-emerald-300 uppercase">

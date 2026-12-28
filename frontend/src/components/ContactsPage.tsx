@@ -1001,7 +1001,7 @@ export function ContactsPage({
 
       {/* Same sizes as General & Setup. */}
       <div className="flex-1 min-h-0 flex gap-5">
-      <div className="pick-down hidden lg:block w-60 shrink-0 min-h-0 overflow-y-auto no-scrollbar">
+      <div className="hidden lg:block w-60 shrink-0 min-h-0 overflow-y-auto no-scrollbar">
         <SideList
           label="Channels"
           groups={[

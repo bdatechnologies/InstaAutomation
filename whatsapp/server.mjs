@@ -103,6 +103,7 @@ function session(pid) {
       selfName: '',
       error: null,
       client: null,
+      leaving: null, // the client being disconnected on purpose: its events no longer count
       lastSendAt: 0,
       sentIds: new Set(), // our own sends, so they aren't reported back as "sent from the phone"
       sending: new Map(), // "chat\ntext" -> count: sends in flight (WhatsApp echoes them first)
@@ -301,7 +302,7 @@ async function startSession(pid, { phone = '', mode = 'qr', importContacts } = {
   if (wantsCode) options.pairWithPhoneNumber = { phoneNumber: digits(phone), showNotification: true };
   const client = new Client(options);
   s.client = client;
-  const mine = () => s.client === client;
+  const mine = () => s.client === client && s.leaving !== client;
 
   client.on('qr', async (qr) => {
     if (!mine() || wantsCode) return;
@@ -427,6 +428,8 @@ async function startSession(pid, { phone = '', mode = 'qr', importContacts } = {
 async function logout(pid) {
   const s = session(pid);
   clearTimeout(s.retryTimer);
+  // Logging out closes Chrome. Without this it looks like a crash and it connects again by itself.
+  s.leaving = s.client;
   s.saved = false;
   s.retries = 0;
   try {

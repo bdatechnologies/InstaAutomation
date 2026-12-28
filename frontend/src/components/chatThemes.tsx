@@ -124,17 +124,17 @@ export const CHAT_THEMES: ChatTheme[] = [
   plainTheme('plain-lagoon', 'Lagoon', 'teal', '#0b1f21', '#071416', '#e4f2f1'),
 
   // Doodles (original line art, tinted). Older saved choices keep working by their id.
-  doodleTheme('green', 'Green', { me: '#144d37', line: '#191919' }, { me: '#d9fdd3', wall: '#f5f1eb', line: '#eee6dd', ink: '#111b21' }, 'indigo'),
-  doodleTheme('emerald', 'Emerald', { me: '#166f46', line: '#191919' }, { me: '#1daa61', wall: '#f5f1eb', line: '#eee6dd' }, 'indigo'),
-  doodleTheme('purple', 'Indigo', { me: '#433597', line: '#151527' }, { me: '#5e47de', wall: '#ffebf1', line: '#efe1f9' }),
-  doodleTheme('magenta', 'Purple', { me: '#713082', line: '#1b111e' }, { me: '#c15add', wall: '#ffebe6', line: '#f7e0f0' }),
-  doodleTheme('orange', 'Rust', { me: '#853b23', line: '#1d1412' }, { me: '#e56d53', wall: '#fcf4e5', line: '#fbebe1' }),
-  doodleTheme('teal', 'Teal', { me: '#045d56', line: '#081a1b' }, { me: '#028377', wall: '#f5f1eb', line: '#e1ebe8' }, 'indigo'),
-  doodleTheme('blue', 'Blue', { me: '#044890', line: '#081521' }, { me: '#2d68eb', wall: '#e6effa', line: '#d2e2fc' }),
-  doodleTheme('ocean', 'Ocean', { me: '#0b4b79', line: '#071720' }, { me: '#0b4b79', wall: '#edf3f7', line: '#dee9f2' }),
-  doodleTheme('olive', 'Olive', { me: '#3c503a', line: '#151a15' }, { me: '#3c503a', wall: '#f4f5f0', line: '#e8ede6' }, 'indigo'),
-  doodleTheme('red', 'Crimson', { me: '#7d112e', line: '#1d0f15' }, { me: '#731a2f', wall: '#f1ede7', line: '#ebe5db' }),
-  doodleTheme('slate', 'Grey', { me: '#4c4c4c', line: '#191919' }, { me: '#333333', wall: '#eaebeb', line: '#e1e2e2' }),
+  doodleTheme('green', 'Green', { me: '#144d37', line: '#2d2d2d' }, { me: '#d9fdd3', wall: '#f5f1eb', line: '#eee6dd', ink: '#111b21' }, 'indigo'),
+  doodleTheme('emerald', 'Emerald', { me: '#166f46', line: '#2d2d2d' }, { me: '#1daa61', wall: '#f5f1eb', line: '#eee6dd' }, 'indigo'),
+  doodleTheme('purple', 'Indigo', { me: '#433597', line: '#29294d' }, { me: '#5e47de', wall: '#ffebf1', line: '#efe1f9' }),
+  doodleTheme('magenta', 'Purple', { me: '#713082', line: '#36213d' }, { me: '#c15add', wall: '#ffebe6', line: '#f7e0f0' }),
+  doodleTheme('orange', 'Rust', { me: '#853b23', line: '#3b2621' }, { me: '#e56d53', wall: '#fcf4e5', line: '#fbebe1' }),
+  doodleTheme('teal', 'Teal', { me: '#045d56', line: '#153638' }, { me: '#028377', wall: '#f5f1eb', line: '#e1ebe8' }, 'indigo'),
+  doodleTheme('blue', 'Blue', { me: '#044890', line: '#152e45' }, { me: '#2d68eb', wall: '#e6effa', line: '#d2e2fc' }),
+  doodleTheme('ocean', 'Ocean', { me: '#0b4b79', line: '#133142' }, { me: '#0b4b79', wall: '#edf3f7', line: '#dee9f2' }),
+  doodleTheme('olive', 'Olive', { me: '#3c503a', line: '#2a362a' }, { me: '#3c503a', wall: '#f4f5f0', line: '#e8ede6' }, 'indigo'),
+  doodleTheme('red', 'Crimson', { me: '#7d112e', line: '#3d1e2b' }, { me: '#731a2f', wall: '#f1ede7', line: '#ebe5db' }),
+  doodleTheme('slate', 'Grey', { me: '#4c4c4c', line: '#2d2d2d' }, { me: '#333333', wall: '#eaebeb', line: '#e1e2e2' }),
 
   // Soft "photo-like" colour blends.
   gradientTheme(

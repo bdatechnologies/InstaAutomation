@@ -10,7 +10,7 @@ import os
 from typing import Any
 from urllib.parse import urlencode
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.redis import get_redis, publish_inbox_event
@@ -89,6 +89,35 @@ async def waiting_since_many(
         candidates.append(lead.subscriber_id)
     if not candidates:
         return {}
+    if db.get_bind().dialect.name == "postgresql":
+        rows = (
+            await db.execute(
+                text(
+                    """
+                    SELECT c.subscriber_id, w.since_ms
+                    FROM unnest(CAST(:subs AS text[])) AS c(subscriber_id)
+                    CROSS JOIN LATERAL (
+                        SELECT min(m.created_at_ms) AS since_ms
+                        FROM messages m
+                        WHERE m.project_id = :pid
+                          AND m.subscriber_id = c.subscriber_id
+                          AND m.role = 'lead'
+                          AND m.id > COALESCE((
+                              SELECT a.id FROM messages a
+                              WHERE a.project_id = :pid
+                                AND a.subscriber_id = c.subscriber_id
+                                AND a.role = 'agent'
+                              ORDER BY a.id DESC
+                              LIMIT 1
+                          ), 0)
+                    ) w
+                    WHERE w.since_ms IS NOT NULL
+                    """
+                ),
+                {"pid": project.id, "subs": candidates},
+            )
+        ).all()
+        return {str(sub): int(at) for sub, at in rows if at is not None}
     last_agent = dict(
         (
             await db.execute(

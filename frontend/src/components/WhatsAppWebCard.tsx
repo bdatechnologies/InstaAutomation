@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom';
 import { AlertTriangle, Loader2, QrCode, ShieldCheck, Smartphone, X } from 'lucide-react';
 import { api, jsonBody } from '../api';
+import { useLiveReload } from '../live';
 import { WhatsAppAppIcon, WhatsAppGlyph } from './brandIcons';
 import { StatusPill, TileHeader, tile, tileRow } from './channelUi';
 import { Switch } from './SettingsUi';
@@ -48,6 +49,7 @@ function formatNumber(n: string): string {
   return `+${n}`;
 }
 
+const WA_NEWS = /^(whatsapp|reconnected)$/;
 const WORKING = new Set(['starting', 'qr', 'code', 'connecting']);
 
 /** Settings → Channels → WhatsApp Web: link a phone like WhatsApp Web does, by QR or code. */
@@ -78,6 +80,9 @@ export function WhatsAppWebCard({
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Linked, lost or disconnected from the phone, another tab or by a teammate.
+  useLiveReload(load, { gap: 1000, when: WA_NEWS });
 
   const linked = state?.status === 'linked';
   useEffect(() => {

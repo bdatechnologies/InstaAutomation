@@ -339,6 +339,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     if (automationsMenuOpen) setSettingsMenuOpen(false);
   }, [automationsMenuOpen]);
   const [summary, setSummary] = useState<Summary | null>(null);
+  const [summaryOf, setSummaryOf] = useState<number | null>(null);
   const [summaryError, setSummaryError] = useState(false);
   const [flows, setFlows] = useState<FlowItem[]>([]);
   /** The project whose automations (and contacts) are known: until then, loading shapes. */
@@ -664,12 +665,16 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     if (projectId === null || role !== 'admin') return;
     if (tab !== 'dashboard') return;
     let live = true;
-    setSummary(null);
+    // Only clear on project switch; returning to the same project keeps the rows mounted for zoom-back.
+    if (summaryOf !== projectId) setSummary(null);
     setSummaryError(false);
     api('/api/analytics/summary')
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error('Summary failed'))))
       .then((data) => {
-        if (live) setSummary(data);
+        if (live) {
+          setSummary(data);
+          setSummaryOf(projectId);
+        }
       })
       .catch(() => {
         if (live) setSummaryError(true);
@@ -705,7 +710,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     if (projectId === null || role !== 'admin') return;
     if (tab !== 'contacts') return;
     let live = true;
-    const timer = window.setTimeout(() => {
+    const load = () =>
       api(`/api/contacts?q=${encodeURIComponent(contactSearch)}`)
         .then((r) => (r.ok ? r.json() : Promise.reject(new Error('Contacts failed'))))
         .then((data) => {
@@ -714,7 +719,14 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
           setContactsOf(projectId);
         })
         .catch(() => live && setContactsOf(projectId));
-    }, 250);
+    // Only debounce while typing a search; initial open and hard refresh load right away.
+    if (!contactSearch.trim()) {
+      void load();
+      return () => {
+        live = false;
+      };
+    }
+    const timer = window.setTimeout(load, 250);
     return () => {
       live = false;
       window.clearTimeout(timer);
@@ -1748,7 +1760,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
             aria-haspopup="dialog"
             aria-expanded={profileOpen}
             title={sidebarOpen ? undefined : `${username} · Account & Theme`}
-            className={`apple-press w-full h-10 rounded-xl flex items-center gap-2.5 transition-colors overflow-hidden ${profileOpen ? 'bg-white/[0.08]' : 'hover:bg-white/[0.05]'
+            className={`w-full h-10 rounded-xl flex items-center gap-2.5 transition-colors duration-150 overflow-hidden ${profileOpen ? 'bg-white/[0.08]' : 'hover:bg-white/[0.05] active:bg-white/[0.1]'
               } px-[3px]`}
           >
             <div className="relative w-8 h-8 shrink-0 rounded-full bg-emerald-900/60 border border-emerald-700/60 flex items-center justify-center text-xs font-semibold text-emerald-300 uppercase">
@@ -1911,11 +1923,14 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
               <OverviewDashboard
                 projectId={projectId}
                 summary={summary}
-                onOpenThread={(subId) => {
-                  setSelectedContactId(subId);
-                  setInboxBackTo({ tab: 'dashboard', label: 'Dashboard' });
-                  setTab('inbox');
-                }}
+                onOpenThread={(subId, row) =>
+                  zoomIntoChat(subId, row, () => {
+                    setOpenedContact(contacts.find((c) => c.subscriber_id === subId) ?? null);
+                    setSelectedContactId(subId);
+                    setInboxBackTo({ tab: 'dashboard', label: 'Dashboard', row });
+                    setTab('inbox');
+                  })
+                }
                 onOpenList={(list) => {
                   setSelectedContactId(null);
                   setOpenedContact(null);

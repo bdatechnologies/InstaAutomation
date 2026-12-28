@@ -2,8 +2,8 @@ import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } f
 import { keepScroll } from '../reloadMemory';
 
 /** The line is only 2px, so this much counts as being on it; once grown, the whole bar does. */
-const ON_LINE_PX = 6;
-const ON_BAR_PX = 10;
+const ON_LINE_PX = 8;
+const ON_BAR_PX = 12;
 /** How long it stays after scrolling: with a finger there is no hovering to bring it back. */
 const LINGER_MS = 900;
 const LINGER_TOUCH_MS = 1600;
@@ -73,16 +73,17 @@ export default function OverlayScrollbar({
         return;
       }
       const track = clientHeight - topInset - bottomInset;
-      const size = Math.max(byTouch() ? 40 : 28, (track * clientHeight) / scrollHeight);
+      const size = Math.max(byTouch() ? 40 : 36, (track * clientHeight) / scrollHeight);
       const offset = (scrollTop / scrollable) * (track - size);
       thumb.style.display = 'block';
       thumb.style.height = `${size}px`;
-      // It lives inside the scroll area, so it moves with the content: add scrollTop back.
+      // Inside the scroll area it moves with the content, so add scrollTop back; outside, it stays pinned.
+      const inside = el.contains(thumb);
       if (!ScrollTimelineOf) {
-        thumb.style.transform = `translateY(${scrollTop + topInset + offset}px)`;
+        thumb.style.transform = `translateY(${(inside ? scrollTop : 0) + topInset + offset}px)`;
         return;
       }
-      const end = scrollable + topInset + track - size;
+      const end = (inside ? scrollable : 0) + topInset + track - size;
       const key = `${scrollable}|${end}`;
       if (key === rideKey) return;
       rideKey = key;
@@ -135,10 +136,12 @@ export default function OverlayScrollbar({
       place();
     };
     place();
+    // When the bar lives outside the scroller, listen on its parent so hovering the bar stays active.
+    const hoverEl = el.contains(thumb) ? el : (thumb.parentElement ?? el);
     el.addEventListener('scroll', onScroll, { passive: true });
-    el.addEventListener('pointerenter', enter);
-    el.addEventListener('pointerleave', leave);
-    el.addEventListener('pointermove', move, { passive: true });
+    hoverEl.addEventListener('pointerenter', enter);
+    hoverEl.addEventListener('pointerleave', leave);
+    hoverEl.addEventListener('pointermove', move, { passive: true });
     // Content opening or closing (folded groups) changes the scroll height.
     // While the area or its content is changing size bit by bit, only once that is done: measuring
     // on every frame lays the list out each time.
@@ -173,9 +176,9 @@ export default function OverlayScrollbar({
       window.clearTimeout(hideTimer);
       window.clearTimeout(settle);
       el.removeEventListener('scroll', onScroll);
-      el.removeEventListener('pointerenter', enter);
-      el.removeEventListener('pointerleave', leave);
-      el.removeEventListener('pointermove', move);
+      hoverEl.removeEventListener('pointerenter', enter);
+      hoverEl.removeEventListener('pointerleave', leave);
+      hoverEl.removeEventListener('pointermove', move);
       ro.disconnect();
       mo.disconnect();
       ride?.cancel();

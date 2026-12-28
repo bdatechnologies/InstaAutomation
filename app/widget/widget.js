@@ -643,17 +643,17 @@
     // Doodle themes (the same as the Inbox's, in chatThemes.tsx). Dark mode: visitor bubble, line.
     // Light mode: visitor bubble, wallpaper, line.
     var DOODLES = {
-      'doodle-green': ['#144d37', '#191919', '#d9fdd3', '#f5f1eb', '#eee6dd'],
-      'doodle-emerald': ['#166f46', '#191919', '#1daa61', '#f5f1eb', '#eee6dd'],
-      'doodle-purple': ['#433597', '#151527', '#5e47de', '#ffebf1', '#efe1f9'],
-      'doodle-magenta': ['#713082', '#1b111e', '#c15add', '#ffebe6', '#f7e0f0'],
-      'doodle-orange': ['#853b23', '#1d1412', '#e56d53', '#fcf4e5', '#fbebe1'],
-      'doodle-teal': ['#045d56', '#081a1b', '#028377', '#f5f1eb', '#e1ebe8'],
-      'doodle-blue': ['#044890', '#081521', '#2d68eb', '#e6effa', '#d2e2fc'],
-      'doodle-ocean': ['#0b4b79', '#071720', '#0b4b79', '#edf3f7', '#dee9f2'],
-      'doodle-olive': ['#3c503a', '#151a15', '#3c503a', '#f4f5f0', '#e8ede6'],
-      'doodle-red': ['#7d112e', '#1d0f15', '#731a2f', '#f1ede7', '#ebe5db'],
-      'doodle-slate': ['#4c4c4c', '#191919', '#333333', '#eaebeb', '#e1e2e2']
+      'doodle-green': ['#144d37', '#2d2d2d', '#d9fdd3', '#f5f1eb', '#eee6dd'],
+      'doodle-emerald': ['#166f46', '#2d2d2d', '#1daa61', '#f5f1eb', '#eee6dd'],
+      'doodle-purple': ['#433597', '#29294d', '#5e47de', '#ffebf1', '#efe1f9'],
+      'doodle-magenta': ['#713082', '#36213d', '#c15add', '#ffebe6', '#f7e0f0'],
+      'doodle-orange': ['#853b23', '#3b2621', '#e56d53', '#fcf4e5', '#fbebe1'],
+      'doodle-teal': ['#045d56', '#153638', '#028377', '#f5f1eb', '#e1ebe8'],
+      'doodle-blue': ['#044890', '#152e45', '#2d68eb', '#e6effa', '#d2e2fc'],
+      'doodle-ocean': ['#0b4b79', '#133142', '#0b4b79', '#edf3f7', '#dee9f2'],
+      'doodle-olive': ['#3c503a', '#2a362a', '#3c503a', '#f4f5f0', '#e8ede6'],
+      'doodle-red': ['#7d112e', '#3d1e2b', '#731a2f', '#f1ede7', '#ebe5db'],
+      'doodle-slate': ['#4c4c4c', '#2d2d2d', '#333333', '#eaebeb', '#e1e2e2']
     };
     var doodle = Object.prototype.hasOwnProperty.call(DOODLES, config.chat_wallpaper) ? DOODLES[config.chat_wallpaper] : null;
     var chatWallpaper = doodle || ['none', 'dots', 'grid', 'waves', 'mesh'].indexOf(config.chat_wallpaper) >= 0 ? config.chat_wallpaper : 'none';

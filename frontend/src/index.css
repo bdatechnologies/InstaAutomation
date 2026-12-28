@@ -1157,9 +1157,14 @@ aside .apple-press:active { transition-duration: 90ms, 0s, 0s, 0s; }
 :root[data-theme="light"] .team-dot { box-shadow: 0 0 0 2.5px #fff; }
 .team-menu {
   transform-origin: top right;
-  animation: team-menu-in 0.32s var(--pop);
+  will-change: transform;
+  animation: team-menu-in 0.32s var(--pop), profile-solid 0.05s linear;
 }
-@keyframes team-menu-in { from { opacity: 0; transform: scale(0.92); } }
+.team-menu.is-closing {
+  pointer-events: none;
+  animation: profile-close 0.11s cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+@keyframes team-menu-in { from { transform: scale(0.94); } }
 @media (prefers-reduced-motion: reduce) { .team-menu { animation: none; } }
 
 /* The name at the top of every page: one size everywhere. It is 40px tall with its padding, as
@@ -1340,6 +1345,7 @@ aside .apple-press:active { transition-duration: 90ms, 0s, 0s, 0s; }
 /* Back from a chat the list is new, and not yet drawn rows can't be zoomed to. */
 .list-block:has(.zoom-row),
 .list-block:has(.zoom-row) .contact-row { content-visibility: visible; }
+.inbox-list { --row: 62px; }
 .ticket-list { --row: 64px; }
 .contact-list { --row: 61px; }
 .article-list { --row: 63px; }
@@ -2339,4 +2345,30 @@ button.account-row:active { background-color: rgba(127, 127, 140, 0.16); }
 .code-boxes > input:-webkit-autofill { transition: background-color 99999s; }
 @media (prefers-reduced-motion: reduce) {
   .code-digit, .code-caret { animation: none; }
+}
+
+/* Unified message hover action pill (iOS Liquid Glass light mode) */
+:root[data-theme="light"] .msg-action-pill {
+  background: rgba(255, 255, 255, 0.65);
+  border-color: rgba(15, 23, 42, 0.14);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  backdrop-filter: blur(20px) saturate(160%);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.1), 0 1px 3px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+:root[data-theme="light"] .msg-action-pill > button {
+  color: rgba(15, 23, 42, 0.72) !important;
+}
+:root[data-theme="light"] .msg-action-pill > button:hover {
+  color: #0f172a !important;
+  background-color: rgba(15, 23, 42, 0.08) !important;
+}
+:root[data-theme="light"] .msg-action-pill > button.text-amber-300,
+:root[data-theme="light"] .msg-action-pill > button.text-amber-300:hover {
+  color: #b45309 !important;
+  background-color: rgba(245, 158, 11, 0.16) !important;
+}
+:root[data-theme="light"] .msg-action-pill > button.text-emerald-300,
+:root[data-theme="light"] .msg-action-pill > button.text-emerald-300:hover {
+  color: #047857 !important;
+  background-color: rgba(16, 185, 129, 0.14) !important;
 }

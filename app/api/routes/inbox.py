@@ -10,7 +10,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, status
 from pydantic import BaseModel, Field
-from sqlalchemy import String, cast, delete, desc, func, or_, select, update
+from sqlalchemy import String, case, cast, delete, desc, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -86,6 +86,11 @@ from app.services.tickets import (
 
 router = APIRouter(tags=["inbox"])
 
+# Bigger numbers than the database can hold are refused here, not by a crash.
+MAX_ID = 2**31 - 1
+MAX_MS = 8_640_000_000_000_000  # the last date a browser knows
+BodyId = Annotated[int, Field(ge=1, le=MAX_ID)]
+
 MAX_SNOOZE_MS = 90 * 24 * 60 * 60 * 1000
 
 
@@ -105,6 +110,9 @@ class ManualReplyRequest(BaseModel):
     article_id: int | None = None
     # The Inbox's own id for this reply: trying again with the same one never sends it twice.
     client_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]{8,64}$")
+    # Quote / Reply to a specific message (by DB id or provider mid).
+    reply_to_id: BodyId | None = None
+    reply_to_mid: str | None = Field(default=None, max_length=256)
 
 
 def _email_compose(project: Project, lead: Lead) -> dict[str, str]:
@@ -511,15 +519,44 @@ async def list_threads(
     )
     now_ms = int(time.time() * 1000)
     subs = [ld.subscriber_id for ld in leads]
-    last_ids = (
-        select(func.max(Message.id))
-        .where(Message.project_id == project.id, Message.subscriber_id.in_(subs))
-        .group_by(Message.subscriber_id)
-    )
-    last_msgs = {
-        m.subscriber_id: m
-        for m in (await db.scalars(select(Message).where(Message.id.in_(last_ids)))).all()
-    } if subs else {}
+    last_msgs: dict[str, Message] = {}
+    if subs:
+        if db.get_bind().dialect.name == "postgresql":
+            last_id_rows = (
+                await db.scalars(
+                    text(
+                        """
+                        SELECT lm.id
+                        FROM unnest(CAST(:subs AS text[])) AS c(subscriber_id)
+                        CROSS JOIN LATERAL (
+                            SELECT id
+                            FROM messages
+                            WHERE project_id = :pid AND subscriber_id = c.subscriber_id
+                            ORDER BY id DESC
+                            LIMIT 1
+                        ) lm
+                        """
+                    ),
+                    {"pid": project.id, "subs": subs},
+                )
+            ).all()
+            if last_id_rows:
+                last_msgs = {
+                    m.subscriber_id: m
+                    for m in (
+                        await db.scalars(select(Message).where(Message.id.in_(last_id_rows)))
+                    ).all()
+                }
+        else:
+            last_ids = (
+                select(func.max(Message.id))
+                .where(Message.project_id == project.id, Message.subscriber_id.in_(subs))
+                .group_by(Message.subscriber_id)
+            )
+            last_msgs = {
+                m.subscriber_id: m
+                for m in (await db.scalars(select(Message).where(Message.id.in_(last_ids)))).all()
+            }
     on_email = await _now_on_email(db, project.id, leads)
     waiting = await waiting_since_many(db, project, leads, now_ms)
     unread = await _unread_counts(db, project.id, subs, str(user.get("sub") or ""))
@@ -711,7 +748,7 @@ async def get_thread(
     subscriber_id: str,
     seen: bool = True,
     limit: int = 100,
-    before_id: int | None = None,
+    before_id: Annotated[int | None, Query(ge=0, le=MAX_ID)] = None,
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_inbox_project),
     user: dict[str, Any] = Depends(get_current_user),
@@ -763,8 +800,15 @@ async def get_thread(
     now_ms = int(time.time() * 1000)
     meta = dict(lead.metadata_json or {})
     latest_lead_ms = max((m.created_at_ms for m in own if m.role == "lead"), default=0)
+    last_read_at_ms: int | None = None
     if seen and before_id is None:
-        await _mark_read(db, project.id, subscriber_id, str(user.get("sub") or ""), now_ms)
+        username = str(user.get("sub") or "")
+        if username:
+            read_row = await db.get(InboxRead, (project.id, subscriber_id, username))
+            last_read_at_ms = (
+                int(read_row.read_at_ms) if read_row is not None else await _reads_start_ms(db)
+            )
+        await _mark_read(db, project.id, subscriber_id, username, now_ms)
         await db.commit()
     if seen and latest_lead_ms and latest_lead_ms > int(meta.get("agent_seen_at_ms") or 0):
         await lock_lead(db, lead)  # don't erase a note a chatbot rule is adding right now
@@ -782,15 +826,9 @@ async def get_thread(
         meta["geo"] = location
         lead.metadata_json = meta
         await db.commit()
-    first_reply, last_reply = (
-        await db.execute(
-            select(func.min(Message.created_at_ms), func.max(Message.created_at_ms)).where(
-                Message.project_id == project.id,
-                Message.subscriber_id == subscriber_id,
-                Message.role != "lead",
-            )
-        )
-    ).one()
+    activity, first_reply, last_reply = await _activity_and_replies(
+        db, project.id, subscriber_id, [subscriber_id, *merged_from]
+    )
     visited_pages = meta.get("visited_pages") or (
         [meta["page_url"]] if meta.get("page_url") else []
     )
@@ -799,8 +837,12 @@ async def get_thread(
     if mids:
         cached_rows = (await db.scalars(select(MediaCache).where(MediaCache.mid.in_(mids)))).all()
         cache_by_mid = {c.mid: c for c in cached_rows}
+    reply_by_id, reply_by_mid = await _batch_reply_lookup(
+        db, project.id, [subscriber_id, *merged_from], msgs
+    )
     return {
         "current_user": user["sub"],
+        "last_read_at_ms": last_read_at_ms,
         "lead": {
             "subscriber_id": lead.subscriber_id,
             "username": lead.username,
@@ -853,6 +895,8 @@ async def get_thread(
             "email_bounce": meta.get("email_bounce"),
             "agent_seen_at_ms": meta.get("agent_seen_at_ms"),
             "conversation_rating": meta.get("conversation_rating"),
+            "pinned_messages": _active_pins(meta, now_ms),
+            "starred_messages": _active_stars(meta),
             "fields": cf.shown_values(
                 meta.get("fields"), cf.definitions(project.custom_fields, "chat")
             ),
@@ -865,7 +909,7 @@ async def get_thread(
                 for s, n in (await _chat_names(db, project.id, merged_from)).items()
             ],
             "linked_tickets": await _linked_tickets(db, project.id, subscriber_id),
-            "activity": await _activity_stats(db, project.id, [subscriber_id, *merged_from]),
+            "activity": activity,
         },
         "has_more": has_more,
         "scheduled": await thread_scheduled(db, project.id, subscriber_id)
@@ -874,12 +918,14 @@ async def get_thread(
         "messages": [
             {
                 "id": m.id,
+                "mid": m.mid,
                 "role": m.role,
                 "text": m.text,
                 "attachments": _normalize_attachments(
                     m.attachments, cache_by_mid.get(m.mid) if m.mid else None
                 ),
                 "created_at_ms": m.created_at_ms,
+                "reply_to": _resolve_reply_to(m.reply_to_mid, reply_by_id, reply_by_mid),
                 # Website chats: they answered from their email app / we emailed them this reply.
                 "by_email": lead.channel == "web" and _by_email(m),
                 # Who on the team sent it (name + photo), so each reply shows its sender.
@@ -893,28 +939,258 @@ async def get_thread(
     }
 
 
-async def _activity_stats(
-    db: AsyncSession, project_id: int, subscriber_ids: list[str]
-) -> dict[str, int]:
-    """Message counts for the details card: everything in the chat, merged chats included."""
+def _ref_id(ref: str) -> int | None:
+    """The message id in a "msg:<id>" quote. A number no message can have finds nothing."""
+    digits = ref.removeprefix("msg:")
+    if digits == ref or not (digits.isascii() and digits.isdigit()) or len(digits) > 10:
+        return None
+    number = int(digits)
+    return number if 0 < number <= MAX_ID else None
+
+
+def _reply_preview(msg: Message) -> dict[str, Any]:
+    preview = " ".join((msg.text or "").split())[:140] or "Attachment"
+    return {"id": msg.id, "role": msg.role, "preview": preview}
+
+
+def _resolve_reply_to(
+    ref: str | None,
+    by_id: dict[int, Message],
+    by_mid: dict[str, Message],
+) -> dict[str, Any] | None:
+    if not ref:
+        return None
+    target: Message | None = None
+    ref_id = _ref_id(ref)
+    if ref_id is not None:
+        target = by_id.get(ref_id)
+    else:
+        target = by_mid.get(ref)
+    return _reply_preview(target) if target is not None else None
+
+
+async def _batch_reply_lookup(
+    db: AsyncSession,
+    project_id: int,
+    thread_subs: list[str],
+    msgs: list[Message],
+) -> tuple[dict[int, Message], dict[str, Message]]:
+    """Resolve reply_to references for a page of messages in at most one query."""
+    by_id: dict[int, Message] = {m.id: m for m in msgs}
+    by_mid: dict[str, Message] = {m.mid: m for m in msgs if m.mid}
+    missing_ids: set[int] = set()
+    missing_mids: set[str] = set()
+    for m in msgs:
+        ref = m.reply_to_mid
+        if not ref:
+            continue
+        ref_id = _ref_id(ref)
+        if ref_id is not None:
+            if ref_id not in by_id:
+                missing_ids.add(ref_id)
+        elif ref not in by_mid:
+            missing_mids.add(ref)
+    if missing_ids or missing_mids:
+        clauses = []
+        if missing_ids:
+            clauses.append(Message.id.in_(missing_ids))
+        if missing_mids:
+            clauses.append(Message.mid.in_(missing_mids))
+        ref_rows = (
+            await db.scalars(
+                select(Message).where(
+                    Message.project_id == project_id,
+                    Message.subscriber_id.in_(thread_subs),
+                    or_(*clauses),
+                )
+            )
+        ).all()
+        for rm in ref_rows:
+            by_id[rm.id] = rm
+            if rm.mid:
+                by_mid[rm.mid] = rm
+    return by_id, by_mid
+
+
+@router.get("/api/inbox/threads/{subscriber_id}/around")
+async def get_thread_around(
+    subscriber_id: str,
+    ts_ms: Annotated[int | None, Query(ge=0, le=MAX_MS)] = None,
+    message_id: Annotated[int | None, Query(ge=1, le=MAX_ID)] = None,
+    limit: int = 100,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_inbox_project),
+) -> dict[str, Any]:
+    """Fetch messages centered around a timestamp (indexed by created_at_ms) or message id."""
+    if ts_ms is None and message_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide ts_ms or message_id",
+        )
+    lead = await _get_lead(db, project, subscriber_id)
+    limit = max(2, min(limit, 500))
+    half = limit // 2
+    after_limit = limit - half
+    meta = lead.metadata_json or {}
+    merged_from = [s for s in (meta.get("merged_from") or []) if isinstance(s, str)]
+    thread_subs = [subscriber_id, *merged_from]
+
+    anchor_ms = ts_ms
+    anchor_id: int | None = None
+    if message_id is not None:
+        row = (
+            await db.execute(
+                select(Message.created_at_ms).where(
+                    Message.project_id == project.id,
+                    Message.subscriber_id.in_(thread_subs),
+                    Message.id == message_id,
+                )
+            )
+        ).first()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+        anchor_id = message_id
+        if anchor_ms is None:
+            anchor_ms = int(row[0])
+    assert anchor_ms is not None
+
+    base = select(Message).where(
+        Message.project_id == project.id,
+        Message.subscriber_id.in_(thread_subs),
+    )
+    if anchor_id is not None:
+        before_q = (
+            base.where(
+                or_(
+                    Message.created_at_ms < anchor_ms,
+                    (Message.created_at_ms == anchor_ms) & (Message.id < anchor_id),
+                )
+            )
+            .order_by(desc(Message.created_at_ms), desc(Message.id))
+            .limit(half + 1)
+        )
+        after_q = (
+            base.where(
+                or_(
+                    Message.created_at_ms > anchor_ms,
+                    (Message.created_at_ms == anchor_ms) & (Message.id >= anchor_id),
+                )
+            )
+            .order_by(Message.created_at_ms.asc(), Message.id.asc())
+            .limit(after_limit + 1)
+        )
+    else:
+        before_q = (
+            base.where(Message.created_at_ms < anchor_ms)
+            .order_by(desc(Message.created_at_ms), desc(Message.id))
+            .limit(half + 1)
+        )
+        after_q = (
+            base.where(Message.created_at_ms >= anchor_ms)
+            .order_by(Message.created_at_ms.asc(), Message.id.asc())
+            .limit(after_limit + 1)
+        )
+
+    before_rows = list((await db.scalars(before_q)).all())
+    after_rows = list((await db.scalars(after_q)).all())
+    has_more = len(before_rows) > half
+    has_newer = len(after_rows) > after_limit
+    before_msgs = before_rows[:half][::-1]
+    after_msgs = after_rows[:after_limit]
+    msgs = [*before_msgs, *after_msgs]
+
+    profiles: dict[str, dict[str, Any] | None] = {}
+    for author in {m.author for m in msgs if m.role == "agent" and m.author}:
+        profiles[author] = await _inbox_agent_profile(db, author)
+    cache_by_mid: dict[str, MediaCache] = {}
+    mids = [m.mid for m in msgs if m.mid]
+    if mids:
+        cached_rows = (await db.scalars(select(MediaCache).where(MediaCache.mid.in_(mids)))).all()
+        cache_by_mid = {c.mid: c for c in cached_rows}
+    reply_by_id, reply_by_mid = await _batch_reply_lookup(db, project.id, thread_subs, msgs)
+
+    resolved_anchor_id = (
+        anchor_id
+        if anchor_id is not None
+        else (after_msgs[0].id if after_msgs else (before_msgs[-1].id if before_msgs else None))
+    )
+    return {
+        "messages": [
+            {
+                "id": m.id,
+                "mid": m.mid,
+                "role": m.role,
+                "text": m.text,
+                "attachments": _normalize_attachments(
+                    m.attachments, cache_by_mid.get(m.mid) if m.mid else None
+                ),
+                "created_at_ms": m.created_at_ms,
+                "reply_to": _resolve_reply_to(m.reply_to_mid, reply_by_id, reply_by_mid),
+                "by_email": lead.channel == "web" and _by_email(m),
+                "author": m.author if m.role == "agent" else None,
+                "agent": profiles.get(m.author) if m.role == "agent" and m.author else None,
+                "merged_from": m.subscriber_id if m.subscriber_id != subscriber_id else None,
+            }
+            for m in msgs
+        ],
+        "has_more": has_more,
+        "has_newer": has_newer,
+        "anchor_message_id": resolved_anchor_id,
+        "ts_ms": anchor_ms,
+    }
+
+
+async def _activity_and_replies(
+    db: AsyncSession,
+    project_id: int,
+    subscriber_id: str,
+    subscriber_ids: list[str],
+) -> tuple[dict[str, int], int | None, int | None]:
+    """Message counts plus this chat's first/last reply times in one indexed query.
+
+    Grouping by role keeps PostgreSQL on idx_messages_lead_id (project_id, subscriber_id, id)
+    instead of scanning ix_messages_created_at_ms across the whole table for MIN/MAX.
+    """
+    is_own = Message.subscriber_id == subscriber_id
     rows = (
         await db.execute(
-            select(Message.role, func.count())
+            select(
+                Message.role,
+                func.count(),
+                func.min(case((is_own, Message.created_at_ms))),
+                func.max(case((is_own, Message.created_at_ms))),
+            )
             .where(Message.project_id == project_id, Message.subscriber_id.in_(subscriber_ids))
             .group_by(Message.role)
         )
     ).all()
-    by_role = {str(role): int(count) for role, count in rows}
+    by_role: dict[str, int] = {}
+    first_reply: int | None = None
+    last_reply: int | None = None
+    for role, count, min_ms, max_ms in rows:
+        role_s = str(role)
+        by_role[role_s] = int(count)
+        if role_s != "lead":
+            if min_ms is not None:
+                val = int(min_ms)
+                first_reply = val if first_reply is None or val < first_reply else first_reply
+            if max_ms is not None:
+                val = int(max_ms)
+                last_reply = val if last_reply is None or val > last_reply else last_reply
     received = by_role.get("lead", 0)
     ai = by_role.get("bot", 0)
     human = by_role.get("agent", 0)
-    return {
-        "total": received + ai + human,
-        "received": received,
-        "sent": ai + human,
-        "ai_replies": ai,
-        "human": human,
-    }
+    return (
+        {
+            "total": received + ai + human,
+            "received": received,
+            "sent": ai + human,
+            "ai_replies": ai,
+            "human": human,
+        },
+        first_reply,
+        last_reply,
+    )
 
 
 async def _chat_names(db: AsyncSession, project_id: int, subs: list[str]) -> dict[str, str]:
@@ -1350,19 +1626,48 @@ async def send_manual_reply(
         except tg.TelegramError as exc:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     # Website chats need no send call: the visitor's widget receives the inbox event below.
-
-    db.add(
-        Message(
-            project_id=project.id,
-            subscriber_id=subscriber_id,
-            role="agent",
-            text=text,
-            mid=mid,
-            attachments=[a for a in (attachment, article_card) if a],
-            author=str(user.get("sub") or "")[:64] or None,
-            created_at_ms=now_ms,
+    reply_to_mid: str | None = None
+    reply_to_info: dict[str, Any] | None = None
+    merged_from = [s for s in ((lead.metadata_json or {}).get("merged_from") or []) if isinstance(s, str)]
+    if body.reply_to_id is not None:
+        target = await db.scalar(
+            select(Message).where(
+                Message.id == body.reply_to_id,
+                Message.project_id == project.id,
+                Message.subscriber_id.in_([subscriber_id, *merged_from]),
+            )
         )
+        if target is not None:
+            reply_to_mid = target.mid or f"msg:{target.id}"
+            reply_to_info = _reply_preview(target)
+    elif body.reply_to_mid:
+        cleaned_ref = body.reply_to_mid.strip()[:256]
+        if cleaned_ref:
+            target = await db.scalar(
+                select(Message).where(
+                    Message.project_id == project.id,
+                    Message.subscriber_id.in_([subscriber_id, *merged_from]),
+                    Message.mid == cleaned_ref,
+                )
+            )
+            # Only a message of this chat is kept as the quote, never whatever was sent.
+            if target is not None:
+                reply_to_mid = cleaned_ref
+                reply_to_info = _reply_preview(target)
+
+    outbound_msg = Message(
+        project_id=project.id,
+        subscriber_id=subscriber_id,
+        role="agent",
+        text=text,
+        mid=mid,
+        attachments=[a for a in (attachment, article_card) if a],
+        reply_to_mid=reply_to_mid,
+        author=str(user.get("sub") or "")[:64] or None,
+        created_at_ms=now_ms,
     )
+    db.add(outbound_msg)
+    await db.flush()
     # Like Intercom: replying to a chat nobody owns makes it yours (an owned chat stays put).
     sender = str(user.get("sub") or "")[:64]
     await lock_lead(db, lead)
@@ -1395,10 +1700,12 @@ async def send_manual_reply(
         subscriber_id,
         "message.created",
         {
+            "id": outbound_msg.id,
             "role": "agent",
             "text": text,
             "mid": mid,
             "created_at_ms": now_ms,
+            "reply_to": reply_to_info,
             "agent": agent_profile,
             # The visitor's widget shows the attachment live (it reads "sources").
             "sources": [a for a in (attachment, article_card) if a],
@@ -1415,7 +1722,7 @@ async def send_manual_reply(
             subscriber_id,
             _defer_by=get_settings().REPLY_EMAIL_DELAY_SECONDS,
         )
-    return {"status": "sent", "mid": mid}
+    return {"status": "sent", "mid": mid, "id": outbound_msg.id, "reply_to": reply_to_info}
 
 
 async def _article_card(db: AsyncSession, project: Project, article_id: int) -> dict[str, Any]:
@@ -2080,6 +2387,203 @@ async def delete_note(
     lead.metadata_json = meta
     await db.commit()
     return {"status": "ok"}
+
+
+MAX_PINNED_MESSAGES = 3
+PIN_DURATIONS_MS: dict[str, int | None] = {
+    "7d": 7 * 86_400_000,
+    "30d": 30 * 86_400_000,
+    "always": None,
+}
+
+
+def _active_pins(meta: dict[str, Any], now_ms: int) -> list[dict[str, Any]]:
+    raw = meta.get("pinned_messages")
+    if not isinstance(raw, list):
+        return []
+    active: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("message_id"), int):
+            continue
+        exp = item.get("expires_at_ms")
+        if exp is not None and exp <= now_ms:
+            continue
+        active.append(item)
+    return active[:MAX_PINNED_MESSAGES]
+
+
+class PinMessageRequest(BaseModel):
+    message_id: BodyId
+    duration: Literal["7d", "30d", "always"] = "always"
+
+
+@router.post("/api/inbox/threads/{subscriber_id}/pins")
+async def pin_message(
+    subscriber_id: str,
+    body: PinMessageRequest,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_inbox_project),
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Pin a message inside a chat (up to 3 active pins, 7d / 30d / always)."""
+    lead = await _get_lead(db, project, subscriber_id)
+    await lock_lead(db, lead)
+    meta = dict(lead.metadata_json or {})
+    merged_from = list(meta.get("merged_from") or [])
+    msg = await db.scalar(
+        select(Message).where(
+            Message.id == body.message_id,
+            Message.project_id == project.id,
+            Message.subscriber_id.in_([subscriber_id, *merged_from]),
+        )
+    )
+    if msg is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+
+    now_ms = int(time.time() * 1000)
+    pins = _active_pins(meta, now_ms)
+    span = PIN_DURATIONS_MS[body.duration]
+    expires_at_ms = None if span is None else now_ms + span
+    preview = " ".join((msg.text or "").split())[:140] or "Attachment"
+    entry = {
+        "message_id": msg.id,
+        "role": msg.role,
+        "preview": preview,
+        "pinned_at_ms": now_ms,
+        "expires_at_ms": expires_at_ms,
+        "pinned_by": str(user.get("sub") or ""),
+    }
+
+    existing_idx = next((i for i, p in enumerate(pins) if p.get("message_id") == msg.id), None)
+    if existing_idx is not None:
+        pins[existing_idx] = entry
+    else:
+        if len(pins) >= MAX_PINNED_MESSAGES:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="You can pin up to 3 messages. Unpin one first.",
+            )
+        pins.append(entry)
+
+    meta["pinned_messages"] = pins
+    lead.metadata_json = meta
+    await db.commit()
+    return {"pinned_messages": pins}
+
+
+@router.delete("/api/inbox/threads/{subscriber_id}/pins/{message_id}")
+async def unpin_message(
+    subscriber_id: str,
+    message_id: int,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_inbox_project),
+) -> dict[str, Any]:
+    """Unpin one message from a chat."""
+    lead = await _get_lead(db, project, subscriber_id)
+    await lock_lead(db, lead)
+    meta = dict(lead.metadata_json or {})
+    now_ms = int(time.time() * 1000)
+    pins = [p for p in _active_pins(meta, now_ms) if p.get("message_id") != message_id]
+    meta["pinned_messages"] = pins
+    lead.metadata_json = meta
+    await db.commit()
+    return {"pinned_messages": pins}
+
+
+@router.delete("/api/inbox/threads/{subscriber_id}/pins")
+async def unpin_all_messages(
+    subscriber_id: str,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_inbox_project),
+) -> dict[str, Any]:
+    """Unpin all messages from a chat."""
+    lead = await _get_lead(db, project, subscriber_id)
+    await lock_lead(db, lead)
+    meta = dict(lead.metadata_json or {})
+    meta["pinned_messages"] = []
+    lead.metadata_json = meta
+    await db.commit()
+    return {"pinned_messages": []}
+
+
+MAX_STARRED_MESSAGES = 50
+
+
+def _active_stars(meta: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = meta.get("starred_messages")
+    if not isinstance(raw, list):
+        return []
+    stars: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("message_id"), int):
+            continue
+        stars.append(item)
+    return stars[:MAX_STARRED_MESSAGES]
+
+
+class StarMessageRequest(BaseModel):
+    message_id: BodyId
+
+
+@router.post("/api/inbox/threads/{subscriber_id}/stars")
+async def star_message(
+    subscriber_id: str,
+    body: StarMessageRequest,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_inbox_project),
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Bookmark/star a message inside a chat (capped at 50 per thread)."""
+    lead = await _get_lead(db, project, subscriber_id)
+    await lock_lead(db, lead)
+    meta = dict(lead.metadata_json or {})
+    merged_from = [s for s in (meta.get("merged_from") or []) if isinstance(s, str)]
+    msg = await db.scalar(
+        select(Message).where(
+            Message.id == body.message_id,
+            Message.project_id == project.id,
+            Message.subscriber_id.in_([subscriber_id, *merged_from]),
+        )
+    )
+    if msg is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+
+    now_ms = int(time.time() * 1000)
+    stars = [s for s in _active_stars(meta) if s.get("message_id") != msg.id]
+    preview = " ".join((msg.text or "").split())[:140] or "Attachment"
+    stars.insert(
+        0,
+        {
+            "message_id": msg.id,
+            "role": msg.role,
+            "preview": preview,
+            "starred_at_ms": now_ms,
+            "starred_by": str(user.get("sub") or ""),
+        },
+    )
+    stars = stars[:MAX_STARRED_MESSAGES]
+    meta["starred_messages"] = stars
+    lead.metadata_json = meta
+    await db.commit()
+    return {"starred_messages": stars}
+
+
+@router.delete("/api/inbox/threads/{subscriber_id}/stars/{message_id}")
+async def unstar_message(
+    subscriber_id: str,
+    message_id: int,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_inbox_project),
+) -> dict[str, Any]:
+    """Remove a star/bookmark from a message in a chat."""
+    lead = await _get_lead(db, project, subscriber_id)
+    await lock_lead(db, lead)
+    meta = dict(lead.metadata_json or {})
+    stars = [s for s in _active_stars(meta) if s.get("message_id") != message_id]
+    meta["starred_messages"] = stars
+    lead.metadata_json = meta
+    await db.commit()
+    return {"starred_messages": stars}
 
 
 SUMMARIES_PER_MINUTE = 10

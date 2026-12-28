@@ -22,6 +22,7 @@ from sqlalchemy import distinct, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.live import tell_after_commit
 from app.core.redis import get_redis, publish_inbox_event
 from app.models.lead import Lead
 from app.models.message import Message
@@ -330,6 +331,7 @@ async def apply_status(db: AsyncSession, project: Project, event: dict[str, Any]
             s["error"] = str(event.get("error") or "")[:300]
     s["checked_at_ms"] = now_ms
     project.whatsapp_settings = s
+    tell_after_commit(db, "whatsapp")  # open Channels pages show it without a refresh
     await db.commit()
 
 

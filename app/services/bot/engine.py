@@ -216,7 +216,10 @@ def is_handoff_reply(reply: str) -> bool:
     return bool(_HANDOFF_LINE_RE.fullmatch(first_line) or _HANDOFF_CAPS_RE.search(reply))
 
 
-_OFFTOPIC_RE = re.compile(r"^\s*[*_`]*\s*OFF[\s_-]?TOPIC\s*[*_`]*\s*[:\-–]\s*", re.IGNORECASE)
+# Gemini misspells the marker now and then ("OFFTOSIC:"): in capitals, anything close counts.
+_OFFTOPIC_RE = re.compile(
+    r"^\s*[*_`]*\s*(?:(?i:OFF[\s_-]?TOPIC)|OFF?[\s_-]?TO[A-Z]{1,5})\s*[*_`]*\s*[:\-–]\s*"
+)
 
 
 _MD_LINK_RE = re.compile(r"\[([^\]\n]+)\]\((\S+?)\)")

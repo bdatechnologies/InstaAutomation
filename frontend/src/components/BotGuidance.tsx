@@ -470,6 +470,9 @@ export function BatchTestCard() {
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>('all');
   const [addingMisses, setAddingMisses] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  /** Questions already tested on this visit, so "Add unanswered" moves on to the next ones. */
+  const tested = useRef(new Set<string>());
   const timer = useRef<number | null>(null);
 
   const questions = text
@@ -484,6 +487,7 @@ export function BatchTestCard() {
     if (!res.ok) return;
     const data: { run: BatchRun | null } = await res.json();
     setRun(data.run);
+    data.run?.results.forEach((r) => tested.current.add(r.question.toLowerCase()));
     if (data.run?.state === 'running') timer.current = window.setTimeout(() => void poll(), 2000);
   }, []);
 
@@ -506,6 +510,7 @@ export function BatchTestCard() {
     if (!unique.length || tooMany) return;
     setStarting(true);
     setError(null);
+    setNote(null);
     setFilter('all');
     const res = await api('/api/knowledge/batch-test', { method: 'POST', ...jsonBody({ questions: unique }) });
     setStarting(false);
@@ -524,20 +529,33 @@ export function BatchTestCard() {
     if (res.ok) setRun((await res.json()).run);
   };
 
-  /** Fill in the questions the bot couldn't answer recently. */
+  /** Fill in the questions the bot couldn't answer recently, as many as one test can take. */
   const addUnanswered = async () => {
     setAddingMisses(true);
+    setError(null);
+    setNote(null);
     const res = await api('/api/knowledge/misses/groups');
     setAddingMisses(false);
     if (!res.ok) return;
     const groups: { question: string }[] = await res.json();
     const have = new Set(unique.map((q) => q.toLowerCase()));
-    const extra = groups.map((g) => g.question).filter((q) => !have.has(q.toLowerCase()));
+    const extra = groups
+      .map((g) => g.question)
+      .filter((q) => !have.has(q.toLowerCase()) && !tested.current.has(q.toLowerCase()));
     if (!extra.length) {
       setError('No new unanswered questions to add.');
       return;
     }
-    setText((t) => [t.trim(), ...extra].filter(Boolean).join('\n'));
+    // A list that was just tested makes room for the next questions; one that wasn't stays.
+    const keep = unique.every((q) => tested.current.has(q.toLowerCase())) ? [] : unique;
+    const added = extra.slice(0, Math.max(0, maxQuestions - keep.length));
+    if (!added.length) {
+      setError(`The list is full (${maxQuestions}). Run this test first, or remove some questions.`);
+      return;
+    }
+    setText([...keep, ...added].join('\n'));
+    const left = extra.length - added.length;
+    if (left) setNote(`Added ${added.length}. ${left} more left: run this test, then add again.`);
   };
 
   const running = run?.state === 'running';
@@ -580,6 +598,11 @@ export function BatchTestCard() {
           placeholder={'Is delivery free?\nHow do I return an item?\nDo you sell gift cards?'}
           className={`${input} resize-y font-[inherit] leading-relaxed disabled:opacity-60`}
         />
+        {note && (
+          <p role="status" className="text-xs text-zinc-400">
+            {note}
+          </p>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-3 text-[11px]">
             <span className={tooMany ? 'text-rose-300' : 'text-zinc-500'}>

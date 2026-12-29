@@ -59,8 +59,9 @@ def _topic_passages(chunk: str, answer: str) -> list[Passage]:
     steps = [(_clean(m["title"]), _clean(m["text"])) for m in _STEP_RE.finditer(chunk)]
     numbered = "\n".join(f"{i}. **{t}:** {d}" for i, (t, d) in enumerate(steps, start=1))
     full = f"{answer}\n\n{numbered}" if steps else answer
-    if len(full.split()) > MAX_WORDS:
-        full = answer
+    if len(full.split()) > MAX_WORDS:  # too long to send whole: the steps by name
+        titles = "\n".join(f"{i}. {t}" for i, (t, _) in enumerate(steps, start=1))
+        full = f"{answer}\n\n{titles}" if steps else answer
     out = [Passage(q, full) for q in topic_phrasings(chunk)]
     out.append(Passage(answer, answer))
     out += [Passage(f"{title}. {text}", numbered) for title, text in steps]

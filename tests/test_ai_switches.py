@@ -362,3 +362,60 @@ async def test_a_saved_reply_in_the_wrong_language_is_not_used_again(
         assert (await _ask(db_session, project, asked)).text == hinglish
         assert (await _ask(db_session, project, asked)).text == hinglish  # saved: asked once
     assert gen.await_count == 1
+
+
+async def test_a_misspelled_off_topic_marker_never_reaches_the_customer(
+    db_session: AsyncSession,
+    fake_redis: fakeredis.aioredis.FakeRedis,
+    gemini_key: None,  # noqa: F811
+) -> None:
+    from app.services.bot.engine import offtopic_reply
+
+    line = "Sorry, I can only help with questions about Funnels."
+    for marker in (
+        "OFFTOPIC",
+        "OFFTOSIC",
+        "OFF-TOPIC",
+        "OFTOPIC",
+        "OFFTOPICS",
+        "**OFFTOPIC**",
+        "Offtopic",
+    ):
+        assert offtopic_reply(f"{marker}: {line}") == line, marker
+    for real in (
+        "Offline: call us.",
+        "Off to a good start: add a page.",
+        "OFFER: 20% off.",
+        "TOPIC: funnels",
+    ):
+        assert offtopic_reply(real) is None, real
+
+    # One saved with the bad marker, before this was noticed, is cleaned as well.
+    project = await _project(db_session, bot_threshold=0.0)
+    await _article(db_session, project, "Our trial takes 14 days for everyone.")
+    with patch(GEMINI, new=AsyncMock(return_value=f"OFFTOSIC: {line}")) as gen:
+        with patch("app.services.bot.engine.offtopic_reply", return_value=None):
+            assert "OFFTOSIC" in (await _ask(db_session, project, "what is 25 times 4")).text
+        reply = await _ask(db_session, project, "what is 25 times 4")
+    assert gen.await_count == 1  # the saved one was used
+    assert (reply.kind, reply.text) == ("greeting", line)
+
+
+def test_a_long_how_to_keeps_its_steps_by_name() -> None:
+    from app.services.bot.passages import MAX_WORDS, _topic_passages
+
+    def chunk(words: int) -> str:
+        steps = "\n".join(
+            f'  - step: {i}\n    title: "Step name {i}"\n    description: "{"word " * words}end."'
+            for i in range(1, 7)
+        )
+        return (
+            'topic: "Build a page"\nquestions:\n  - "How do I build a page?"\n'
+            f"answer: >\n  Pages are built in the editor.\nsteps:\n{steps}\n"
+        )
+
+    short = _topic_passages(chunk(3), "Pages are built in the editor.")[0].reply
+    assert "1. **Step name 1:** word word word end." in short
+    long = _topic_passages(chunk(40), "Pages are built in the editor.")[0].reply
+    assert long.startswith("Pages are built in the editor.\n\n1. Step name 1\n2. Step name 2")
+    assert long.endswith("6. Step name 6") and len(long.split()) <= MAX_WORDS

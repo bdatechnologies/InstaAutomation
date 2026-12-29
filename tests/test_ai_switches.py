@@ -342,3 +342,23 @@ async def test_gemini_is_asked_again_when_it_answers_hinglish_in_english(
         reply = await _ask(db_session, project, asked)
     assert (reply.kind, reply.text) == ("answer", replies[said])
     assert gen.await_count == len(replies)
+
+
+async def test_a_saved_reply_in_the_wrong_language_is_not_used_again(
+    db_session: AsyncSession,
+    fake_redis: fakeredis.aioredis.FakeRedis,
+    gemini_key: None,  # noqa: F811
+) -> None:
+    project = await _project(db_session, bot_threshold=0.0)
+    await _article(db_session, project, "Our trial takes 14 days for everyone.")
+    asked = "trial kitne din ka hai"
+    english, hinglish = "A 14 day trial [1].", "Trial 14 din ka hai [1]."
+    with patch(GEMINI, new=AsyncMock(return_value=english)):
+        with patch("app.services.bot.engine._wrong_language", return_value=False):
+            assert (await _ask(db_session, project, asked)).text == english  # saved, as before
+    with patch(GEMINI, new=AsyncMock(side_effect=[english, None])):
+        assert (await _ask(db_session, project, asked)).text == english  # not saved this time
+    with patch(GEMINI, new=AsyncMock(return_value=hinglish)) as gen:
+        assert (await _ask(db_session, project, asked)).text == hinglish
+        assert (await _ask(db_session, project, asked)).text == hinglish  # saved: asked once
+    assert gen.await_count == 1

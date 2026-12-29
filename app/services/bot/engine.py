@@ -519,13 +519,15 @@ async def answer(
         # Only a question that stands by itself: after others, the reply may depend on them.
         key = "" if earlier_question(history, text) else _kept_key(project, prompt, text)
         kept = await _kept_reply(key) if key and relevant else None
+        if kept and _wrong_language(text, kept):
+            kept = None  # saved in English for a Hinglish question: ask again
         reply = kept or await _ai_reply(prompt, history, text)
         if reply and not is_handoff_reply(reply):
             declined = offtopic_reply(reply)
             if declined is not None:
                 return BotReply("greeting", declined, best_score, "greeting", matches)
             if relevant:
-                if key and not kept:
+                if key and not kept and not _wrong_language(text, reply):
                     await _keep_reply(key, reply)
                 reply = drop_unknown_links(reply, [m.entry.answer for m in relevant])
                 return BotReply("answer", reply, best_score, "ai", matches, relevant)

@@ -139,6 +139,6 @@ export function SettingsGroup({
   nav: { page: string | null; moved: boolean };
   children: ReactNode;
 }) {
-  const state = nav.page === id ? (nav.moved ? 'ios-view-push' : '') : 'hidden';
+  const state = nav.page === id ? 'ios-view-push' : 'hidden';
   return <div className={`settings-topic min-w-0 max-md:space-y-4 [&>:first-child]:pt-0 ${state}`}>{children}</div>;
 }

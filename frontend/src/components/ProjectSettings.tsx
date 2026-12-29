@@ -36,6 +36,7 @@ import {
 } from 'lucide-react';
 import { BonePage } from './Skeleton';
 import { SlidingPill } from './SlidingPill';
+import { AiSettings, type AiKey } from './AiSettings';
 import { InfoTip, SectionTitle, Switch } from './SettingsUi';
 import {
   SettingsBack,
@@ -157,7 +158,7 @@ export function ProjectSettings({
   onProjectChanged: () => void;
 }) {
   const [project, setProject] = useState<ProjectDetail | null>(null);
-  const [aiEnabled, setAiEnabled] = useState(false);
+  const [flipping, setFlipping] = useState<AiKey | null>(null);
   const [aiSystemPrompt, setAiSystemPrompt] = useState('');
   const [handoffMessage, setHandoffMessage] = useState('');
   const [saved, setSaved] = useState<string | null>(null);
@@ -183,7 +184,6 @@ export function ProjectSettings({
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error('Forbidden'))))
       .then((d: ProjectDetail) => {
         setProject(d);
-        setAiEnabled(Boolean(d.ai_enabled));
         setAiSystemPrompt(d.ai_system_prompt ?? '');
         setHandoffMessage(d.handoff_message ?? '');
       })
@@ -193,15 +193,22 @@ export function ProjectSettings({
   const save = async (data: Record<string, unknown>, label: string) => {
     setError(null);
     const url = role === 'agent' ? `/api/projects/${projectId}/chat-editor` : `/api/projects/${projectId}`;
-    const res = await api(url, { method: 'PATCH', ...jsonBody(data) });
+    let res: Response;
+    try {
+      res = await api(url, { method: 'PATCH', ...jsonBody(data) });
+    } catch {
+      setError("Couldn't reach the server, so this wasn't saved. Try again.");
+      return false;
+    }
     if (!res.ok) {
       setError((await res.json().catch(() => null))?.detail ?? 'Could not save');
-      return;
+      return false;
     }
     setProject(await res.json());
     onProjectChanged();
     setSaved(label);
     setTimeout(() => setSaved(null), 2000);
+    return true;
   };
 
   if (!project) {
@@ -215,8 +222,16 @@ export function ProjectSettings({
   const isGeneral = role === 'admin' && section === 'general';
   const isChatEditor = role === 'agent' || section === 'chat-editor';
   const teamChatEditor = Boolean(project.widget_settings?.team_chat_editor);
+  // The bot and AI switches are saved as soon as they are moved.
+  const flip = async (key: AiKey, value: boolean) => {
+    const before = project;
+    setFlipping(key);
+    setProject({ ...project, [key]: value });
+    const ok = await save({ [key]: value }, key);
+    if (!ok) setProject(before);
+    setFlipping(null);
+  };
   const aiDirty =
-    aiEnabled !== project.ai_enabled ||
     aiSystemPrompt !== project.ai_system_prompt ||
     handoffMessage !== project.handoff_message;
 
@@ -231,7 +246,7 @@ export function ProjectSettings({
     {
       title: 'Chatbot',
       rows: [
-        { id: 'ai', title: 'AI replies', detail: project.ai_enabled ? 'On' : 'Off', unsaved: aiDirty, icon: Sparkles, tint: 'bg-violet-500/15 text-violet-300' },
+        { id: 'ai', title: 'Bot and AI', detail: project.ai_enabled ? 'On' : 'Off', unsaved: aiDirty, icon: Sparkles, tint: 'bg-violet-500/15 text-violet-300' },
         {
           id: 'website',
           title: 'Website chatbot',
@@ -419,21 +434,22 @@ export function ProjectSettings({
                 <SectionTitle
                   icon={<Sparkles className="w-4 h-4 text-violet-300" />}
                   tint="bg-violet-500/15"
-                  title="AI replies"
-                  info="Configure your AI chatbot's auto-replies, personality/tone, and hand-off message. It uses your Knowledge page to answer questions and hands off to your team when it doesn't know."
+                  title="Bot and AI"
+                  info="Choose if the bot answers your customers, and where AI may be used in this project. Changes to the switches are saved at once."
                 />
+                <AiSettings project={project} card={card} busy={flipping} savedKey={saved} onFlip={(key, value) => void flip(key, value)} />
                 <div className={card}>
-                  <div className="flex items-center justify-between gap-4">
-                    <div className="flex items-center gap-1.5 text-sm font-medium text-white min-w-0">
-                      <span>Reply with AI</span>
-                      <InfoTip text="When ON, the AI answers messages using your Knowledge base whenever no Automation rule matches (and pauses for 24 hours after a teammate replies). When OFF, the chat widget stays on your site, but all messages go straight to your human team in Live Inbox." />
-                    </div>
-                    <Switch checked={aiEnabled} onChange={setAiEnabled} label="Reply with AI" />
-                  </div>
-                  <div className="border-t border-white/[0.06]" />
+                  <h4 className="text-sm font-semibold text-white">What the bot says</h4>
                   <div>
-                    <label className="block text-xs text-zinc-400 mb-1.5">Instructions for the bot</label>
+                    <label htmlFor="bot-instructions" className="block text-sm text-zinc-200">Instructions for the bot</label>
+                    <p id="bot-instructions-help" className={`mt-0.5 mb-2 text-xs ${project.ai_chatbot === false ? 'text-amber-300' : 'text-zinc-400'}`}>
+                      {project.ai_chatbot === false
+                        ? 'Not used right now, because AI is off in the chatbot. The bot sends your saved words as they are.'
+                        : 'How the bot should sound, for example warm and brief. AI follows this when it writes a reply.'}
+                    </p>
                     <textarea
+                      id="bot-instructions"
+                      aria-describedby="bot-instructions-help"
                       rows={4}
                       value={aiSystemPrompt}
                       onChange={(e) => setAiSystemPrompt(e.target.value)}
@@ -442,11 +458,13 @@ export function ProjectSettings({
                     />
                   </div>
                   <div>
-                    <label className="flex items-center gap-1.5 text-xs text-zinc-400 mb-1.5">
-                      <span>Hand-off message</span>
-                      <InfoTip text="Sent when the bot can't answer and passes the chat to your team." />
-                    </label>
+                    <label htmlFor="bot-handoff" className="block text-sm text-zinc-200">Hand-off message</label>
+                    <p id="bot-handoff-help" className="mt-0.5 mb-2 text-xs text-zinc-400">
+                      The customer gets this when the bot doesn’t know the answer and passes the chat to your team.
+                    </p>
                     <textarea
+                      id="bot-handoff"
+                      aria-describedby="bot-handoff-help"
                       rows={2}
                       value={handoffMessage}
                       onChange={(e) => setHandoffMessage(e.target.value)}
@@ -458,7 +476,7 @@ export function ProjectSettings({
                       disabled={!aiDirty}
                       onClick={() =>
                         save(
-                          { ai_enabled: aiEnabled, ai_system_prompt: aiSystemPrompt, handoff_message: handoffMessage },
+                          { ai_system_prompt: aiSystemPrompt, handoff_message: handoffMessage },
                           'ai',
                         )
                       }
@@ -1452,7 +1470,7 @@ function ChatEditorSettings({
   onUndo: () => void;
   onOpenGeneral?: () => void;
   project: ProjectDetail;
-  onSave: (data: Record<string, unknown>, label: string) => Promise<void>;
+  onSave: (data: Record<string, unknown>, label: string) => Promise<unknown>;
   saved: string | null;
   onPreviewChange: (values: PreviewValues) => void;
 }) {
@@ -3481,7 +3499,7 @@ function WebsiteChatSetup({
   onUnsaved,
 }: {
   project: ProjectDetail;
-  onSave: (data: Record<string, unknown>, label: string) => Promise<void>;
+  onSave: (data: Record<string, unknown>, label: string) => Promise<unknown>;
   onProjectUpdated: (p: ProjectDetail) => void;
   saved: boolean;
   onUnsaved: (unsaved: boolean) => void;

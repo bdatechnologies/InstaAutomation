@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user, get_project
+from app.api.deps import get_current_user, get_project, require_ai
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.redis import get_redis
@@ -493,6 +493,7 @@ async def ai_write(
     the editor puts the result in, so Undo still works."""
     if body.action != "describe" and body.action not in help_ai.ACTIONS:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown action")
+    require_ai(project.ai_writing, "Knowledge and the Help Center")
     if not hc.html_to_text(body.html).strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Write something first"
@@ -663,6 +664,7 @@ async def article_from_answer(
 ) -> dict[str, Any]:
     """Drafts a general help article from a customer question and an answer (e.g. one the
     "Suggest answer" AI drafted from the knowledge). Customer specifics are left out."""
+    require_ai(project.ai_writing, "Knowledge and the Help Center")
     if not get_settings().GEMINI_API_KEY:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="AI isn't set up on this server"
@@ -708,6 +710,8 @@ async def article_from_chat(
 ) -> dict[str, Any]:
     """Drafts a help article from an Inbox chat with AI. Saved as a draft to review; the
     customer's personal details are left out."""
+    require_ai(project.ai_writing, "Knowledge and the Help Center")
+    require_ai(project.ai_inbox, "the Inbox")
     rows = (
         await db.execute(
             select(Message.role, Message.text)

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BookOpen, EyeOff, Loader2, MoreHorizontal, Pencil, Search, Sparkles, X } from 'lucide-react';
+import { useAi } from '../aiSwitches';
 import { api, jsonBody } from '../api';
 import { useLiveReload } from '../live';
 import { MobileBottomSheet, SheetGroup, SheetRow } from './MobileBottomSheet';
@@ -9,6 +10,8 @@ import { InfoTip } from './SettingsUi';
 
 interface MissGroup {
   key: string;
+  /** Every wording's own key: cleared or hidden together. */
+  keys?: string[];
   question: string;
   phrasings: string[];
   count: number;
@@ -86,13 +89,17 @@ function uniqueAlts(question: string, candidates: string[]): string[] {
 }
 
 export function UnansweredQuestions({
+  learned,
   onAdded,
   onOpenHelpArticle,
 }: {
+  /** How many Q&As the bot has learned: a new one may answer some of these. */
+  learned: number;
   onAdded: () => Promise<void>;
   /** Admins only: set when the Help Center is available, to start an article from a question. */
   onOpenHelpArticle?: (articleId: number) => void;
 }) {
+  const ai = useAi();
   const [groups, setGroups] = useState<MissGroup[]>([]);
   const [articleKey, setArticleKey] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -125,13 +132,14 @@ export function UnansweredQuestions({
     if (res.ok) setGroups(await res.json());
   }, []);
 
+  const answering = draft !== null;
   useEffect(() => {
-    void load();
-  }, [load]);
+    if (!answering) void load();
+  }, [load, learned, answering]);
   useLiveReload(load, { gap: 5000, on: draft === null }); // the question being answered stays put
 
   const groupAction = async (g: MissGroup, action: 'dismiss' | 'ignore') => {
-    await api(`/api/knowledge/misses/groups/${action}`, { method: 'POST', ...jsonBody({ key: g.key }) });
+    await api(`/api/knowledge/misses/groups/${action}`, { method: 'POST', ...jsonBody({ key: g.key, keys: g.keys ?? [] }) });
     if (draft?.key === g.key) setDraft(null);
     setGroups((prev) => prev.filter((x) => x.key !== g.key));
   };
@@ -168,8 +176,10 @@ export function UnansweredQuestions({
     setError(null);
     setArticleKey(g.key);
     try {
-      const sug = await api('/api/knowledge/suggest', { method: 'POST', ...jsonBody({ question: g.question }) });
-      const data = sug.ok ? await sug.json().catch(() => null) : null;
+      const sug = ai.writing
+        ? await api('/api/knowledge/suggest', { method: 'POST', ...jsonBody({ question: g.question }) })
+        : null;
+      const data = sug?.ok ? await sug.json().catch(() => null) : null;
       if (data?.status === 'ok' && data.answer) {
         // Turn the one-customer answer into a general article (no amounts or details from this customer).
         const general = await api('/api/help/articles/from-answer', {
@@ -283,9 +293,11 @@ export function UnansweredQuestions({
               <div className="flex items-center shrink-0 -my-0.5">
                 {/* The rest shows when the row is pointed at; on a phone it is behind the dots. */}
                 <span className="max-md:hidden flex items-center opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity duration-150">
-                  <button type="button" onClick={() => void startDraft(g, false)} title="Write answer" aria-label="Write answer" className={iconBtn}>
-                    <Pencil className="w-4 h-4" />
-                  </button>
+                  {ai.writing && (
+                    <button type="button" onClick={() => void startDraft(g, false)} title="Write answer" aria-label="Write answer" className={iconBtn}>
+                      <Pencil className="w-4 h-4" />
+                    </button>
+                  )}
                   {onOpenHelpArticle && (
                     <button
                       type="button"
@@ -319,18 +331,20 @@ export function UnansweredQuestions({
                 </span>
                 <button
                   type="button"
-                  onClick={() => void startDraft(g, true)}
+                  onClick={() => void startDraft(g, ai.writing)}
                   disabled={articleKey === g.key}
-                  title="Suggest answer"
-                  aria-label="Suggest answer"
+                  title={ai.writing ? 'Suggest answer' : 'Write answer'}
+                  aria-label={ai.writing ? 'Suggest answer' : 'Write answer'}
                   className={`${smallBtn} ml-1.5 max-md:w-9 max-md:h-9 max-md:justify-center max-md:px-0`}
                 >
                   {articleKey === g.key ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
+                  ) : ai.writing ? (
                     <Sparkles className="w-3.5 h-3.5 text-violet-300" />
+                  ) : (
+                    <Pencil className="w-3.5 h-3.5" />
                   )}
-                  <span className="max-md:hidden">{articleKey === g.key ? 'Starting…' : 'Suggest'}</span>
+                  <span className="max-md:hidden">{articleKey === g.key ? 'Starting…' : ai.writing ? 'Suggest' : 'Answer'}</span>
                 </button>
                 <button
                   type="button"
@@ -410,7 +424,9 @@ export function UnansweredQuestions({
         {menuGroup && (
           <div className="px-2 pt-1 pb-2 space-y-3">
             <SheetGroup>
-              <SheetRow icon={<Sparkles className="w-[18px] h-[18px] text-violet-300" />} label="Suggest answer" onClick={() => fromMenu(() => void startDraft(menuGroup, true))} />
+              {ai.writing && (
+                <SheetRow icon={<Sparkles className="w-[18px] h-[18px] text-violet-300" />} label="Suggest answer" onClick={() => fromMenu(() => void startDraft(menuGroup, true))} />
+              )}
               <SheetRow icon={<Pencil className="w-[18px] h-[18px] text-zinc-400" />} label="Write answer" onClick={() => fromMenu(() => void startDraft(menuGroup, false))} />
               {onOpenHelpArticle && (
                 <SheetRow icon={<BookOpen className="w-[18px] h-[18px] text-zinc-400" />} label="Start a help article" disabled={articleKey !== null} onClick={() => fromMenu(() => void startArticle(menuGroup))} />

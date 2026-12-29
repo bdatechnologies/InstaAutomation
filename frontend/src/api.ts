@@ -9,6 +9,10 @@ export interface ProjectSummary {
   ig_handle: string;
   team_chat_editor?: boolean;
   banners_enabled?: boolean;
+  /** Where AI may be used; missing on an older server means yes. */
+  ai_chatbot?: boolean;
+  ai_inbox?: boolean;
+  ai_writing?: boolean;
   /** An admin, or this project's manager: every page of it is open. */
   can_manage?: boolean;
 }

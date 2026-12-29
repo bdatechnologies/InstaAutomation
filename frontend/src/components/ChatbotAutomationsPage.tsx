@@ -32,7 +32,7 @@ import { ago } from './tickets';
 const AUTOMATIONS_TOUR: TourStep[] = [
   {
     title: '“If this, then that” rules for your chats',
-    body: 'Each rule watches new customer messages on your website chat and email, and acts the moment one matches, before the AI bot answers. Rules can tag the chat, give it to a teammate or a team, reply instantly, leave a private note or hand the chat to your team. They do not run on Instagram DMs.',
+    body: 'Each rule watches new customer messages on your website chat and email, and acts the moment one matches, before the bot answers. Rules can tag the chat, give it to a teammate or a team, reply instantly, leave a private note or hand the chat to your team. They do not run on Instagram DMs.',
   },
   {
     target: 'examples',
@@ -47,7 +47,7 @@ const AUTOMATIONS_TOUR: TourStep[] = [
   {
     target: 'rules',
     title: 'When… then…',
-    body: 'Pick When the rule runs and On which conversations (website chat, email or both): a message contains your keywords (comma-separated; Any word or All words), the first message of a new chat, or when the bot raises a ticket. Then pick what happens: add a tag, assign to a teammate, give it to a team (anyone in it can pick it up), send an instant auto-reply, leave an internal note, or hand off to a human (the bot stops and the chat shows “Needs reply”). Keywords match whole words (plurals count), so “price” won’t match “priceless”. Under each saved rule you can see how often it fired in the last 30 days. Each rule acts once per conversation, never takes a chat from a teammate, and sends no auto-reply while a teammate is chatting. An auto-reply or hand-off means the AI bot will not answer that message.',
+    body: 'Pick When the rule runs and On which conversations (website chat, email or both): a message contains your keywords (comma-separated; Any word or All words), the first message of a new chat, or when the bot raises a ticket. Then pick what happens: add a tag, assign to a teammate, give it to a team (anyone in it can pick it up), send an instant auto-reply, leave an internal note, or hand off to a human (the bot stops and the chat shows “Needs reply”). Keywords match whole words (plurals count), so “price” won’t match “priceless”. Under each saved rule you can see how often it fired in the last 30 days. Each rule acts once per conversation, never takes a chat from a teammate, and sends no auto-reply while a teammate is chatting. An auto-reply or hand-off means the bot will not answer that message.',
   },
   {
     target: 'save',
@@ -61,7 +61,7 @@ const AUTOMATIONS_TOUR: TourStep[] = [
   },
   {
     title: 'Test it for real',
-    body: 'Open your website chat in a private (incognito) window and send a message with your keywords. You should get the auto-reply straight away, and in the Inbox the chat shows the tag, the teammate, the note and “Needs reply”. Send a message without the keywords and the AI bot answers as usual.',
+    body: 'Open your website chat in a private (incognito) window and send a message with your keywords. You should get the auto-reply straight away, and in the Inbox the chat shows the tag, the teammate, the note and “Needs reply”. Send a message without the keywords and the bot answers as usual.',
   },
 ];
 
@@ -649,7 +649,7 @@ export function ChatbotAutomationsPage({
 
                 <div className="flex items-center justify-between gap-4 pt-1">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-xs text-zinc-300">Hand off to human (pause AI bot)</span>
+                    <span className="text-xs text-zinc-300">Hand off to human (pause the bot)</span>
                     <InfoTip text="Marks the conversation Needs reply and pauses automatic bot replies so your team can take over." />
                   </div>
                   <Switch
@@ -724,7 +724,7 @@ export function ChatbotAutomationsPage({
           />
         )}
         {matchedPreview.length === 0 ? (
-          <p className="text-xs text-zinc-500">No enabled rules match this input — the AI bot will answer normally.</p>
+          <p className="text-xs text-zinc-500">No enabled rules match this input — the bot will answer normally.</p>
         ) : (
           <div className="space-y-1.5">
             {matchedPreview.map((r) => (
@@ -762,8 +762,8 @@ export function ChatbotAutomationsPage({
               ))}
             <p className="text-xs text-zinc-500">
               {matchedPreview.some((r) => r.auto_reply || r.hand_off)
-                ? 'The AI bot will not answer this message.'
-                : 'The AI bot will still answer this message as usual.'}
+                ? 'The bot will not answer this message.'
+                : 'The bot will still answer this message as usual.'}
             </p>
           </div>
         )}

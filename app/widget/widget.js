@@ -2090,6 +2090,7 @@
     function plainText(s) {
       return String(s || '')
         .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
+        .replace(/\s?\[\d{1,2}\]/g, '')  // source numbers
         .replace(/\*\*([^*]+)\*\*/g, '$1')
         .replace(/\*([^*]+)\*/g, '$1')
         .replace(/`([^`]+)`/g, '$1')
@@ -4217,7 +4218,13 @@
       });
       var buttons = list.filter(function (s) { return s && s.type === 'actions'; });
       sources = list.filter(function (s) { return s && (s.type === 'source' || !s.type); });
-      var numbered = sources.filter(function (s) { return s && s.n; });
+      // Older chats may still name an uploaded file: only sources that open a page are shown.
+      sources = sources.filter(function (s) {
+        var opens = s.url && safeHref(s.url);
+        if (!opens && s.n && text) text = text.replace(new RegExp('\\s?\\[' + Number(s.n) + '\\](?!\\()', 'g'), '');
+        return opens;
+      });
+      var numbered = sources.filter(function (s) { return s.n; });
       citeMap = null;
       if (role !== 'lead' && numbered.length) {
         citeMap = {};
@@ -5273,7 +5280,7 @@
       body.appendChild(el('div', 'np-name', who ? who.name : m.role === 'bot' && botName ? botName : config.title));
       var files = Array.isArray(m.sources) ? m.sources : [];
       var sentArticle = files.filter(function (f) { return f && f.type === 'article'; })[0];
-      var text = (m.text || '').trim() || (sentArticle ? '📖 ' + (sentArticle.title || 'Help article') : files.some(function (f) { return f && f.type === 'image'; }) ? '📷 Photo' : files.length ? '📄 File' : '');
+      var text = (m.role === 'bot' ? plainText(m.text) : (m.text || '').trim()) || (sentArticle ? '📖 ' + (sentArticle.title || 'Help article') : files.some(function (f) { return f && f.type === 'image'; }) ? '📷 Photo' : files.length ? '📄 File' : '');
       body.appendChild(el('div', 'np-text', text.length > 160 ? text.slice(0, 160) + '…' : text));
       preview.appendChild(body);
       var close = el('button', 'np-close', '×');
@@ -5721,10 +5728,13 @@
             }, function () { note('Message not sent. Please try again.'); });
           } else {
             // The dots come once the message has landed, unless it is answered by then.
-            setTimeout(function () {
-              // Not once a person has taken over: the bot is quiet, and their own dots show when they type.
-              if ((state.replyCount || 0) === repliesBefore && !state.closed && !state.botPaused) showTyping();
-            }, Math.max(0, sentAt + 420 - Date.now()));
+            r.json().catch(function () { return {}; }).then(function (d) {
+              if (d && d.bot === 'off') return;  // nobody is typing an answer yet
+              setTimeout(function () {
+                // Not once a person has taken over: the bot is quiet, and their own dots show when they type.
+                if ((state.replyCount || 0) === repliesBefore && !state.closed && !state.botPaused) showTyping();
+              }, Math.max(0, sentAt + 420 - Date.now()));
+            });
           }
         })
         .catch(function () { note('Message not sent. Check your connection.'); })

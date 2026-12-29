@@ -1031,7 +1031,7 @@ async def test_retried_message_with_same_client_id_is_stored_once(
     body = {"token": token, "text": "Do you ship to Pune?", "client_id": "m1abc"}
     for _ in range(2):
         resp = await api_client.post("/api/widget/messages", json=body, headers={"Origin": SITE})
-        assert resp.status_code == 200 and resp.json() == {"status": "sent"}
+        assert resp.status_code == 200 and resp.json()["status"] == "sent"
     other = {**body, "client_id": "m2xyz", "text": "And to Delhi?"}
     await api_client.post("/api/widget/messages", json=other, headers={"Origin": SITE})
 

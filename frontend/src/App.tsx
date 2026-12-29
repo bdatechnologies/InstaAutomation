@@ -57,6 +57,7 @@ import {
 import { Contrast, Palette, X } from 'lucide-react';
 import { usePhotoColour } from './photoColour';
 import { ChatThemeNow, ChatThemePickerHost, openChatThemePicker } from './components/chatThemes';
+import { setAiSwitches } from './aiSwitches';
 import { api, getProjectId, jsonBody, setProjectId as storeProjectId, type ProjectSummary } from './api';
 import { DarkSelect } from './components/DarkSelect';
 import { MobileBottomSheet, SheetGroup } from './components/MobileBottomSheet';
@@ -797,6 +798,9 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     onSignedOut();
   };
 
+  const currentProject = projects.find((p) => p.id === projectId);
+  useLayoutEffect(() => setAiSwitches(currentProject), [currentProject]);
+
   if (projectId === null) {
     if (!isAdmin && projectsLoaded && projects.length === 0) {
       return (
@@ -816,7 +820,6 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     );
   }
 
-  const currentProject = projects.find((p) => p.id === projectId);
   const canAgentChatEditor = role === 'agent' && Boolean(currentProject?.team_chat_editor);
   const bannersOn = role === 'admin' && Boolean(currentProject?.banners_enabled);
 

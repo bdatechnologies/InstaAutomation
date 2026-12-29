@@ -52,7 +52,7 @@ class WorkerSettings:
     functions: ClassVar[list[object]] = [
         process_webhook_payload,
         run_delayed_flow,
-        embed_knowledge_job,
+        func(embed_knowledge_job, timeout=1800),  # thousands of Q&As pasted at once
         test_bot_answer,
         test_flow_answer,
         suggest_answer_job,

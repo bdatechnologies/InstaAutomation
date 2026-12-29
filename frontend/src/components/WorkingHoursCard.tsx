@@ -29,7 +29,7 @@ export function WorkingHoursCard({
   onUnsaved,
 }: {
   project: ProjectDetail;
-  onSave: (data: Record<string, unknown>, label: string) => Promise<void>;
+  onSave: (data: Record<string, unknown>, label: string) => Promise<unknown>;
   saved: boolean;
   onUnsaved: (unsaved: boolean) => void;
 }) {

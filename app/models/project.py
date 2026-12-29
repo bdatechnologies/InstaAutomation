@@ -41,6 +41,11 @@ class Project(Base):
     comments_watermark: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
 
     ai_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Where Gemini may be used (Settings, "Where to use AI"). `ai_enabled` above is something
+    # else: whether the bot answers customers at all, with or without AI.
+    ai_chatbot: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    ai_inbox: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    ai_writing: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     ai_system_prompt: Mapped[str] = mapped_column(Text, default="", nullable=False)
     bot_threshold: Mapped[float] = mapped_column(Float, default=0.8, nullable=False)
     knowledge_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

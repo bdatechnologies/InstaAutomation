@@ -15,6 +15,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useAi } from '../aiSwitches';
 import { api, jsonBody } from '../api';
 import { FormattedText } from './FormattedText';
 import { InfoTip, Switch } from './SettingsUi';
@@ -34,7 +35,7 @@ interface Rule {
 }
 
 interface RuleCheck {
-  status: 'checking' | 'ok' | 'conflict' | 'no_ai' | 'error';
+  status: 'checking' | 'ok' | 'conflict' | 'no_ai' | 'ai_off' | 'error';
   message?: string;
   source?: string;
 }
@@ -81,6 +82,7 @@ async function errorText(res: Response): Promise<string> {
 /* ------------------------------------------------------------------------------------------- */
 
 export function BotRulesCard() {
+  const ai = useAi();
   const [rules, setRules] = useState<Rule[] | null>(null);
   const [maxRules, setMaxRules] = useState(30);
   const [draft, setDraft] = useState('');
@@ -197,6 +199,12 @@ export function BotRulesCard() {
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
+      )}
+
+      {!ai.chatbot && (
+        <p className="text-xs text-amber-300">
+          Not used right now, because AI is off in the chatbot. You can still edit your rules; they work again when you turn it on in Settings → Bot and AI.
+        </p>
       )}
 
       {rules === null ? (
@@ -341,7 +349,7 @@ export function BotRulesCard() {
               }}
               className="flex flex-col sm:flex-row gap-2"
             >
-              <textarea
+              <textarea aria-label="New rule"
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 maxLength={MAX_RULE}
@@ -392,7 +400,9 @@ function CheckNote({ check, onDismiss }: { check: RuleCheck; onDismiss: () => vo
   return (
     <div className="mt-2 ml-7 text-[11px] text-zinc-500 flex items-center gap-1.5">
       <span>
-        {check.status === 'no_ai'
+        {check.status === 'ai_off'
+          ? 'Saved. It will be used when AI is on in the chatbot.'
+          : check.status === 'no_ai'
           ? 'Saved. Checking for clashes needs a Gemini key on the server.'
           : 'Saved, but couldn’t check it against your knowledge right now.'}
       </span>
@@ -452,6 +462,7 @@ type Filter = 'all' | 'answered' | 'handoff';
 const answered = (r: BatchResult) => r.kind === 'answer' || r.kind === 'greeting';
 
 export function BatchTestCard() {
+  const ai = useAi();
   const [text, setText] = useState('');
   const [maxQuestions, setMaxQuestions] = useState(30);
   const [run, setRun] = useState<BatchRun | null>(null);
@@ -561,7 +572,7 @@ export function BatchTestCard() {
       )}
 
       <div className="space-y-2">
-        <textarea
+        <textarea aria-label="Questions to test, one per line"
           value={text}
           onChange={(e) => setText(e.target.value)}
           rows={6}
@@ -580,7 +591,7 @@ export function BatchTestCard() {
                 type="button"
                 onClick={() => void addUnanswered()}
                 disabled={addingMisses}
-                className="text-sky-400 hover:text-sky-300 disabled:opacity-50"
+                className="text-sky-400 hover:text-sky-300 disabled:opacity-50 max-md:min-h-[36px]"
               >
                 + Add unanswered questions
               </button>
@@ -613,7 +624,7 @@ export function BatchTestCard() {
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   Testing {Math.min(results.length + 1, run.total)} of {run.total}…
                 </span>
-                <span className="text-zinc-500">about {Math.max(5, remaining * 5)}s left</span>
+                <span className="text-zinc-500">{ai.chatbot ? `about ${Math.max(5, remaining * 5)}s left` : 'a few seconds left'}</span>
               </div>
               <div className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden">
                 <div
@@ -688,9 +699,9 @@ function FilterChip({
 }
 
 const RESULT_LABEL: Record<string, string> = {
-  qa: 'Saved Q&A',
-  ai: 'Written from your knowledge',
-  greeting: 'Greeting',
+  qa: 'Answered from your knowledge',
+  ai: 'Answered from your knowledge, worded by AI',
+  greeting: 'A polite reply. No knowledge needed.',
   handoff: 'Handed to your team',
   none: 'Bot would stay silent',
 };
@@ -720,7 +731,7 @@ function ResultRow({ result }: { result: BatchResult }) {
           <span className="block text-sm font-medium text-white break-words">{result.question}</span>
           {!open && result.text && ok && (
             <span className="block text-xs text-zinc-400 mt-1 line-clamp-2 break-words">
-              {result.text.replace(/\*\*/g, '').replace(/\[(\d+)\]/g, '')}
+              {result.text.replace(/\*\*/g, '').replace(/^\s*[*-]\s+/gm, '• ').replace(/\[(\d+)\]/g, '')}
             </span>
           )}
           <span className={`block text-[11px] mt-1 ${ok ? 'text-zinc-500' : 'text-amber-300/80'}`}>{label}</span>

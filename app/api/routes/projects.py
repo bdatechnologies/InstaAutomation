@@ -265,6 +265,9 @@ class ProjectUpdate(BaseModel):
     ig_user_id: str | None = None
     ig_handle: str | None = None
     ai_enabled: bool | None = None
+    ai_chatbot: bool | None = None
+    ai_inbox: bool | None = None
+    ai_writing: bool | None = None
     ai_system_prompt: str | None = None
     bot_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     handoff_message: str | None = None
@@ -304,6 +307,9 @@ def _summary(p: Project) -> dict[str, Any]:
         "name": p.name,
         "ig_connected": p.ig_connected,
         "ig_handle": p.ig_handle or "",
+        "ai_chatbot": p.ai_chatbot,
+        "ai_inbox": p.ai_inbox,
+        "ai_writing": p.ai_writing,
     }
 
 
@@ -620,6 +626,9 @@ async def update_project(
 ) -> dict[str, Any]:
     project = await load_project(db, project_id)
     data = body.model_dump(exclude_unset=True)
+    for key in ("ai_enabled", "ai_chatbot", "ai_inbox", "ai_writing"):
+        if key in data and data[key] is None:
+            del data[key]
 
     ig_fields: dict[str, str | None] = {
         key: (data.pop(key) or "").strip() or None

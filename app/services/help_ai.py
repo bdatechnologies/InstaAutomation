@@ -9,7 +9,8 @@ from app.services.ai.setter import generate_ai_reply
 ACTIONS: dict[str, str] = {
     "improve": "Improve the writing: clearer, smoother and easier to scan. Keep the same length "
     "roughly.",
-    "grammar": "Fix spelling, grammar and punctuation only. Change nothing else.",
+    "grammar": "Correct the spelling, grammar and punctuation, adding small missing words, until "
+    "every sentence is correct. Keep the meaning, facts, tone and length. Don't restyle the rest.",
     "shorter": "Make it shorter and more to the point. Keep every important step and fact.",
     "longer": "Make it a little longer by explaining the existing points more fully. Do not "
     "invent new facts, prices, dates, policies or steps.",

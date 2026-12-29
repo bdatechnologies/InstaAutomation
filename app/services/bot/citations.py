@@ -4,6 +4,7 @@ Gemini is asked to put the knowledge number after each sentence it took from the
 Here those numbers are checked against what Gemini was really shown, turned into one number per
 help page (1, 2, ... in reading order), and the matching sources are attached to the message.
 A reply that cites nothing (a greeting, thanks, small talk) gets no sources at all.
+Customers only get numbers that open a page: an uploaded file has none, and its name is private.
 """
 
 import re
@@ -36,11 +37,23 @@ def strip_citations(text: str) -> str:
     return _MARK.sub("", _split_lists(text)).strip()
 
 
-async def cite(db: AsyncSession, reply: BotReply) -> tuple[str, list[dict[str, Any]]]:
-    """The reply text with its numbers renumbered per help page, and those pages as sources."""
-    if reply.kind != "answer" or reply.source != "ai" or not reply.used:
+async def cite(
+    db: AsyncSession, reply: BotReply, *, with_files: bool = False
+) -> tuple[str, list[dict[str, Any]]]:
+    """The reply text with its numbers renumbered per help page, and those pages as sources.
+
+    with_files also names uploaded files: only for the team's own tests, never for customers.
+    """
+    if reply.kind != "answer" or not reply.used:
         return strip_citations(reply.text), []
     raw = _split_lists(reply.text)
+    if reply.source != "ai":
+        page = await db.scalar(
+            select(KnowledgeDoc.source_url).where(KnowledgeDoc.id == reply.used[0].entry.doc_id)
+        )
+        if not page:  # a typed Q&A or an uploaded file: there is no page to open
+            return strip_citations(reply.text), []
+        raw = f"{strip_citations(reply.text)} [1]"  # a page's own words
     wanted = [int(n) for n in _MARK.findall(raw)]
     doc_ids = {
         m.entry.doc_id for i, m in enumerate(reply.used, start=1) if i in wanted and m.entry.doc_id
@@ -60,7 +73,8 @@ async def cite(db: AsyncSession, reply: BotReply) -> tuple[str, list[dict[str, A
         if not 1 <= n <= len(reply.used):
             return ""
         doc = docs.get(reply.used[n - 1].entry.doc_id or 0)
-        if doc is None:  # a typed Q&A or an unknown number: nothing to link to
+        # A typed Q&A, an unknown number or (for customers) an uploaded file: nothing to open.
+        if doc is None or not (doc.source_url or with_files):
             return ""
         if doc.id not in number_of_doc:
             if len(sources) >= MAX_SOURCES:

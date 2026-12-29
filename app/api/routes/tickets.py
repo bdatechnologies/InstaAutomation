@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user, get_inbox_project, get_project
+from app.api.deps import get_current_user, get_inbox_project, get_project, require_ai
 from app.api.routes.inbox_teams import people_with_access, project_teams
 from app.core.config import get_settings
 from app.core.database import get_db
@@ -141,6 +141,7 @@ async def suggest_reply(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Draft a reply to the customer's latest question from Knowledge (runs on the worker)."""
+    require_ai(project.ai_inbox, "the Inbox")
     if pinned_scope(project) is not None:
         lead = await db.scalar(
             select(Lead).where(

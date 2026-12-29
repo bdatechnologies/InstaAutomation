@@ -1532,7 +1532,8 @@ async def widget_message(
     pool = getattr(request.app.state, "arq", None)
     if pool is not None and lead.status == "active" and text and not skip_ai:
         await pool.enqueue_job("widget_bot_reply", project.id, subscriber_id, text, now_ms)
-    return {"status": "sent"}
+    # With the bot switched off nobody is typing an answer yet: the chat shows no dots.
+    return {"status": "sent"} if project.ai_enabled else {"status": "sent", "bot": "off"}
 
 
 def _visitor_attachment(item: AttachmentIn | None) -> dict[str, Any] | None:

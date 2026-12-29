@@ -26,7 +26,12 @@ from app.services.bot import guidance, ig_buttons, ticket_flow
 from app.services.bot.citations import strip_citations
 from app.services.bot.crawler import sync_source
 from app.services.bot.engine import answer
-from app.services.bot.ingest import embed_pending_items, ingest_document
+from app.services.bot.ingest import (
+    embed_pending_items,
+    embed_recent_items,
+    give_up_on_file,
+    ingest_document,
+)
 from app.services.bot.misses import suggest_answer
 from app.services.bot.respond import run_bot
 from app.services.comment_sync import sync_missed_comments
@@ -616,19 +621,29 @@ async def _fail_unfinished_docs(doc_id: int, message: str) -> None:
         await db.commit()
 
 
-async def ingest_document_job(ctx: dict[str, Any], doc_id: int) -> None:
+async def _file_failed(doc_id: int, message: str) -> None:
+    async with AsyncSessionLocal() as db:
+        doc = await db.scalar(select(KnowledgeDoc).where(KnowledgeDoc.id == doc_id))
+        if doc is not None and doc.status == "processing":
+            await give_up_on_file(db, doc, message)
+            await db.commit()
+
+
+async def ingest_document_job(
+    ctx: dict[str, Any], doc_id: int, new_name: str | None = None
+) -> None:
     """Extract, chunk and embed an uploaded knowledge document."""
     try:
         async with AsyncSessionLocal() as db:
-            await ingest_document(db, doc_id)
+            await ingest_document(db, doc_id, new_name)
     except asyncio.CancelledError:  # ran past its time limit
         await asyncio.shield(
-            _fail_unfinished_docs(doc_id, "Reading this file took too long. Try a smaller file.")
+            _file_failed(doc_id, "Reading this file took too long. Try a smaller file.")
         )
         raise
     except Exception:
         logger.exception("reading knowledge document %s failed", doc_id)
-        await _fail_unfinished_docs(
+        await _file_failed(
             doc_id, "Something went wrong reading this file. Try uploading it again."
         )
 
@@ -696,14 +711,21 @@ async def embed_knowledge_job(ctx: dict[str, Any], project_id: int) -> int:
         return await embed_pending_items(db, project_id)
 
 
-async def test_bot_answer(ctx: dict[str, Any], project_id: int, question: str) -> dict[str, Any]:
-    """Dry-run the bot for the dashboard's "Test the bot" box. Sends and records nothing."""
+async def test_bot_answer(
+    ctx: dict[str, Any],
+    project_id: int,
+    question: str,
+    earlier: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Dry-run the bot for the dashboard's "Test the bot" box. Sends and records nothing.
+    `earlier`: the test conversation so far, so a follow-up question makes sense."""
     async with AsyncSessionLocal() as db:
-        await embed_pending_items(db, project_id)
+        await embed_recent_items(db, project_id)
         project = await db.scalar(select(Project).where(Project.id == project_id))
         if project is None:
             return {"kind": "error", "text": "Project not found", "score": 0.0, "matches": []}
-        reply = await answer(db, project, [{"role": "lead", "text": question}], question)
+        history = [*(earlier or []), {"role": "lead", "text": question}]
+        reply = await answer(db, project, history, question)
     if reply is None:
         return {
             "kind": "silent",
@@ -735,7 +757,7 @@ async def test_flow_answer(
     """What "Answer from Knowledge" would say, for the automation editor's Test. Sends and
     records nothing."""
     async with AsyncSessionLocal() as db:
-        await embed_pending_items(db, project_id)
+        await embed_recent_items(db, project_id)
         project = await db.scalar(select(Project).where(Project.id == project_id))
         if project is None or not question.strip():
             return {"outcome": "missing"}
@@ -831,7 +853,7 @@ async def suggest_answer_job(ctx: dict[str, Any], project_id: int, question: str
 async def check_guidance_job(ctx: dict[str, Any], project_id: int, text: str) -> dict[str, Any]:
     """Does a new guidance rule state a fact the project's knowledge contradicts?"""
     async with AsyncSessionLocal() as db:
-        await embed_pending_items(db, project_id)
+        await embed_recent_items(db, project_id)
         project = await db.scalar(select(Project).where(Project.id == project_id))
         if project is None:
             return {"status": "error", "message": "", "source": ""}
@@ -841,7 +863,7 @@ async def check_guidance_job(ctx: dict[str, Any], project_id: int, text: str) ->
 async def batch_test_job(ctx: dict[str, Any], project_id: int, batch_id: str) -> None:
     """Run the Knowledge page's "Test many questions" list through the bot (sends nothing)."""
     async with AsyncSessionLocal() as db:
-        await embed_pending_items(db, project_id)
+        await embed_recent_items(db, project_id)
         await guidance.run_batch(db, project_id, batch_id)
 
 

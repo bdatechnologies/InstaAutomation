@@ -237,7 +237,7 @@ async def find_answer(
 
     history = [{"role": "lead", "text": question}]  # only the question: fewer Gemini tokens
     reply = await answer(db, project, history, question, signed_in=verified, use_ai=False)
-    if use_ai and (reply is None or reply.kind == "handoff"):
+    if use_ai and project.ai_chatbot and (reply is None or reply.kind == "handoff"):
         reply = await answer(db, project, history, question, signed_in=verified) or reply
     return reply
 

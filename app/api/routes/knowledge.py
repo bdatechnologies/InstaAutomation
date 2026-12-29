@@ -1,5 +1,6 @@
 """Knowledge-base management for the selected project's chatbot."""
 
+import hashlib
 import time
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -16,11 +17,11 @@ from fastapi import (
     UploadFile,
     status,
 )
-from pydantic import BaseModel, Field
-from sqlalchemy import delete, desc, func, select, update
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import delete, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_project
+from app.api.deps import get_project, require_ai
 from app.core.database import get_db
 from app.models.help import HelpArticle
 from app.models.knowledge import BotMiss, BotReplyLog, KnowledgeDoc, KnowledgeItem
@@ -28,9 +29,10 @@ from app.models.project import Project
 from app.services.audit import audited
 from app.services.bot import guidance
 from app.services.bot.crawler import validate_public_url
+from app.services.bot.file_text import SUPPORTED_EXTENSIONS, unsupported_message
 from app.services.bot.health import bot_health
-from app.services.bot.ingest import MAX_ITEMS_PER_PROJECT, SUPPORTED_EXTENSIONS
-from app.services.bot.misses import group_misses
+from app.services.bot.ingest import MAX_ITEMS_PER_PROJECT
+from app.services.bot.misses import group_misses, question_key
 from app.services.bot.version import bump_knowledge_version
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
@@ -45,6 +47,14 @@ class QAIn(BaseModel):
     answer: str = Field(min_length=1, max_length=4000)
     audience: Literal["everyone", "signed_in", "team"] = "everyone"
 
+    @field_validator("question", "answer", "alt_questions", mode="before")
+    @classmethod
+    def _storable(cls, value: Any) -> Any:
+        """Without zero bytes (pasted from some PDFs), which the database refuses."""
+        if isinstance(value, list):
+            return [v.replace("\x00", "") if isinstance(v, str) else v for v in value]
+        return value.replace("\x00", "") if isinstance(value, str) else value
+
 
 class SitePageIn(BaseModel):
     url: str = Field(min_length=1, max_length=1024)
@@ -57,14 +67,21 @@ class QABulkIn(BaseModel):
 
 class MissGroupIn(BaseModel):
     key: str = Field(min_length=1, max_length=256)
+    keys: list[str] = Field(default_factory=list, max_length=1000)  # its other wordings
 
 
 class SuggestIn(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
 
 
+class TestTurn(BaseModel):
+    role: Literal["lead", "bot"]
+    text: str = Field(max_length=4000)
+
+
 class TestIn(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
+    earlier: list[TestTurn] = Field(default_factory=list, max_length=10)
 
 
 class URLIn(BaseModel):
@@ -147,6 +164,62 @@ def _clean_alts(alts: list[str], question: str) -> list[str]:
     return out
 
 
+async def _saved_wordings(
+    db: AsyncSession, project: Project, audience: str
+) -> dict[str, tuple[int, str, str]]:
+    """Every way a saved Q&A for this audience is asked -> its id, question and answer."""
+    rows = await db.execute(
+        select(
+            KnowledgeItem.id,
+            KnowledgeItem.question,
+            KnowledgeItem.alt_questions,
+            KnowledgeItem.answer,
+        )
+        .where(
+            KnowledgeItem.project_id == project.id,
+            KnowledgeItem.kind == "qa",
+            KnowledgeItem.audience == audience,
+        )
+        .order_by(KnowledgeItem.id)
+    )
+    saved: dict[str, tuple[int, str, str]] = {}
+    for item_id, question, alts, answer in rows:
+        for way in (question, *(alts or [])):
+            saved.setdefault(question_key(way or ""), (item_id, question or "", answer or ""))
+    saved.pop("", None)
+    return saved
+
+
+async def _check_qa(
+    db: AsyncSession, project: Project, body: QAIn, item: KnowledgeItem | None = None
+) -> None:
+    """Refuse a blank Q&A, and a question that is saved already: with two answers to the same
+    question, which one a customer gets would be chance."""
+    if not body.question.strip() or not body.answer.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Write both a question and an answer."
+        )
+    key = question_key(body.question)
+    if (
+        item is not None
+        and question_key(item.question or "") == key
+        and item.audience == body.audience
+    ):
+        return  # only its answer changes
+    other = (await _saved_wordings(db, project, body.audience)).get(key)
+    if other is not None and (item is None or other[0] != item.id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This question is already saved under “{_brief(other[1])}”, with the answer "
+            f"“{_brief(other[2])}”. Edit that one instead.",
+        )
+
+
+def _brief(text: str) -> str:
+    clean = " ".join(text.split())
+    return clean if len(clean) <= 80 else f"{clean[:79]}…"
+
+
 async def _get_qa(db: AsyncSession, project: Project, item_id: int) -> KnowledgeItem:
     item = await db.scalar(
         select(KnowledgeItem).where(
@@ -181,6 +254,7 @@ async def create_qa(
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
+    await _check_qa(db, project, body)
     count = await db.scalar(
         select(func.count()).select_from(KnowledgeItem).where(
             KnowledgeItem.project_id == project.id
@@ -225,6 +299,8 @@ async def create_qa_bulk(
         )
     now_ms = int(time.time() * 1000)
     created: list[KnowledgeItem] = []
+    skipped: list[dict[str, Any]] = []  # asked already, here or in the project
+    saved = {a: await _saved_wordings(db, project, a) for a in {i.audience for i in body.items}}
     for entry in body.items:
         q = entry.question.strip()
         a = entry.answer.strip()
@@ -233,6 +309,14 @@ async def create_qa_bulk(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Each Q&A must have a non-empty question and answer.",
             )
+        key = question_key(q)
+        other = saved[entry.audience].get(key)
+        if other is not None:
+            same = question_key(other[2]) == question_key(a)
+            skipped.append({"question": q, "same_answer": same})
+            continue
+        if key:
+            saved[entry.audience][key] = (0, q, a)
         created.append(
             KnowledgeItem(
                 project_id=project.id,
@@ -244,10 +328,15 @@ async def create_qa_bulk(
                 updated_at_ms=now_ms,
             )
         )
-    db.add_all(created)
-    await db.commit()
-    await _enqueue(request, "embed_knowledge_job", project.id)
-    return {"created": len(created), "items": [_qa_out(i) for i in created]}
+    if created:
+        db.add_all(created)
+        await db.commit()
+        await _enqueue(request, "embed_knowledge_job", project.id)
+    return {
+        "created": len(created),
+        "items": [_qa_out(i) for i in created],
+        "skipped": skipped,
+    }
 
 
 @router.patch("/qa/{item_id}")
@@ -259,6 +348,7 @@ async def update_qa(
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
     item = await _get_qa(db, project, item_id)
+    await _check_qa(db, project, body, item)
     item.question = body.question.strip()
     item.alt_questions = _clean_alts(body.alt_questions, body.question)
     item.answer = body.answer.strip()
@@ -339,6 +429,13 @@ async def list_docs(
     return [_doc_out(d, pages.get(d.id)) for d in docs if d.site_id is None]
 
 
+def _short_name(path: str) -> str:
+    """The file's own name, cut to fit but still with its ending (.pdf)."""
+    name = path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    stem, dot, ending = name.rpartition(".")
+    return f"{stem[: 255 - len(ending)]}.{ending}" if dot and len(ending) < 10 else name[:256]
+
+
 @router.post("/docs", status_code=status.HTTP_201_CREATED)
 async def upload_doc(
     request: Request,
@@ -346,11 +443,11 @@ async def upload_doc(
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
-    filename = (file.filename or "document").rsplit("/", 1)[-1].rsplit("\\", 1)[-1][:256]
+    filename = _short_name(file.filename or "document")
     if not filename.lower().endswith(SUPPORTED_EXTENSIONS):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Upload a PDF, Word (.docx), .txt or .md file.",
+            detail=unsupported_message(filename),
         )
     content = await file.read(MAX_UPLOAD_BYTES + 1)
     if len(content) > MAX_UPLOAD_BYTES:
@@ -359,10 +456,32 @@ async def upload_doc(
         )
     if not content:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File is empty")
+    digest = hashlib.sha256(content).hexdigest()
+    twin = await db.scalar(
+        select(KnowledgeDoc)
+        .where(
+            KnowledgeDoc.project_id == project.id,
+            KnowledgeDoc.source_url.is_(None),
+            KnowledgeDoc.status != "failed",
+            KnowledgeDoc.id.not_in(_HELP_DOCS),
+            or_(
+                func.lower(KnowledgeDoc.filename) == filename.lower(),
+                KnowledgeDoc.content_hash == digest,
+            ),
+        )
+        .limit(1)
+    )
+    if twin is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"“{twin.filename}” is already here. For a newer version, press Update file "
+            "next to it.",
+        )
     doc = KnowledgeDoc(
         project_id=project.id,
         filename=filename,
         content=content,
+        content_hash=digest,
         status="processing",
         created_at_ms=int(time.time() * 1000),
     )
@@ -460,11 +579,11 @@ async def replace_doc(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Uploaded document not found"
         )
-    filename = (file.filename or "document").rsplit("/", 1)[-1].rsplit("\\", 1)[-1][:256]
+    filename = _short_name(file.filename or "document")
     if not filename.lower().endswith(SUPPORTED_EXTENSIONS):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Upload a PDF, Word (.docx), .txt or .md file.",
+            detail=unsupported_message(filename),
         )
     content = await file.read(MAX_UPLOAD_BYTES + 1)
     if len(content) > MAX_UPLOAD_BYTES:
@@ -474,15 +593,14 @@ async def replace_doc(
     if not content:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File is empty")
 
-    await db.execute(delete(KnowledgeItem).where(KnowledgeItem.doc_id == doc.id))
-    doc.filename = filename
+    # The bot keeps the older version until the new file has been read.
+    if not doc.chunk_count:
+        doc.filename = filename  # nothing older to keep
     doc.content = content
     doc.status = "processing"
-    doc.chunk_count = 0
     doc.error = None
-    await bump_knowledge_version(db, project)
     await db.commit()
-    await _enqueue(request, "ingest_document_job", doc.id)
+    await _enqueue(request, "ingest_document_job", doc.id, filename)
     return _doc_out(doc)
 
 
@@ -648,7 +766,7 @@ async def dismiss_miss_group(
     await db.execute(
         delete(BotMiss).where(
             BotMiss.project_id == project.id,
-            BotMiss.question_key == body.key,
+            BotMiss.question_key.in_({body.key, *body.keys}),
             BotMiss.ignored.is_(False),
         )
     )
@@ -665,7 +783,10 @@ async def ignore_miss_group(
     """Mark a question not relevant: hidden now and whenever it's asked again."""
     await db.execute(
         update(BotMiss)
-        .where(BotMiss.project_id == project.id, BotMiss.question_key == body.key)
+        .where(
+            BotMiss.project_id == project.id,
+            BotMiss.question_key.in_({body.key, *body.keys}),
+        )
         .values(ignored=True)
     )
     await db.commit()
@@ -679,6 +800,7 @@ async def suggest_answer(
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
     """Draft an answer to a question from the project's knowledge (runs on the worker)."""
+    require_ai(project.ai_writing, "Knowledge and the Help Center")
     job = await _enqueue(request, "suggest_answer_job", project.id, body.question.strip())
     try:
         result: dict[str, Any] = await job.result(timeout=TEST_TIMEOUT_SECONDS)
@@ -697,7 +819,8 @@ async def test_bot(
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
     """Ask the bot a question without sending anything (runs on the worker, which has the model)."""
-    job = await _enqueue(request, "test_bot_answer", project.id, body.question.strip())
+    earlier = [turn.model_dump() for turn in body.earlier]
+    job = await _enqueue(request, "test_bot_answer", project.id, body.question.strip(), earlier)
     try:
         result: dict[str, Any] = await job.result(timeout=TEST_TIMEOUT_SECONDS)
     except TimeoutError as exc:
@@ -767,6 +890,9 @@ async def check_guidance(
     With the rule's `id`, the outcome is saved on the rule: a clashing rule is paused (the bot
     leaves it out) until it's edited, checked again, or kept with "Use anyway"."""
     text = body.text.strip()
+    if not project.ai_chatbot:  # rules are for AI, and so is checking them
+        return {"status": "ai_off", "message": "", "source": "",
+                "rules": guidance.clean_rules(list(project.bot_guidance or []))}
     job = await _enqueue(request, "check_guidance_job", project.id, text)
     try:
         result: dict[str, Any] = await job.result(timeout=TEST_TIMEOUT_SECONDS)

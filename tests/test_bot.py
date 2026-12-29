@@ -294,12 +294,11 @@ async def test_gemini_unavailable_falls_back_to_stored_answer(
     await _qa(db_session, project, "what are your opening hours", "We're open 9am to 6pm.")
 
     with patch(GEMINI, new=AsyncMock(return_value=None)):  # error or free-tier limit
-        reply = await answer(db_session, project, [], "are you open on sunday morning hours")
+        reply = await answer(db_session, project, [], "what are the opening hours please")
     assert reply is not None and (reply.source, reply.text) == ("qa", "We're open 9am to 6pm.")
 
-    # A match only a little above the threshold isn't sure enough with no Gemini to check it:
-    # the team takes the chat instead of risking a confident wrong answer.
-    project.bot_threshold = 0.28
+    # The saved answer says nothing about Sundays. With no Gemini to check, the team takes the
+    # chat instead of risking a confident wrong answer.
     with patch(GEMINI, new=AsyncMock(return_value=None)):
         reply = await answer(db_session, project, [], "are you open on sunday morning hours")
     assert reply is not None and reply.source == "handoff"
@@ -351,8 +350,8 @@ async def test_ingest_document_creates_chunks(db_session: AsyncSession) -> None:
 @pytest.mark.parametrize(
     ("filename", "content", "error"),
     [
-        ("blank.txt", b"   \n\n  ", "No extractable text"),
-        ("broken.pdf", b"not a pdf", "Could not read this PDF"),
+        ("blank.txt", b"   \n\n  ", "No text found"),
+        ("broken.pdf", b"not a pdf", "This PDF looks damaged"),
     ],
 )
 async def test_ingest_document_failures_are_reported(
@@ -469,7 +468,7 @@ async def test_test_endpoint_runs_on_worker(
 ) -> None:
     resp = await admin.post("/api/knowledge/test", json={"question": "price?"})
     assert resp.json()["text"] == "ok"
-    arq_pool.enqueue_job.assert_awaited_with("test_bot_answer", project.id, "price?")
+    arq_pool.enqueue_job.assert_awaited_with("test_bot_answer", project.id, "price?", [])
 
 
 async def test_knowledge_is_isolated_per_project(
@@ -584,7 +583,7 @@ async def test_url_sync_and_replace_doc(
     )
     assert rep.status_code == 200
     assert rep.json()["filename"] == "v2.txt"
-    arq_pool.enqueue_job.assert_awaited_with("ingest_document_job", up_id)
+    arq_pool.enqueue_job.assert_awaited_with("ingest_document_job", up_id, "v2.txt")
 
 
 async def test_bot_reply_attaches_source_citations(
@@ -636,7 +635,7 @@ async def test_bot_reply_attaches_source_citations(
 
     # A reply that cites nothing (small talk) carries no sources.
     with patch(GEMINI, new=AsyncMock(return_value="Happy to help with pricing!")):
-        await run_bot(db_session, p, lead, "Pro plan cost per month?", NOW_MS + 1)
+        await run_bot(db_session, p, lead, "Pro plan cost per month please?", NOW_MS + 1)
     last = await db_session.scalar(
         select(Message)
         .where(Message.project_id == p.id, Message.role == "bot")

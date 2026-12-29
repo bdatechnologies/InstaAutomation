@@ -48,7 +48,7 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
     await engine.dispose()
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)  # so no test ever touches a real Redis
 async def fake_redis() -> AsyncGenerator[fakeredis.aioredis.FakeRedis, None]:
     """Provide an isolated fakeredis client."""
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)

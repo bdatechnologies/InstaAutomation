@@ -276,6 +276,14 @@ async def summarize(db: AsyncSession, ticket: Ticket) -> str | None:
     return text[:300] or None
 
 
+async def _ai_projects(db: AsyncSession, tickets: list[Ticket]) -> set[int]:
+    """Which of these tickets' projects use AI in the Inbox: only they get AI summaries."""
+    ids = {t.project_id for t in tickets}
+    return set(
+        await db.scalars(select(Project.id).where(Project.id.in_(ids), Project.ai_inbox.is_(True)))
+    )
+
+
 async def analyze_pending(db: AsyncSession, now_ms: int) -> int:
     """Cron: fingerprint and categorise new tickets; refresh AI summaries. Returns how many."""
     fresh = list(
@@ -291,12 +299,14 @@ async def analyze_pending(db: AsyncSession, now_ms: int) -> int:
     if fresh:
         texts = [await ticket_text(db, t) for t in fresh]
         vectors = await _embed(texts)
+        with_ai = await _ai_projects(db, fresh)
         from app.services.bot.embedder import to_bytes
 
         for ticket, text, vector in zip(fresh, texts, vectors, strict=True):
             ticket.embedding = to_bytes(vector[None, :])
             await _auto_category(db, ticket, text, vector, now_ms)
-            ticket.summary = await summarize(db, ticket) or ticket.summary
+            if ticket.project_id in with_ai:
+                ticket.summary = await summarize(db, ticket) or ticket.summary
             ticket.analyzed_at_ms = now_ms
         await db.commit()
         for ticket in fresh:
@@ -317,6 +327,7 @@ async def analyze_pending(db: AsyncSession, now_ms: int) -> int:
                 .where(
                     Ticket.status.in_(svc.ACTIVE),
                     Ticket.analyzed_at_ms.is_not(None),
+                    Ticket.project_id.in_(select(Project.id).where(Project.ai_inbox.is_(True))),
                     Ticket.analyzed_at_ms < now_ms - SUMMARY_REFRESH_MS,
                     newer,
                 )
@@ -484,7 +495,7 @@ DRAFT_QA_MARGIN = 0.04
 
 async def suggest_reply(db: AsyncSession, project: Project, subscriber_id: str) -> dict[str, Any]:
     """A draft reply for the customer's latest question, from the project's Knowledge."""
-    from app.services.bot.ingest import embed_pending_items
+    from app.services.bot.ingest import embed_recent_items
     from app.services.bot.knowledge import embed_query, get_index, search
     from app.services.bot.misses import suggest_answer
     from app.services.bot.ticket_flow import last_question
@@ -495,7 +506,7 @@ async def suggest_reply(db: AsyncSession, project: Project, subscriber_id: str) 
         question = ticket.subject if ticket else ""
     if not question:
         return {"status": "no_question"}
-    await embed_pending_items(db, project.id)
+    await embed_recent_items(db, project.id)
     index = await get_index(db, project)
     if index.empty:
         return {"status": "no_knowledge", "question": question}

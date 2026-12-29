@@ -51,6 +51,7 @@ import {
 import { createPortal } from 'react-dom';
 import { SWIPE_ROW } from './swipeRow';
 import { SlidingPill } from './SlidingPill';
+import { useAi } from '../aiSwitches';
 import { api, jsonBody } from '../api';
 import { ConfirmDialog } from './ConfirmDialog';
 import { MobileBottomSheet } from './MobileBottomSheet';
@@ -717,6 +718,7 @@ export function HelpArticleEditor({
   };
   uploadRef.current = (file, pos) => void uploadImage(file, pos);
 
+  const ai = useAi();
   const [describing, setDescribing] = useState(false);
   const writeDescription = async () => {
     if (!editor) return;
@@ -922,7 +924,7 @@ export function HelpArticleEditor({
               onImage={() => fileRef.current?.click()}
               onVideo={() => setPrompt('video')}
               onLink={() => setPrompt('link')}
-              ai={<AiMenu editor={editor} onError={setError} />}
+              ai={ai.writing && <AiMenu editor={editor} onError={setError} />}
             />
           </div>
           <div className="flex-1 min-h-0 md:overflow-y-auto no-scrollbar relative">
@@ -960,7 +962,7 @@ export function HelpArticleEditor({
                 maxLength={300}
                 className="flex-1 min-w-0 bg-transparent text-[15px] text-zinc-400 placeholder-zinc-600 focus:outline-none"
               />
-              <button
+              {ai.writing && <button
                 type="button"
                 onClick={() => void writeDescription()}
                 disabled={describing}
@@ -971,7 +973,7 @@ export function HelpArticleEditor({
               >
                 {describing ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
                 {describing ? 'Writing…' : 'Write with AI'}
-              </button>
+              </button>}
             </div>
             <div className="mt-8">
               <EditorContent editor={editor} />

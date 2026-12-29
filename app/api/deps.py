@@ -18,6 +18,15 @@ from app.services.chat_access import SCOPE_MANAGER, pin_scope, scope_for
 SESSION_COOKIE_NAME = "instaflow_session"
 
 
+def require_ai(on: bool, place: str) -> None:
+    """Stop an AI tool the project switched off, whatever page (or old tab) asked for it."""
+    if not on:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"AI is switched off for {place}. It can be switched on in Settings, under Bot and AI.",
+        )
+
+
 async def get_current_user(
     instaflow_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
     db: AsyncSession = Depends(get_db),

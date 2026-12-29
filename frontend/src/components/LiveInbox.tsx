@@ -128,6 +128,7 @@ import { JumpToLatest, type LatestHandle } from './JumpToLatest';
 import { InstagramGlyph, TelegramGlyph, WhatsAppGlyph } from './brandIcons';
 import { ChannelDot } from './ChannelDot';
 import EmojiPicker, { warmEmoji } from './EmojiPicker';
+import { useAi } from '../aiSwitches';
 import { appendSpoken, DictationStatus, MicButton, useDictation, VoiceBar } from './VoiceDictation';
 import {
   chatListPath,
@@ -1228,6 +1229,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const myTeamIds = new Set(teams.filter((t) => t.mine).map((t) => t.id));
   const [replyText, setReplyText] = useState('');
   // Voice typing: spoken words are added to the reply box, never sent by themselves.
+  const ai = useAi(); // AI buttons are only here if the project uses AI in the Inbox
   const dictation = useDictation(replyText, setReplyText);
   const stopDictation = dictation.cancel;
   const finishDictation = dictation.stop;
@@ -4051,7 +4053,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
           onClose={() => setViewDraft(null)}
         />
       )}
-      <PageTour steps={INBOX_TOUR} open={tour.open} onClose={tour.close} />
+      <PageTour steps={ai.inbox ? INBOX_TOUR : INBOX_TOUR.filter((s) => s.target !== 'ai')} open={tour.open} onClose={tour.close} />
       {/* Pane 1: Inbox Filter Sub-Sidebar (Desktop lg+) */}
       <div data-tour="inbox-filters" data-vt="folders" className={`hidden ${compactFolders ? '2xl:flex' : 'lg:flex'} w-52 shrink-0 bg-[#141416] border border-[#262629] rounded-xl flex-col p-1.5 mr-1.5 min-h-0 overflow-y-auto overscroll-contain no-scrollbar relative`} ref={filtersColRef}>
         {/* Thin overlay scrollbar: never takes width, so folding groups doesn't squeeze the column. */}
@@ -5501,7 +5503,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                           <span className="flex-1">Keyboard shortcuts</span>
                           <kbd className="text-[10px] text-zinc-500">?</kbd>
                         </button>
-                        {onOpenHelpArticle && (
+                        {onOpenHelpArticle && ai.inbox && ai.writing && (
                           <button
                             type="button"
                             role="menuitem"
@@ -5593,7 +5595,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                           }}
                         />
                       )}
-                      {onOpenHelpArticle && (
+                      {onOpenHelpArticle && ai.inbox && ai.writing && (
                         <SheetRow
                           icon={<Sparkles className="w-[18px] h-[18px] text-violet-300" />}
                           label={articleBusy ? 'Writing article…' : 'Turn into help article'}
@@ -5807,7 +5809,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                     </button>
                   </div>
                 )}
-                {summary && summary.subId === activeSubId && (
+                {ai.inbox && summary && summary.subId === activeSubId && (
                   <div className="sticky top-0 z-10 rounded-2xl border border-violet-400/25 bg-[#17151f]/95 backdrop-blur-md px-4 py-3 text-[13px] shadow-lg">
                     <div className="flex items-center justify-between mb-1.5">
                       <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-violet-300">
@@ -7237,6 +7239,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                           )}
                         </div>
                       )}
+                      {ai.inbox && (<>
                       <span className="max-md:hidden w-px h-4 bg-white/[0.1] mx-0.5 sm:mx-1 shrink-0" aria-hidden />
                       <ToolBtn
                         deskOnly
@@ -7293,6 +7296,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       >
                         <ScrollText className="w-4 h-4" />
                       </ToolBtn>
+                      </>)}
                       <span data-tour="quick-replies" className="md:hidden inline-flex">
                         <span data-tour="ai" className="inline-flex">
                           <ToolBtn
@@ -7356,6 +7360,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                               />
                             )}
                           </SheetGroup>
+                          {ai.inbox && (
                           <SheetGroup title="AI">
                             <SheetRow
                               icon={<Sparkles className="w-[18px] h-[18px] text-violet-300" />}
@@ -7385,7 +7390,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                               />
                             )}
                           </SheetGroup>
-                          {replyText.trim() && (
+                          )}
+                          {ai.inbox && replyText.trim() && (
                             <SheetGroup title="Rewrite your draft">
                               {REWRITE_STYLES.map(([style, label]) => (
                                 <SheetRow
@@ -7432,7 +7438,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                             : 'Window closed'}
                         </span>
                       )}
-                      {dictation.supported && (
+                      {ai.inbox && dictation.supported && (
                         <MicButton
                           onStart={() => {
                             dictation.start();

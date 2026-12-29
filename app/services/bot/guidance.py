@@ -223,10 +223,10 @@ async def _one(db: AsyncSession, project: Project, question: str) -> dict[str, A
     reply = await answer(db, project, [{"role": "lead", "text": question}], question)
     if reply is None:
         return {"question": question, "kind": "silent", "source": "none", "text": "", "sources": []}
-    text, sources = await cite(db, reply)
+    text, sources = await cite(db, reply, with_files=True)
     labels = [str(s.get("label") or "") for s in sources]
     if reply.source == "qa" and reply.used:
-        labels = [f"Q&A: {reply.used[0].entry.question}"]
+        labels = [await _source_label(db, reply.used[0].entry)]
     return {
         "question": question,
         "kind": reply.kind,
@@ -266,5 +266,6 @@ async def run_batch(db: AsyncSession, project_id: int, batch_id: str) -> None:
         await set_batch(project_id, current)
         if current["state"] == "done":
             return
-        if result.get("source") == "ai" or result.get("kind") == "handoff":
+        asked_ai = result.get("source") == "ai" or result.get("kind") == "handoff"
+        if asked_ai and project.ai_chatbot:  # Gemini's free plan allows only so many a minute
             await asyncio.sleep(BATCH_PAUSE_SECONDS)

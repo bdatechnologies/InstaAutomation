@@ -1,0 +1,296 @@
+"""Settings, "Bot and AI": where a project uses AI, and what the bot says without it."""
+
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import fakeredis.aioredis
+import pytest
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_settings
+from app.models.project import Project
+from app.services import ticket_ai
+from app.services.ai import setter, voice
+from app.services.bot.citations import cite
+from app.services.bot.engine import answer
+from tests.test_bot import (  # noqa: F401 - fixtures
+    GEMINI,
+    NOW_MS,
+    _project,
+    _qa,
+    fake_embedder,
+    gemini_key,
+)
+from tests.test_bot_lookup import _article
+from tests.test_ticket_ai import _ticket
+
+FILE = """Delivery and returns
+We deliver in Pune within 2 days. Delivery is free above ₹500.
+You can return an item within 7 days of delivery.
+Our office is open from 9am to 6pm, Monday to Friday."""
+OFF = {"ai_chatbot": False, "ai_inbox": False, "ai_writing": False}
+
+
+@pytest.fixture
+def asked_google(monkeypatch: pytest.MonkeyPatch, gemini_key: None) -> list[str]:  # noqa: F811
+    """Every call that would leave for Google, from any feature."""
+    calls: list[str] = []
+
+    async def generate(_client: Any, model: str, _payload: Any) -> str:
+        calls.append(model)
+        return "HANDOFF"
+
+    monkeypatch.setattr(setter, "_generate", generate)
+    monkeypatch.setattr(voice, "_call", generate)
+    return calls
+
+
+async def _login(client: AsyncClient, project: Project) -> None:
+    s = get_settings()
+    res = await client.post(
+        "/api/auth/login", json={"username": s.ADMIN_USERNAME, "password": s.ADMIN_PASSWORD}
+    )
+    assert res.status_code == 200
+    client.headers["X-Project-Id"] = str(project.id)
+
+
+async def _ask(db: AsyncSession, project: Project, *said: str) -> Any:
+    history = [{"role": "lead", "text": t} for t in said]
+    return await answer(db, project, history, said[-1])
+
+
+async def test_all_switches_start_on_and_are_saved(
+    api_client: AsyncClient, db_session: AsyncSession, project: Project
+) -> None:
+    await _login(api_client, project)
+    url = f"/api/projects/{project.id}"
+    before = (await api_client.get(url)).json()
+    assert [before[k] for k in OFF] == [True, True, True]
+
+    saved = await api_client.patch(url, json={"ai_inbox": False})
+    assert saved.status_code == 200
+    assert [saved.json()[k] for k in OFF] == [True, False, True]
+    listed = (await api_client.get("/api/projects")).json()[0]
+    assert [listed[k] for k in OFF] == [True, False, True]
+
+    same = await api_client.patch(url, json={"ai_inbox": None, "ai_enabled": None})
+    assert same.status_code == 200 and same.json()["ai_inbox"] is False
+
+
+TOOLS = {
+    "/api/inbox/threads/web:1/summary": ({}, {"ai_inbox"}),
+    "/api/inbox/rewrite": ({"text": "hello", "style": "shorter"}, {"ai_inbox"}),
+    "/api/inbox/voice/cleanup": ({"text": "hello there my friend"}, {"ai_inbox"}),
+    "/api/tickets/suggest-reply": ({"subscriber_id": "web:1"}, {"ai_inbox"}),
+    "/api/knowledge/suggest": ({"question": "price?"}, {"ai_writing"}),
+    "/api/help/ai": ({"action": "shorter", "html": "<p>Hello</p>"}, {"ai_writing"}),
+    "/api/help/articles/from-answer": ({"question": "price?", "answer": "10"}, {"ai_writing"}),
+    "/api/help/articles/from-chat": ({"subscriber_id": "web:1"}, {"ai_writing", "ai_inbox"}),
+}
+
+
+@pytest.mark.parametrize("path", TOOLS)
+async def test_a_tool_is_refused_only_when_its_own_place_is_off(
+    api_client: AsyncClient, db_session: AsyncSession, project: Project, path: str
+) -> None:
+    await _login(api_client, project)
+    body, places = TOOLS[path]
+    for switch in OFF:
+        for key in OFF:
+            setattr(project, key, key != switch)
+        await db_session.commit()
+        res = await api_client.post(path, json=body)
+        refused = res.status_code == 403 and "switched off" in res.json()["detail"]
+        assert refused == (switch in places), (switch, res.status_code, res.text)
+
+
+async def test_with_all_three_off_nothing_goes_to_google(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+    project: Project,
+    asked_google: list[str],
+) -> None:
+    await _login(api_client, project)
+    await _qa(db_session, project, "do you deliver", "Yes, we deliver.")
+    ticket = await _ticket(db_session, project, 1, "my parcel never came")
+    for key, value in OFF.items():
+        setattr(project, key, value)
+    await db_session.commit()
+
+    for path, (body, _) in TOOLS.items():
+        assert (await api_client.post(path, json=body)).status_code == 403
+    rule = {"id": "a", "text": "Say delivery takes 9 days.", "enabled": True}
+    await api_client.put("/api/knowledge/guidance", json={"rules": [rule]})
+    checked = await api_client.post(
+        "/api/knowledge/guidance/check", json={"id": "a", "text": rule["text"]}
+    )
+    assert checked.json()["status"] == "ai_off"
+    for text in ("do you deliver", "what about a refund for my dog", "thanks", "talk to a person"):
+        await _ask(db_session, project, text)
+    await ticket_ai.analyze_pending(db_session, NOW_MS)
+    await ticket_ai.analyze_pending(db_session, NOW_MS + 10 * ticket_ai.SUMMARY_REFRESH_MS)
+    await db_session.refresh(ticket)
+    assert ticket.analyzed_at_ms and not ticket.summary  # still sorted into a category
+    assert asked_google == []
+
+    # The same things do reach Google when switched on, so the check above means something.
+    project.ai_chatbot = project.ai_inbox = True
+    await db_session.commit()
+    await _ask(db_session, project, "what about a refund for my dog")
+    await _ticket(db_session, project, 2, "broken bottle")
+    await ticket_ai.analyze_pending(db_session, NOW_MS)
+    assert len(asked_google) >= 2
+
+
+@pytest.mark.parametrize(
+    ("asked", "said"),
+    [
+        ("how long does delivery take in Pune", "Pune within 2 days"),
+        ("is delivery free above 500", "free above ₹500"),
+        ("when is your office open", "9am to 6pm"),
+    ],
+)
+async def test_bot_answers_from_a_file_without_ai(
+    db_session: AsyncSession, asked_google: list[str], asked: str, said: str
+) -> None:
+    project = await _project(db_session, bot_threshold=0.1, ai_chatbot=False)
+    await _article(db_session, project, FILE)
+    reply = await _ask(db_session, project, asked)
+    assert reply.kind == "answer" and said in reply.text
+    assert asked_google == []
+
+
+async def test_a_phone_number_in_a_small_table_is_found(
+    db_session: AsyncSession, asked_google: list[str]
+) -> None:
+    project = await _project(db_session, bot_threshold=0.1, ai_chatbot=False)
+    await _article(
+        db_session, project, "Contacts\nSupport phone | 919876543210\nOpens | 09:30\nCity | Pune"
+    )
+    reply = await _ask(db_session, project, "what is your support phone number")
+    assert reply.text == "**Support phone:** 919876543210"
+
+
+PRICES = "Our price list\nPlan | Price\nGold plan | Rs 1499\nSilver plan | Rs 799"
+GOLD, SILVER = "**Gold plan:** Rs 1499", "**Silver plan:** Rs 799"
+
+
+@pytest.mark.parametrize("asked", ["gold and silver plan price", "gold plan price, silver too"])
+async def test_a_question_about_two_things_gets_both(
+    db_session: AsyncSession, asked_google: list[str], asked: str
+) -> None:
+    project = await _project(db_session, bot_threshold=0.1, ai_chatbot=False)
+    await _article(db_session, project, PRICES)
+    reply = await _ask(db_session, project, asked)
+    assert sorted(reply.text.split("\n")) == [GOLD, SILVER]
+    assert (await _ask(db_session, project, "silver plan price")).text == SILVER
+    assert asked_google == []
+
+    project.ai_chatbot = True  # with AI, Gemini says it in full; one line alone needs no Gemini
+    await db_session.commit()
+    await _ask(db_session, project, asked)
+    assert asked_google
+
+
+@pytest.mark.parametrize(
+    "asked",
+    [
+        "how long does delivery take in Delhi",
+        "is delivery free above 1500",
+        "is your office open on sunday",
+        "do you sell gift cards",
+        "i want to talk to a person",
+    ],
+)
+async def test_bot_without_ai_passes_on_what_the_file_does_not_say(
+    db_session: AsyncSession, asked_google: list[str], asked: str
+) -> None:
+    project = await _project(db_session, bot_threshold=0.1, ai_chatbot=False)
+    await _article(db_session, project, FILE)
+    assert (await _ask(db_session, project, asked)).kind == "handoff"
+
+
+async def test_thanks_without_ai_does_not_bother_the_team(
+    db_session: AsyncSession, asked_google: list[str]
+) -> None:
+    project = await _project(db_session, ai_chatbot=False)
+    await _qa(db_session, project, "do you deliver", "Yes, we deliver.")
+    assert (await _ask(db_session, project, "ok thank you!")).kind == "greeting"
+
+
+async def test_a_good_ai_reply_is_used_again(
+    db_session: AsyncSession,
+    fake_redis: fakeredis.aioredis.FakeRedis,
+    gemini_key: None,  # noqa: F811
+) -> None:
+    project = await _project(db_session, bot_threshold=0.1, ai_system_prompt="Be warm.")
+    await _article(db_session, project, FILE)
+    with patch(GEMINI, new=AsyncMock(return_value="Two days in Pune! [1]")) as gen:
+        first = await _ask(db_session, project, "how fast is delivery in pune?")
+        again = await _ask(db_session, project, "How fast is delivery in Pune")
+        assert (first.text, again.text, gen.await_count) == (again.text, first.text, 1)
+
+        # In the middle of a chat the reply may depend on what was said before.
+        await _ask(db_session, project, "do you have an office", "how fast is delivery in pune?")
+        assert gen.await_count == 2
+
+        # Changed instructions or knowledge: the old reply is not used.
+        project.ai_system_prompt = "Be brief."
+        await _ask(db_session, project, "how fast is delivery in pune?")
+        assert gen.await_count == 3
+        await _article(db_session, project, "Delivery in Pune now takes 5 days.")
+        await _ask(db_session, project, "how fast is delivery in pune?")
+        assert gen.await_count == 4
+
+
+async def test_a_handoff_is_never_kept(
+    db_session: AsyncSession,
+    fake_redis: fakeredis.aioredis.FakeRedis,
+    gemini_key: None,  # noqa: F811
+) -> None:
+    project = await _project(db_session, bot_threshold=0.1, ai_system_prompt="Be warm.")
+    await _article(db_session, project, FILE)
+    with patch(GEMINI, new=AsyncMock(return_value="HANDOFF")) as gen:
+        await _ask(db_session, project, "do you deliver in delhi")
+        await _ask(db_session, project, "do you deliver in delhi")
+    assert gen.await_count == 2
+    assert await fake_redis.keys("*bot-reply*") == []
+
+
+@pytest.mark.parametrize("page", [None, "https://shop.in/help"])
+async def test_only_a_page_that_opens_is_shown_as_the_source(
+    db_session: AsyncSession, asked_google: list[str], page: str | None
+) -> None:
+    project = await _project(db_session, bot_threshold=0.1, ai_chatbot=False)
+    await _article(db_session, project, FILE, source_url=page)
+    text, sources = await cite(db_session, await _ask(db_session, project, "is your office open"))
+    assert text.endswith("[1]") == bool(page)
+    assert [s["url"] for s in sources] == ([page] if page else [])
+
+
+@pytest.mark.parametrize("bot_on", [True, False])
+async def test_chat_shows_no_typing_dots_when_the_bot_is_off(
+    api_client: AsyncClient, db_session: AsyncSession, bot_on: bool
+) -> None:
+    site = {"Origin": "https://shop.in"}
+    await _project(
+        db_session, widget_key="k1", widget_origins=["https://shop.in"], ai_enabled=bot_on
+    )
+    token = (await api_client.post("/api/widget/k1/session", json={}, headers=site)).json()["token"]
+    sent = await api_client.post(
+        "/api/widget/messages", json={"token": token, "text": "hello"}, headers=site
+    )
+    assert sent.status_code == 200 and sent.json().get("bot") == (None if bot_on else "off")
+
+
+@pytest.mark.parametrize("bot_said", ["We deliver in 2 days.", "Shall I tell you more?"])
+async def test_thanks_with_ai_does_not_bother_the_team(
+    db_session: AsyncSession, asked_google: list[str], bot_said: str
+) -> None:
+    project = await _project(db_session)
+    await _qa(db_session, project, "do you deliver", "Yes, we deliver.")
+    history = [{"role": "bot", "text": bot_said}, {"role": "lead", "text": "ok thank you"}]
+    reply = await answer(db_session, project, history, "ok thank you")
+    assert reply is not None and reply.kind == "greeting"
+    assert bool(asked_google) == bot_said.endswith("?")  # "ok" may be a yes to the question

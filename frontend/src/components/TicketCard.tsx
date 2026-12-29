@@ -12,6 +12,7 @@ import {
   Sparkles,
   Ticket as TicketIcon,
 } from 'lucide-react';
+import { useAi } from '../aiSwitches';
 import { api, jsonBody } from '../api';
 import { DarkSelect } from './DarkSelect';
 import { FieldInput, useCustomFields, type FieldValue } from './CustomFields';
@@ -65,11 +66,12 @@ function TicketInsightsBlock({
     };
   }, [ticket.id, ticket.updated_at_ms, ticket.category]);
 
+  const ai = useAi();
   if (!data) return null;
   const similar = data.similar;
   return (
     <div className="space-y-2">
-      {data.summary ? (
+      {data.summary && ai.inbox ? (
         <div className="flex gap-1.5 text-[11px] text-zinc-200 bg-violet-500/[0.07] border border-violet-400/15 rounded-xl px-2.5 py-2">
           <Sparkles className="w-3.5 h-3.5 text-violet-300 shrink-0 mt-px" />
           <span>{data.summary}</span>

@@ -30,6 +30,7 @@ from app.api.deps import (
     SESSION_COOKIE_NAME,
     get_current_user,
     get_inbox_project,
+    require_ai,
     viewer_manages,
 )
 from app.api.routes.inbox_scheduled import thread_scheduled
@@ -2708,6 +2709,7 @@ async def summarize_thread(
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     """AI summary of this chat for a teammate taking it over (nothing is stored or sent)."""
+    require_ai(project.ai_inbox, "the Inbox")
     lead = await _get_lead(db, project, subscriber_id)
     r = get_redis()
     key = f"instaflow:summary:{user['sub']}:{int(time.time() // 60)}"
@@ -2743,10 +2745,11 @@ class RewriteRequest(BaseModel):
 @router.post("/api/inbox/rewrite")
 async def rewrite_draft(
     body: RewriteRequest,
-    _project: Project = Depends(get_inbox_project),
+    project: Project = Depends(get_inbox_project),
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Rewrite the agent's draft reply in another tone (nothing is stored or sent)."""
+    require_ai(project.ai_inbox, "the Inbox")
     await _ai_rate_limit(user, "rewrite", 20)
     return await rewrite_reply(body.text, body.style)
 

@@ -2,9 +2,10 @@
 
 import json
 import re
+from collections.abc import Sequence
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -12,8 +13,10 @@ from app.models.knowledge import BotMiss
 from app.models.project import Project
 from app.services.ai.setter import generate_ai_reply
 from app.services.bot.knowledge import embed_query, get_index, search
+from app.services.bot.wording import asks_nothing, meaning
 
-_NON_WORD = re.compile(r"[^\w\s]", re.UNICODE)
+# Indic vowel signs aren't \w, but without them different words look the same.
+_NON_WORD = re.compile(r"[^\w\s\u0900-\u0963\u0966-\u0dff]")
 
 
 def question_key(text: str) -> str:
@@ -47,15 +50,39 @@ async def new_miss(
     )
 
 
+async def clear_answered(
+    db: AsyncSession, project_id: int, new_questions: Sequence[Sequence[str]]
+) -> None:
+    """Take questions off the Unanswered list that a saved Q&A now asks in the same words
+    (caller commits). `new_questions`: every way to ask it, per Q&A customers can get."""
+    keys = {question_key(q) for ways in new_questions for q in ways}
+    about = {meaning(q) for ways in new_questions for q in ways} - {frozenset()}
+    if not keys:
+        return
+    rows = await db.execute(
+        select(BotMiss.id, BotMiss.question, BotMiss.question_key).where(
+            BotMiss.project_id == project_id, BotMiss.ignored.is_(False)
+        )
+    )
+    done = [i for i, question, key in rows if key in keys or meaning(question) in about]
+    for start in range(0, len(done), 500):
+        await db.execute(delete(BotMiss).where(BotMiss.id.in_(done[start : start + 500])))
+
+
 def group_misses(misses: list[BotMiss]) -> list[dict[str, Any]]:
-    """Group rows by question key, most-asked first (then most recent)."""
-    groups: dict[str, dict[str, Any]] = {}
+    """Group rows that ask the same thing, most-asked first (then most recent). Requests for a
+    person ("raise a ticket") are left out: there is no answer to write."""
+    groups: dict[object, dict[str, Any]] = {}
     for m in misses:  # newest first
         key = m.question_key or question_key(m.question)
-        g = groups.get(key)
+        if asks_nothing(m.question):
+            continue
+        same = meaning(m.question) or key
+        g = groups.get(same)
         if g is None:
-            g = groups[key] = {
+            g = groups[same] = {
                 "key": key,
+                "keys": [],  # each wording's own, to clear or hide them all
                 "question": m.question,
                 "phrasings": [],
                 "count": 0,
@@ -63,6 +90,8 @@ def group_misses(misses: list[BotMiss]) -> list[dict[str, Any]]:
                 "last_at_ms": m.created_at_ms,
             }
         g["count"] += 1
+        if key not in g["keys"]:
+            g["keys"].append(key)
         if m.question not in g["phrasings"] and len(g["phrasings"]) < 10:
             g["phrasings"].append(m.question)
         if m.channel not in g["channels"]:

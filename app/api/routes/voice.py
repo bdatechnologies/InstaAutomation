@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
-from app.api.deps import get_current_user, get_inbox_project
+from app.api.deps import get_current_user, get_inbox_project, require_ai
 from app.models.project import Project
 from app.services.ai.voice import MAX_CHARS, clean_dictation
 
@@ -19,9 +19,10 @@ class CleanupIn(BaseModel):
 @router.post("/cleanup")
 async def voice_cleanup(
     body: CleanupIn,
-    _project: Project = Depends(get_inbox_project),
+    project: Project = Depends(get_inbox_project),
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     """{"text": punctuated text or null, "reason": ...}. Null means: keep the heard words."""
+    require_ai(project.ai_inbox, "the Inbox")
     result = await clean_dictation(body.text, user_key=str(user.get("sub", "")))
     return {"text": result.text, "reason": result.reason}

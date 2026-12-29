@@ -38,13 +38,30 @@ async def test_numbers_follow_reading_order_one_per_page(db_session: AsyncSessio
     # Knowledge items 1 and 3 are two parts of the same FAQ page; item 2 is the PDF.
     used = [_chunk(1, faq.id), _chunk(2, file.id), _chunk(3, faq.id)]
     text, sources = await cite(
-        db_session, _reply("Returns take 7 days [2]. We ship free [3][1]. Over 50 only [1].", used)
+        db_session,
+        _reply("Returns take 7 days [2]. We ship free [3][1]. Over 50 only [1].", used),
+        with_files=True,
     )
     assert text == "Returns take 7 days. [1] We ship free. Over 50 only. [2]"
     assert sources == [
         {"type": "source", "n": 1, "label": "returns.pdf"},
         {"type": "source", "n": 2, "label": "Shipping FAQ", "url": "https://help.shop.com/shipping"},
     ]
+
+
+async def test_customers_never_see_uploaded_file_names(db_session: AsyncSession) -> None:
+    faq, file = await _docs(db_session)
+    used = [_chunk(1, file.id), _chunk(2, faq.id)]
+    text, sources = await cite(
+        db_session, _reply("Returns take 7 days [1]. We ship free [2]. Both [1, 2].", used)
+    )
+    # The page keeps its number, and numbering starts at 1 without the file.
+    assert text == "Returns take 7 days. We ship free. Both. [1]"
+    assert [(s["n"], s["label"]) for s in sources] == [(1, "Shipping FAQ")]
+    assert await cite(db_session, _reply("Returns take 7 days [1].", used)) == (
+        "Returns take 7 days.",
+        [],
+    )
 
 
 async def test_greeting_and_uncited_answers_get_no_sources(db_session: AsyncSession) -> None:
@@ -74,7 +91,9 @@ async def test_same_page_in_a_row_shows_its_number_once(db_session: AsyncSession
     faq, file = await _docs(db_session)
     used = [_chunk(1, faq.id), _chunk(2, file.id)]
     text, _ = await cite(
-        db_session, _reply("- Fast [1]\n- Free [1]\n- Easy [1]\nReturns [2]. Both [1] [2].", used)
+        db_session,
+        _reply("- Fast [1]\n- Free [1]\n- Easy [1]\nReturns [2]. Both [1] [2].", used),
+        with_files=True,
     )
     assert text == "- Fast\n- Free\n- Easy [1]\nReturns. [2] Both. [1] [2]"
 
@@ -82,7 +101,9 @@ async def test_same_page_in_a_row_shows_its_number_once(db_session: AsyncSession
 async def test_numbers_listed_in_one_bracket(db_session: AsyncSession) -> None:
     faq, file = await _docs(db_session)
     used = [_chunk(1, faq.id), _chunk(2, file.id)]
-    text, sources = await cite(db_session, _reply("Pick a path in Idea Labs [1, 2].", used))
+    text, sources = await cite(
+        db_session, _reply("Pick a path in Idea Labs [1, 2].", used), with_files=True
+    )
     assert text == "Pick a path in Idea Labs. [1][2]"
     assert [s["n"] for s in sources] == [1, 2]
     assert strip_citations("Idea Labs [1, 2].") == "Idea Labs."

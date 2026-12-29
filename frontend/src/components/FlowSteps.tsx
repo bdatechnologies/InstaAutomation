@@ -15,6 +15,7 @@ import {
   UserPlus,
   Zap,
 } from 'lucide-react';
+import { aiNow, useAi } from '../aiSwitches';
 import { api } from '../api';
 import { DarkSelect } from './DarkSelect';
 import { Switch } from './SettingsUi';
@@ -199,7 +200,7 @@ function summary(type: StepType, d: Data): string {
     case 'ask':
       return s('text');
     case 'answer':
-      return d.use_ai ? 'Saved answers, then Gemini' : 'Saved answers only';
+      return d.use_ai && aiNow().chatbot ? 'Saved answers, then Gemini' : 'Saved answers only';
     case 'contact':
       return s('value') && `${fieldLabel(s('field'))}: ${s('value')}`;
     case 'assign': {
@@ -518,6 +519,7 @@ export function TriggerFields({
 
 /** Settings of every step except "Send message" (which has its own, longer panel). */
 export function StepFields({ type, data, options, onChange }: { type: StepType; data: Data; options: FlowOptions | null; onChange: (patch: Data) => void }) {
+  const ai = useAi();
   const s = (key: string) => String(data[key] ?? '');
   const firstId = useRef(options?.fields[0]?.id);
   firstId.current = options?.fields[0]?.id;
@@ -589,9 +591,13 @@ export function StepFields({ type, data, options, onChange }: { type: StepType; 
         <div className="flex items-center justify-between gap-3 pt-1">
           <div>
             <div className="text-sm text-zinc-200">Use Gemini if no saved answer fits</div>
-            <p className="text-[11px] text-zinc-500 mt-0.5">Uses your free Gemini limit, which is small. When it runs out, this step carries on without it.</p>
+            <p className="text-[11px] text-zinc-500 mt-0.5">
+              {ai.chatbot
+                ? 'Uses your free Gemini limit, which is small. When it runs out, this step carries on without it.'
+                : 'Not used now: AI is off for the chatbot in Settings → Bot and AI. This step uses your saved answers only.'}
+            </p>
           </div>
-          <Switch checked={Boolean(data.use_ai)} onChange={(use_ai) => onChange({ use_ai })} label="Use Gemini if no saved answer fits" />
+          <Switch checked={ai.chatbot && Boolean(data.use_ai)} disabled={!ai.chatbot} onChange={(use_ai) => onChange({ use_ai })} label="Use Gemini if no saved answer fits" />
         </div>
         <p className="text-[11px] text-zinc-500">
           Join the “Not found” dot to Create ticket or Hand to human. With nothing joined, the chat is marked “Needs reply”.

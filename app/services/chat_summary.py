@@ -95,7 +95,8 @@ REWRITE_STYLES = {
     "friendly": "Make it warmer and friendlier, still professional. Keep the same meaning.",
     "shorter": "Make it shorter and clearer. Keep every fact, number and link.",
     "formal": "Make it more formal and polished, suitable for a business customer.",
-    "fix": "Only fix spelling, grammar and punctuation. Change nothing else.",
+    "fix": "Correct the spelling, grammar and punctuation, adding small missing words, until every "
+    "sentence is correct. Keep the meaning, facts, tone and length. Don't restyle the rest.",
 }
 
 REWRITE_RULES = """You rewrite a support agent's draft reply to a customer.

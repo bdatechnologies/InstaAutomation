@@ -72,6 +72,8 @@ class _TextExtractor(HTMLParser):
             self._skip_depth -= 1
         elif self._skip_depth == 0 and t in _BLOCK_TAGS:
             self._parts.append("\n\n")
+        elif self._skip_depth == 0 and t in ("td", "th"):
+            self._parts.append(" ")  # "Gold plan Rs 1499", not "Gold planRs 1499"
 
     def handle_data(self, data: str) -> None:
         if self._in_title:

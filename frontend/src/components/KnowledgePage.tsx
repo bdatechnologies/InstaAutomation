@@ -3,6 +3,7 @@ import { useKeptState } from '../reloadMemory';
 import { BoneRows } from './Skeleton';
 import { ListBlocks } from './ListBlocks';
 import { Check, ChevronDown, ClipboardPaste, Clock, FileText, Globe, LayoutTemplate, Loader2, Lock, MessageCircleQuestion, Pencil, Plus, RefreshCw, ThumbsDown, ThumbsUp, Trash2, Upload, Users, X } from 'lucide-react';
+import { useAi } from '../aiSwitches';
 import { api, jsonBody, type ProjectDetail } from '../api';
 import { parseQaBulk, type ParsedQA } from '../utils/parseQaBulk';
 import { EmptyState } from './EmptyState';
@@ -71,6 +72,9 @@ interface SitePage {
 }
 
 /** A whole-site link is busy while it or any of its pages is still being read. */
+/** The files the bot can read (app/services/bot/file_text.py). */
+const FILE_TYPES = '.pdf,.docx,.xlsx,.pptx,.csv,.txt,.md,.html,.htm';
+
 const siteBusy = (d: Doc) => d.status === 'processing' || (d.pages ?? []).some((p) => p.status === 'processing');
 
 interface TestResult {
@@ -131,11 +135,11 @@ const KNOWLEDGE_TOUR: TourStep[] = [
 ];
 
 const SOURCE_LABEL: Record<string, string> = {
-  qa: 'Answered from a saved Q&A',
-  ai: 'Written by Gemini from your knowledge',
-  greeting: 'Greeting',
-  handoff: 'Handed to your team',
-  none: 'Bot would stay silent',
+  qa: 'Answered from your knowledge',
+  ai: 'Answered from your knowledge, worded by AI',
+  greeting: 'A polite reply. No knowledge needed.',
+  handoff: 'Not in your knowledge. This would go to your team.',
+  none: 'Your knowledge is empty, so this would go to your team.',
 };
 
 async function errorText(res: Response): Promise<string> {
@@ -153,6 +157,7 @@ export function KnowledgePage({
   /** Admins only: opens a help article (e.g. one started from an unanswered question). */
   onOpenHelpArticle?: (articleId: number) => void;
 }) {
+  const ai = useAi();
   const [project, setProject] = useState<ProjectDetail | null>(null);
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [qasExpanded, setQasExpanded] = useKeptState('knowledge.open', false);
@@ -177,7 +182,9 @@ export function KnowledgePage({
 
   const [testQuestion, setTestQuestion] = useState('');
   const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<TestResult | null>(null);
+  /** The test conversation, so a follow-up ("how do I set that up?") can be tested too. */
+  const [turns, setTurns] = useState<{ question: string; result: TestResult }[]>([]);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const [uploading, setUploading] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -266,7 +273,10 @@ export function KnowledgePage({
     e.preventDefault();
     if (bulkItems.length === 0) return;
     setError(null);
+    setNotice(null);
     setBulkSaving(true);
+    let created = 0;
+    const skipped: { question: string; same_answer: boolean }[] = [];
     for (let i = 0; i < bulkItems.length; i += 200) {
       const batch = bulkItems.slice(i, i + 200);
       const res = await api('/api/knowledge/qa/bulk', {
@@ -276,8 +286,25 @@ export function KnowledgePage({
       if (!res.ok) {
         setBulkSaving(false);
         setError(await errorText(res));
+        void load();
         return;
       }
+      const done = await res.json();
+      created += done.created;
+      skipped.push(...(done.skipped ?? []));
+    }
+    if (skipped.length) {
+      const differ = skipped.filter((s) => !s.same_answer);
+      setNotice(
+        `Added ${created}. Skipped ${skipped.length} already saved${
+          differ.length
+            ? `, ${differ.length} of them with a different answer (edit the saved one if yours is newer): ${differ
+                .slice(0, 3)
+                .map((s) => `“${s.question}”`)
+                .join(', ')}${differ.length > 3 ? '…' : ''}`
+            : ''
+        }.`,
+      );
     }
     setBulkSaving(false);
     setBulkOpen(false);
@@ -423,13 +450,22 @@ export function KnowledgePage({
   const runTest = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!testQuestion.trim()) return;
+    const asked = testQuestion.trim();
+    const earlier = turns
+      .flatMap((t) => [
+        { role: 'lead', text: t.question },
+        { role: 'bot', text: t.result.text },
+      ])
+      .slice(-10);
     setTesting(true);
-    setTestResult(null);
     setError(null);
     try {
-      const res = await api('/api/knowledge/test', { method: 'POST', ...jsonBody({ question: testQuestion }) });
-      if (res.ok) setTestResult(await res.json());
-      else setError(await errorText(res));
+      const res = await api('/api/knowledge/test', { method: 'POST', ...jsonBody({ question: asked, earlier }) });
+      if (res.ok) {
+        const result: TestResult = await res.json();
+        setTurns((prev) => [...prev, { question: asked, result }]);
+        setTestQuestion('');
+      } else setError(await errorText(res));
     } catch {
       setError("Couldn't reach the server. Check your connection and try again.");
     } finally {
@@ -437,14 +473,75 @@ export function KnowledgePage({
     }
   };
 
+  const testResult = turns.length ? turns[turns.length - 1].result : null;
+  const learning = qas.filter((q) => !q.indexed).length;
+
+  const testAnswer = (r: TestResult) => (
+    <div className="space-y-2">
+      <div className="bg-[#141416] border border-white/[0.06] rounded-xl p-3 text-sm text-white">
+        {r.text ? <FormattedText text={r.text} /> : <span className="text-zinc-500">(no reply)</span>}
+      </div>
+      <div className="text-[11px] text-zinc-400">
+        {SOURCE_LABEL[r.source ?? r.kind] ?? r.kind}
+      </div>
+      {r.matches.length > 0 && (
+        <details className="text-[11px] text-zinc-500">
+          <summary className="cursor-pointer select-none">What it looked at</summary>
+          <ul className="mt-1 space-y-1">
+            {r.matches.map((m, i) => (
+              <li key={i}>
+                <span className="font-mono">{m.score.toFixed(2)}</span>{' '}
+                {m.kind === 'qa' ? `Q&A: ${m.question}` : `Document: ${m.text.slice(0, 120)}…`}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>
+  );
+
   const testCard = (
     <form onSubmit={runTest} className={card} data-tour="test">
-      <div className="text-[15px] font-semibold tracking-[-0.015em] text-white">Test the bot</div>
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-[15px] font-semibold tracking-[-0.015em] text-white">Test the bot</div>
+        {turns.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setTurns([])}
+            disabled={testing}
+            className="text-xs px-3 py-1.5 -my-1 rounded-full text-zinc-300 hover:bg-white/[0.07] disabled:opacity-50"
+          >
+            Start over
+          </button>
+        )}
+      </div>
+      {turns.length > 1 && (
+        <div className="max-h-60 overflow-y-auto no-scrollbar space-y-3">
+          {turns.slice(0, -1).map((t, i) => (
+            <div key={i} className="text-xs space-y-1">
+              <div className="text-zinc-200 break-words">{t.question}</div>
+              <div className="text-zinc-400 line-clamp-2 break-words">
+                {t.result.text.replace(/\*\*/g, '').replace(/^\s*[*-]\s+/gm, '• ') || '(no reply)'}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      {!turns.length && (
+        <p className="text-xs text-zinc-400">
+          {ai.chatbot
+            ? 'See what a customer would get. Nothing is sent to anyone.'
+            : 'AI is off in the chatbot, so this answers only from your knowledge, like the real bot. Nothing is sent to anyone.'}
+        </p>
+      )}
+      {testResult && <div className="text-sm font-medium text-white break-words">{turns[turns.length - 1].question}</div>}
+      {testResult && testAnswer(testResult)}
       <div className="flex gap-2">
         <input
           value={testQuestion}
           onChange={(e) => setTestQuestion(e.target.value)}
-          placeholder="Ask something a customer might ask…"
+          placeholder={turns.length ? 'Ask a follow-up, or something new…' : 'Ask something a customer might ask…'}
+          aria-label="A question to test the bot with"
           maxLength={1000}
           className={input}
         />
@@ -452,30 +549,6 @@ export function KnowledgePage({
           {testing ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Ask'}
         </button>
       </div>
-      {testResult && (
-        <div className="space-y-2">
-          <div className="bg-[#141416] border border-white/[0.06] rounded-xl p-3 text-sm text-white">
-            {testResult.text ? <FormattedText text={testResult.text} /> : <span className="text-zinc-500">(no reply)</span>}
-          </div>
-          <div className="text-[11px] text-zinc-400">
-            {SOURCE_LABEL[testResult.source ?? testResult.kind] ?? testResult.kind}
-            {testResult.matches.length > 0 && ` · best match ${testResult.matches[0].score.toFixed(2)}`}
-          </div>
-          {testResult.matches.length > 0 && (
-            <details className="text-[11px] text-zinc-500">
-              <summary className="cursor-pointer select-none">What it looked at</summary>
-              <ul className="mt-1 space-y-1">
-                {testResult.matches.map((m, i) => (
-                  <li key={i}>
-                    <span className="font-mono">{m.score.toFixed(2)}</span>{' '}
-                    {m.kind === 'qa' ? `Q&A: ${m.question}` : `Document: ${m.text.slice(0, 120)}…`}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-        </div>
-      )}
     </form>
   );
 
@@ -491,7 +564,7 @@ export function KnowledgePage({
 
       {project && !project.ai_enabled && (
         <div className="text-xs text-amber-300 bg-amber-950/30 border border-amber-900/50 p-2.5 rounded-lg">
-          The bot is off for this project. Turn on “Enable AI Setter” in Settings to let it reply.
+          The bot is off for this project. Turn on “Bot replies to customers” in Settings → Bot and AI to let it reply.
         </div>
       )}
       {loadFailed && (
@@ -502,10 +575,20 @@ export function KnowledgePage({
           </button>
         </div>
       )}
+      {/* Stays in view: Save and Upload can be far down the page. */}
       {error && (
-        <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 p-2.5 rounded-lg flex justify-between gap-3">
+        <div role="alert" className="sticky top-2 z-30 backdrop-blur-xl text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 p-2.5 rounded-lg flex justify-between gap-3">
           <span>{error}</span>
           <button onClick={() => setError(null)} aria-label="Dismiss">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {notice && (
+        <div role="status" className="sticky top-2 z-30 backdrop-blur-xl text-xs text-amber-300 bg-amber-950/30 border border-amber-900/50 p-2.5 rounded-lg flex justify-between gap-3">
+          <span>{notice}</span>
+          <button onClick={() => setNotice(null)} aria-label="Dismiss">
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -534,7 +617,7 @@ export function KnowledgePage({
               aria-expanded={qasExpanded}
               className="flex items-center gap-1.5 text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 text-left group"
             >
-              <span className="truncate"><span className="sm:hidden">Q&amp;A</span><span className="hidden sm:inline">Questions &amp; answers</span> ({qas.length})</span>
+              <span className="truncate"><span className="xl:hidden">Q&amp;A</span><span className="hidden xl:inline">Questions &amp; answers</span> ({qas.length})</span>
               <span className="w-6 h-6 rounded-full bg-white/[0.06] group-hover:bg-white/[0.12] flex items-center justify-center shrink-0 transition-colors">
                 <ChevronDown
                   className={`w-3.5 h-3.5 text-zinc-300 transition-transform duration-200 ${qasExpanded ? 'rotate-180' : ''}`}
@@ -542,7 +625,7 @@ export function KnowledgePage({
               </span>
             </button>
           ) : (
-            <div className="text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 truncate"><span className="sm:hidden">Q&amp;A</span><span className="hidden sm:inline">Questions &amp; answers</span> ({qas.length})</div>
+            <div className="text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 truncate"><span className="xl:hidden">Q&amp;A</span><span className="hidden xl:inline">Questions &amp; answers</span> ({qas.length})</div>
           )}
           {editingId === null && !bulkOpen && (
             <div className="flex items-center gap-1.5 shrink-0">
@@ -579,6 +662,12 @@ export function KnowledgePage({
             </div>
           )}
         </div>
+
+        {learning > 1 && (
+          <div role="status" className="text-xs text-amber-400">
+            Learning your Q&amp;As: {(qas.length - learning).toLocaleString()} of {qas.length.toLocaleString()} ready.
+          </div>
+        )}
 
         <Unfold open={bulkOpen}>
           <form onSubmit={saveBulk} className="space-y-3 border border-white/[0.06] rounded-xl p-3">
@@ -655,7 +744,7 @@ export function KnowledgePage({
 
         <Unfold open={editingId !== null}>
           <form onSubmit={saveQa} className="space-y-2 border border-white/[0.06] rounded-xl p-3">
-            <input value={question} onChange={(e) => setQuestion(e.target.value)} onPaste={handleQuestionPaste} placeholder="Question, e.g. What are your opening hours? (or paste multiple Q&As)" maxLength={500} required className={input} />
+            <input value={question} onChange={(e) => setQuestion(e.target.value)} onPaste={handleQuestionPaste} aria-label="Question" placeholder="Question, e.g. What are your opening hours? (or paste multiple Q&As)" maxLength={500} required className={input} />
             <textarea value={alts} onChange={(e) => setAlts(e.target.value)} rows={3} placeholder={'Other ways people ask it (one per line), e.g.\nwhen are you open\naap kab khulte ho'} className={input} />
             <textarea value={answer} onChange={(e) => setAnswer(e.target.value)} rows={3} placeholder="Answer" maxLength={4000} required className={input} />
             <div className="space-y-1.5">
@@ -784,7 +873,7 @@ export function KnowledgePage({
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
             <div className="text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 truncate">Documents &amp; URLs ({docs.length})</div>
-            <InfoTip text="Upload PDF, Word (.docx), .txt/.md (up to 10 MB), or add a public URL. Use Update file or Sync now whenever you edit them." />
+            <InfoTip text="Upload PDF, Word, Excel, PowerPoint, CSV, text or web page files (.pdf, .docx, .xlsx, .pptx, .csv, .txt, .md, .html), up to 10 MB each, or add a public URL. Use Update file or Sync now whenever you edit them." />
           </div>
           <label
             title="Upload file"
@@ -796,7 +885,7 @@ export function KnowledgePage({
             <input
               ref={fileRef}
               type="file"
-              accept=".pdf,.docx,.txt,.md"
+              accept={FILE_TYPES}
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
@@ -809,6 +898,7 @@ export function KnowledgePage({
           <div className="flex items-center gap-2">
             <input
               value={urlInput}
+              aria-label="Link to a web page or help site"
               onChange={(e) => setUrlInput(e.target.value)}
               placeholder="https://yoursite.com/help"
               maxLength={1024}
@@ -871,6 +961,9 @@ export function KnowledgePage({
                         {d.last_synced_at_ms ? ` · synced ${new Date(d.last_synced_at_ms).toLocaleDateString()}` : ''}
                       </span>
                     )}
+                    {d.status === 'ready' && d.error && !d.source_url && (
+                      <span className="block text-amber-400">{d.error}</span>
+                    )}
                     {d.status === 'failed' && <span className="text-rose-400">Failed: {d.error}</span>}
                   </div>
                   )}
@@ -899,7 +992,7 @@ export function KnowledgePage({
                     <span className="hidden sm:inline">Update file</span>
                     <input
                       type="file"
-                      accept=".pdf,.docx,.txt,.md"
+                      accept={FILE_TYPES}
                       className="hidden"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
@@ -928,7 +1021,7 @@ export function KnowledgePage({
         </div>
       </section>
           <div data-tour="unanswered">
-            <UnansweredQuestions onAdded={load} onOpenHelpArticle={onOpenHelpArticle} />
+            <UnansweredQuestions learned={qas.length - learning} onAdded={load} onOpenHelpArticle={onOpenHelpArticle} />
           </div>
         </div>
 

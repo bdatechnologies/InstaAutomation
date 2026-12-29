@@ -389,6 +389,30 @@ async def _keep_reply(key: str, reply: str) -> None:
         logger.warning("could not keep a bot reply for next time")
 
 
+def _wrong_language(text: str, reply: str) -> bool:
+    """Did Gemini answer a Hindi or Hinglish question in English? Sometimes it does, whatever
+    the prompt says, because the knowledge is in English."""
+    if detect_reply_language(text) == "English" or detect_reply_language(reply) != "English":
+        return False
+    return not is_handoff_reply(reply) and offtopic_reply(reply) is None
+
+
+async def _ai_reply(prompt: str, history: list[dict[str, str]], text: str) -> str | None:
+    """Gemini's reply, asked once more when it came in the wrong language."""
+    reply = await generate_ai_reply(system_prompt=prompt, conversation_history=history)
+    if not reply or not _wrong_language(text, reply):
+        return reply
+    lang = detect_reply_language(text)
+    how = "Hindi words in English letters" if lang == "Hinglish" else "Devanagari letters"
+    again = await generate_ai_reply(
+        system_prompt=f"{prompt}\n\nIMPORTANT: write the whole reply in {lang} ({how}). "
+        "The knowledge is in English: translate it, keeping names, numbers and links as they are.",
+        conversation_history=history,
+    )
+    # The right facts in English are better than nothing, or than a second thought.
+    return again if again and not is_handoff_reply(again) else reply
+
+
 async def answer(
     db: AsyncSession,
     project: Project,
@@ -495,7 +519,7 @@ async def answer(
         # Only a question that stands by itself: after others, the reply may depend on them.
         key = "" if earlier_question(history, text) else _kept_key(project, prompt, text)
         kept = await _kept_reply(key) if key and relevant else None
-        reply = kept or await generate_ai_reply(system_prompt=prompt, conversation_history=history)
+        reply = kept or await _ai_reply(prompt, history, text)
         if reply and not is_handoff_reply(reply):
             declined = offtopic_reply(reply)
             if declined is not None:

@@ -294,3 +294,51 @@ async def test_thanks_with_ai_does_not_bother_the_team(
     reply = await answer(db_session, project, history, "ok thank you")
     assert reply is not None and reply.kind == "greeting"
     assert bool(asked_google) == bot_said.endswith("?")  # "ok" may be a yes to the question
+
+
+TOPIC = """- id: "publish"
+  topic: "Edit and publish a funnel"
+  questions:
+    - "How do I edit and publish a funnel?"
+  answer: >
+    Each funnel has one editor. Changes save automatically.
+  details:
+    - "Landing page tab: Write the promise and upload a cover image."
+    - "Publish toggle: Use the Publish button in the top right corner."
+"""
+
+
+async def test_a_general_answer_comes_with_the_detail_they_need(
+    db_session: AsyncSession, asked_google: list[str]
+) -> None:
+    project = await _project(db_session, bot_threshold=0.1, ai_chatbot=False)
+    await _article(db_session, project, TOPIC)
+    reply = await _ask(db_session, project, "how do i publish my funnel")
+    assert "Use the Publish button in the top right corner." in reply.text
+    assert "cover image" not in reply.text
+
+
+@pytest.mark.parametrize(
+    ("asked", "replies", "said"),
+    [
+        ("trial kitne din ka hai", ["A 14 day trial [1].", "Trial 14 din ka hai [1]."], 1),
+        ("trial kitne din ka hai", ["Trial 14 din ka hai [1]."], 0),
+        ("trial kitne din ka hai", ["A 14 day trial [1].", None], 0),
+        ("trial kitne din ka hai", ["A 14 day trial [1].", "HANDOFF"], 0),
+        ("tell me about the trial days please", ["A 14 day trial [1]."], 0),
+    ],
+)
+async def test_gemini_is_asked_again_when_it_answers_hinglish_in_english(
+    db_session: AsyncSession,
+    fake_redis: fakeredis.aioredis.FakeRedis,
+    gemini_key: None,  # noqa: F811
+    asked: str,
+    replies: list[str | None],
+    said: int,
+) -> None:
+    project = await _project(db_session, bot_threshold=0.0)
+    await _article(db_session, project, "Our trial takes 14 days for everyone.")
+    with patch(GEMINI, new=AsyncMock(side_effect=replies)) as gen:
+        reply = await _ask(db_session, project, asked)
+    assert (reply.kind, reply.text) == ("answer", replies[said])
+    assert gen.await_count == len(replies)

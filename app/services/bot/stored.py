@@ -15,7 +15,7 @@ import numpy as np
 
 from app.services.bot.embedder import get_embedder
 from app.services.bot.knowledge import Entry, Match, ProjectIndex
-from app.services.bot.passages import Passage, passages
+from app.services.bot.passages import Passage, passages, topic_answer
 from app.services.bot.wording import (
     _words,
     asked_about,
@@ -115,6 +115,21 @@ def _rest_of_answer(
     return rest
 
 
+def _detail_they_need(asked: list[str], reply: Passage, parts: list[Passage]) -> str:
+    """A topic's answer can be a general one, with the point in a detail below it: "how do I
+    publish" needs "Use the Publish button", not only what the editor is for."""
+    have = set(_words(reply.reply))
+    missing = [w for w in asked if not any(same_word(w, k) for k in have)]
+    best, most = "", 0
+    for part in parts:
+        if part.text != part.reply or part.reply in reply.reply:
+            continue  # only the details, which are sent as they are written
+        found = sum(any(same_word(w, k) for k in _words(part.reply)) for w in missing)
+        if found > most:
+            best, most = part.reply, found
+    return best
+
+
 async def find_stored(
     index: ProjectIndex,
     matches: list[Match],
@@ -173,10 +188,17 @@ async def find_stored(
         if len(vectors) and float((vectors @ query_vector).max()) > best[1] + CLOSER_ELSEWHERE:
             return None
     stored = best[2]
+    entry = stored.match.entry
+    if entry.kind != "qa" and sent.text != sent.reply and topic_answer(entry.answer):
+        parts, _ = await _embedded_parts(index, entry)
+        detail = _detail_they_need(asked, sent, parts)
+        if detail:
+            stored = replace(stored, text=f"{stored.text}\n\n{detail}")
+            sent = Passage(sent.text, stored.text)
     if _SEVERAL.search(text):
         parts, vectors = await _embedded_parts(index, stored.match.entry)
         near_each = [float(v @ query_vector) for v in vectors]
-        rest = _rest_of_answer(asked, sent, parts, near_each)
+        rest = [r for r in _rest_of_answer(asked, sent, parts, near_each) if r not in stored.text]
         if rest:  # half an answer is not a sure one: Gemini, when there is one, says it in full
             whole = "\n".join([stored.text, *rest[:MAX_ADDED]])
             return replace(stored, text=whole, sure=False)

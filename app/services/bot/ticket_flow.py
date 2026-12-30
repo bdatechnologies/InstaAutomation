@@ -401,7 +401,10 @@ async def rate_ticket(
     if not 1 <= rating <= 5:
         raise TicketFormError("Choose 1 to 5 stars.")
     first_time = ticket.rating is None
-    await svc.set_rating(db, ticket, rating, comment, at_ms)
+    try:
+        await svc.set_rating(db, ticket, rating, comment, at_ms)
+    except svc.TicketGone as exc:
+        raise TicketFormError("Ticket not found.") from exc
     said = f"Rated {'⭐' * rating} ({rating}/5)"
     if ticket.rating_comment:
         said += f": {ticket.rating_comment}"
@@ -430,6 +433,15 @@ async def reopen_by_customer(
     ticket = await svc.visitor_ticket(db, project.id, lead.subscriber_id, number)
     if ticket is None:
         raise TicketFormError("Ticket not found.")
+    try:
+        await svc.lock_ticket(db, ticket, contact=True)
+    except svc.TicketGone as exc:
+        raise TicketFormError("Ticket not found.") from exc
+    other = await svc.active_ticket(db, project.id, lead.subscriber_id)
+    if other is not None:
+        if other.id == ticket.id:
+            return ticket  # tapped twice, or the team just did it
+        raise TicketFormError(f"Your ticket #{svc.display_id(other)} is already open.")
     if not svc.can_reopen(ticket, at_ms):
         raise TicketFormError(
             "This ticket can't be reopened any more. "

@@ -7,6 +7,7 @@ from statistics import median
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, delete, desc, false, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -30,11 +31,13 @@ from app.models.ticket import Ticket
 from app.services import custom_fields as cf
 from app.services.audit import audited
 from app.services.chat_rounds import load_rounds, only_these, period_start_ms
+from app.services.contact_list import NAMED, Channel, Moment, last_active, matching
 from app.services.conversations import delete_conversation, schedule_media_cleanup
-from app.services.tickets import ACTIVE, lead_phone
+from app.services.tickets import ACTIVE
 
 router = APIRouter(prefix="/api", tags=["analytics"])
 
+# Also in ContactsPage.tsx.
 MAX_LISTED = 5000  # contacts sent to the Contacts page, newest first
 
 
@@ -109,83 +112,127 @@ async def analytics_summary(
 @router.get("/contacts")
 async def list_contacts(
     q: str = "",
+    channel: Channel = "all",
+    tag: str = "",
+    from_ms: Moment = None,
+    to_ms: Moment = None,
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
-) -> list[dict[str, Any]]:
-    """Searchable contact list for the selected project, latest message first."""
-    wanted = [Lead.project_id == project.id]
-    search = q.strip().lstrip("@")
-    if search:
-        pattern = f"%{search}%"
-        wanted.append(
-            or_(
-                Lead.username.ilike(pattern),
-                Lead.first_name.ilike(pattern),
-                Lead.email.ilike(pattern),
-            )
+) -> Response:
+    """The contacts a search and filters find, latest message first: at most MAX_LISTED, the
+    ones active last. The page only sends filters when there are more than that."""
+    # Only what a row shows: whole contacts took seconds when several people looked at once.
+    top = (
+        select(
+            Lead.subscriber_id,
+            Lead.username,
+            Lead.first_name,
+            Lead.email,
+            Lead.metadata_json["phone"].as_string().label("phone"),
+            Lead.channel,
+            Lead.profile_pic_url,
+            Lead.status,
+            Lead.stage,
+            Lead.created_at,
         )
-    listed = select(Lead).where(*wanted).order_by(desc(Lead.created_at)).limit(MAX_LISTED)
-    leads = list((await db.scalars(listed)).all())
-    subs = [lead.subscriber_id for lead in leads]
-    # A long list is quicker without naming everyone in it: the whole project is read instead.
-    named = 0 < len(subs) <= 500
-
-    tag_rows = select(LeadTag.subscriber_id, LeadTag.tag).where(LeadTag.project_id == project.id)
-    open_tickets = select(Ticket.subscriber_id, func.count()).where(
-        Ticket.project_id == project.id, Ticket.status.in_(ACTIVE)
+        .where(*matching(project.id, q, channel, tag, from_ms, to_ms))
+        .order_by(desc(last_active))
+        .limit(MAX_LISTED)
+        .subquery()
     )
-    if named:
-        tag_rows = tag_rows.where(LeadTag.subscriber_id.in_(subs))
-        open_tickets = open_tickets.where(Ticket.subscriber_id.in_(subs))
-
-    last_at: dict[str, int] = {}
+    # Each person's newest message, looked up one by one: reading all messages to find them
+    # took half a second with a million of them.
+    newest = (
+        select(Message.created_at_ms)
+        .where(Message.project_id == project.id, Message.subscriber_id == top.c.subscriber_id)
+        .order_by(desc(Message.id))
+        .limit(1)
+        .correlate(top)
+        .scalar_subquery()
+    )
+    in_order = (
+        select(LeadTag.tag)
+        .where(LeadTag.project_id == project.id, LeadTag.subscriber_id == top.c.subscriber_id)
+        .order_by(LeadTag.created_at)
+        .correlate(top)
+        .subquery()
+    )
+    split = "\x1f"  # tags may have commas
+    tags = select(func.aggregate_strings(in_order.c.tag, split)).correlate(top).scalar_subquery()
+    listed = select(top, newest.label("last_at"), tags.label("tags"))
+    people = (await db.execute(listed)).all()
     tickets: dict[str, int] = {}
-    tags: dict[str, list[str]] = {}
-    if subs:
-        # Each person's newest message, looked up one by one: reading all messages to find them
-        # took half a second with a million of them.
-        newest = (
-            select(Message.created_at_ms)
-            .where(
-                Message.project_id == Lead.project_id,
-                Message.subscriber_id == Lead.subscriber_id,
-            )
-            .order_by(desc(Message.id))
-            .limit(1)
-            .correlate(Lead)
-            .scalar_subquery()
+    if people:
+        counted = await db.execute(
+            select(Ticket.subscriber_id, func.count())
+            .where(Ticket.project_id == project.id, Ticket.status.in_(ACTIVE))
+            .group_by(Ticket.subscriber_id)
         )
-        people = select(Lead.subscriber_id, newest).where(
-            *wanted, Lead.created_at >= leads[-1].created_at
-        )
-        last_at = {sid: at for sid, at in (await db.execute(people)).all() if at is not None}
-        counted = await db.execute(open_tickets.group_by(Ticket.subscriber_id))
         tickets = {sid: n for sid, n in counted.all()}
-        for sid, tag in (await db.execute(tag_rows.order_by(LeadTag.created_at))).all():
-            tags.setdefault(sid, []).append(tag)
 
-    leads.sort(
-        key=lambda ld: last_at.get(ld.subscriber_id) or int(ld.created_at.timestamp() * 1000),
-        reverse=True,
+    people = sorted(
+        people, key=lambda p: p.last_at or int(p.created_at.timestamp() * 1000), reverse=True
     )
-    return [
-        {
-            "subscriber_id": lead.subscriber_id,
-            "username": lead.username,
-            "first_name": lead.first_name,
-            "email": lead.email,
-            "phone": lead_phone(lead),
-            "channel": lead.channel,
-            "profile_pic_url": lead.profile_pic_url,
-            "status": lead.status,
-            "stage": lead.stage,
-            "created_at": lead.created_at.isoformat(),
-            "last_message_at": last_at.get(lead.subscriber_id),
-            "tags": tags.get(lead.subscriber_id, []),
-            "active_tickets": tickets.get(lead.subscriber_id, 0),
-        }
-        for lead in leads
-    ]
+    return JSONResponse(
+        [
+            {
+                "subscriber_id": p.subscriber_id,
+                "username": p.username,
+                "first_name": p.first_name,
+                "email": p.email,
+                "phone": p.phone or None,
+                "channel": p.channel,
+                "profile_pic_url": p.profile_pic_url,
+                "status": p.status,
+                "stage": p.stage,
+                "created_at": p.created_at.isoformat(),
+                "last_message_at": p.last_at,
+                "tags": p.tags.split(split) if p.tags else [],
+                "active_tickets": tickets.get(p.subscriber_id, 0),
+            }
+            for p in people
+        ]
+    )
+
+
+@router.get("/contacts/overview")
+async def contacts_overview(
+    q: str = "",
+    tag: str = "",
+    from_ms: Moment = None,
+    to_ms: Moment = None,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_project),
+) -> dict[str, Any]:
+    """The true numbers for a project with more contacts than the page lists: how many the
+    search finds on each channel, and every tag, whoever is on the page."""
+    by_channel = await db.execute(
+        select(Lead.channel, func.count())
+        .where(*matching(project.id, q, "all", tag, from_ms, to_ms))
+        .group_by(Lead.channel)
+    )
+    channels: dict[str, int] = {}
+    for name, n in by_channel.all():
+        name = name if name in NAMED else "web"
+        channels[name] = channels.get(name, 0) + n
+    by_tag = await db.execute(
+        select(LeadTag.tag, func.count())
+        .where(LeadTag.project_id == project.id)
+        .group_by(LeadTag.tag)
+    )
+    used = await db.scalars(
+        select(Lead.channel).where(Lead.project_id == project.id).distinct()
+    )
+    first = await db.scalar(select(func.min(Lead.created_at)).where(Lead.project_id == project.id))
+    return {
+        "channels": channels,
+        "used": sorted({c if c in NAMED else "web" for c in used.all()}),
+        "tags": [
+            {"tag": name, "count": n}
+            for name, n in sorted(by_tag.all(), key=lambda t: (-t[1], t[0].lower(), t[0]))
+        ],
+        "first_at": first.isoformat() if first else None,
+    }
 
 
 class DeleteContactsRequest(BaseModel):

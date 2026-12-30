@@ -62,6 +62,7 @@ from app.core.guards import EndOnTime, LimitBody, StorableText, app_csp, page_cs
 from app.core.realtime import close_hub
 from app.core.redis import close_redis
 from app.core.telemetry import start_telemetry, stop_telemetry
+from app.services.conversations import ContactGone
 from app.services.flow.engine import set_default_schedule
 from app.workers.arq_settings import get_redis_settings
 
@@ -129,6 +130,10 @@ def create_app() -> FastAPI:
         """A value no row can have, such as a 20-digit id in the address: not a crash."""
         logger.warning("%s %s: %s", request.method, request.url.path, exc.orig)
         return JSONResponse({"detail": "That isn't something we can look up."}, status_code=400)
+
+    @app.exception_handler(ContactGone)
+    async def contact_gone(request: Request, exc: ContactGone) -> Response:
+        return JSONResponse({"detail": "This contact was just deleted."}, status_code=404)
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next: Any) -> Response:

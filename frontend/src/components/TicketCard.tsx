@@ -13,7 +13,7 @@ import {
   Ticket as TicketIcon,
 } from 'lucide-react';
 import { useAi } from '../aiSwitches';
-import { api, jsonBody } from '../api';
+import { api, jsonBody, tryApi } from '../api';
 import { DarkSelect } from './DarkSelect';
 import { FieldInput, useCustomFields, type FieldValue } from './CustomFields';
 import { useInboxTeams } from './InboxTeams';
@@ -178,7 +178,7 @@ export function TicketCard({
   const { teams } = useInboxTeams();
 
   const load = useCallback(async () => {
-    const res = await api(`/api/tickets?subscriber_id=${encodeURIComponent(subscriberId)}`);
+    const res = await tryApi(`/api/tickets?subscriber_id=${encodeURIComponent(subscriberId)}`);
     if (res.ok) setTickets(await res.json());
   }, [subscriberId]);
 
@@ -201,7 +201,7 @@ export function TicketCard({
   const patch = async (ticket: Ticket, body: Record<string, unknown>) => {
     setBusy(true);
     setError(null);
-    const res = await api(`/api/tickets/${ticket.id}`, { method: 'PATCH', ...jsonBody(body) });
+    const res = await tryApi(`/api/tickets/${ticket.id}`, { method: 'PATCH', ...jsonBody(body) });
     setBusy(false);
     if (!res.ok) {
       const data = await res.json().catch(() => null);
@@ -212,7 +212,7 @@ export function TicketCard({
 
   /** Fill in (or clear) a custom field on a ticket. Returns an error message or null. */
   const saveField = async (ticket: Ticket, fieldId: string, value: FieldValue | null): Promise<string | null> => {
-    const res = await api(`/api/tickets/${ticket.id}`, {
+    const res = await tryApi(`/api/tickets/${ticket.id}`, {
       method: 'PATCH',
       ...jsonBody({ fields: { [fieldId]: value } }),
     });
@@ -226,7 +226,7 @@ export function TicketCard({
     e.preventDefault();
     setBusy(true);
     setError(null);
-    const res = await api('/api/tickets', {
+    const res = await tryApi('/api/tickets', {
       method: 'POST',
       ...jsonBody({ subscriber_id: subscriberId, subject: subject.trim() }),
     });

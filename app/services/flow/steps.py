@@ -16,7 +16,7 @@ from app.models.message import Message
 from app.models.project import Project
 from app.models.setting import ErrorLog
 from app.services import custom_fields as cf
-from app.services.conversations import lock_lead
+from app.services.conversations import give_tag, lock_lead
 
 # Steps that do one thing and go straight on to the next step.
 SIMPLE_STEPS = frozenset({"action", "assign", "ticket", "note", "notify", "contact", "handoff"})
@@ -139,12 +139,7 @@ async def _tag_or_stage(db: AsyncSession, lead: Lead, data: dict[str, Any]) -> N
         LeadTag.tag == value,
     )
     if kind == "add_tag":
-        if await db.scalar(select(LeadTag.tag).where(*mine)) is None:
-            db.add(
-                LeadTag(
-                    project_id=lead.project_id, subscriber_id=lead.subscriber_id, tag=value[:128]
-                )
-            )
+        await give_tag(db, lead.project_id, lead.subscriber_id, value[:128])
     elif kind == "remove_tag":
         await db.execute(delete(LeadTag).where(*mine))
     elif kind == "set_stage":

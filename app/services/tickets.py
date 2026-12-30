@@ -27,6 +27,7 @@ from app.models.lead import Lead
 from app.models.message import Message
 from app.models.project import Project
 from app.models.ticket import Ticket, TicketEvent
+from app.services import custom_fields as cf
 from app.services.conversations import CLOSED, apply_status, lock_lead, publish_status
 from app.services.conversations import OPEN as CONVO_OPEN
 
@@ -451,6 +452,36 @@ async def publish(ticket: Ticket) -> None:
     )
 
 
+class TicketGone(Exception):
+    """Someone deleted the ticket a moment ago."""
+
+
+async def lock_ticket(db: AsyncSession, ticket: Ticket, *, contact: bool = False) -> Lead | None:
+    """Reload the ticket and hold it until the next commit, so that two people changing it at
+    once take turns. With `contact` its chat is held too (always first, or two changes could
+    wait for each other forever) and returned: opening a ticket must not race another one."""
+    await db.flush()
+    lead = None
+    if contact:
+        lead = await db.scalar(
+            select(Lead)
+            .where(
+                Lead.project_id == ticket.project_id, Lead.subscriber_id == ticket.subscriber_id
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    found = await db.scalar(
+        select(Ticket)
+        .where(Ticket.id == ticket.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if found is None:
+        raise TicketGone(display_id(ticket))
+    return lead
+
+
 class TicketExists(Exception):
     def __init__(self, ticket: Ticket) -> None:
         super().__init__(display_id(ticket))
@@ -472,6 +503,7 @@ async def create_ticket(
     video_url: str | None = None,
 ) -> Ticket:
     """Open a ticket for this chat. Raises TicketExists if it already has an active one."""
+    await lock_lead(db, lead)  # a customer and a teammate may open one at the same moment
     existing = await active_ticket(db, project.id, lead.subscriber_id)
     if existing is not None:
         raise TicketExists(existing)
@@ -507,7 +539,6 @@ async def create_ticket(
     if email and not lead.email:
         lead.email = email
     if phone and not lead_phone(lead):
-        await lock_lead(db, lead)
         lead.metadata_json = {**(lead.metadata_json or {}), "phone": phone}
     lead.needs_human = True
     await db.flush()
@@ -564,12 +595,19 @@ async def follow_chat_team(
     return ticket
 
 
-async def set_status(db: AsyncSession, ticket: Ticket, status: str, actor: str, at_ms: int) -> None:
-    """Teammate (or cron) moves a ticket. Resolving closes the conversation too."""
+async def set_status(
+    db: AsyncSession, ticket: Ticket, status: str, actor: str, at_ms: int
+) -> str | None:
+    """Teammate (or cron) moves a ticket. Resolving closes the conversation too.
+
+    Returns the status before, or None when it already was so: then somebody else was first
+    and the customer has heard about it."""
     if status not in STATUSES:
         raise ValueError("Unknown status")
+    lead = await lock_ticket(db, ticket, contact=True)
     if status == ticket.status:
-        return
+        await db.commit()
+        return None
     if status in ACTIVE and ticket.status not in ACTIVE:
         other = await active_ticket(db, ticket.project_id, ticket.subscriber_id)
         if other is not None and other.id != ticket.id:
@@ -585,12 +623,6 @@ async def set_status(db: AsyncSession, ticket: Ticket, status: str, actor: str, 
         ticket.resolved_at_ms = None
         ticket.closed_at_ms = None
     db.add(_event(ticket, "status", actor, at_ms, old=previous, new=status))
-
-    lead = await db.scalar(
-        select(Lead).where(
-            Lead.project_id == ticket.project_id, Lead.subscriber_id == ticket.subscriber_id
-        )
-    )
     closes_chat = status == RESOLVED and lead is not None and lead.conversation_status != CLOSED
     reopens_chat = (
         status in ACTIVE
@@ -606,6 +638,7 @@ async def set_status(db: AsyncSession, ticket: Ticket, status: str, actor: str, 
     await publish(ticket)
     if (closes_chat or reopens_chat) and lead is not None:
         await publish_status(lead)
+    return previous
 
 
 async def update_fields(
@@ -619,7 +652,15 @@ async def update_fields(
     category: str | None = None,
     team_id: int | None = None,
     team_set: bool = False,
+    values: dict[str, Any] | None = None,
+    definitions: list[dict[str, Any]] | None = None,
 ) -> None:
+    """`values` are custom fields to fill in; the ones not named stay as they are."""
+    if category is not None and category not in CATEGORIES:
+        raise ValueError("Unknown category")
+    await lock_ticket(db, ticket)
+    if values:
+        ticket.fields = cf.set_values(ticket.fields, definitions or [], values)
     if team_set and team_id != ticket.team_id:
         db.add(_event(ticket, "team", actor, at_ms, old=ticket.team_id, new=team_id))
         ticket.team_id = team_id
@@ -627,8 +668,6 @@ async def update_fields(
         db.add(_event(ticket, "assigned", actor, at_ms, old=ticket.assignee, new=assignee))
         ticket.assignee = assignee
     if category is not None and category != ticket.category:
-        if category not in CATEGORIES:
-            raise ValueError("Unknown category")
         db.add(_event(ticket, "category", actor, at_ms, old=ticket.category, new=category))
         ticket.category = category
     ticket.updated_at_ms = at_ms
@@ -637,6 +676,7 @@ async def update_fields(
 
 
 async def add_note(db: AsyncSession, ticket: Ticket, actor: str, text: str, at_ms: int) -> None:
+    await lock_ticket(db, ticket)
     db.add(_event(ticket, "note", actor, at_ms, text=text[:2000]))
     ticket.updated_at_ms = at_ms
     await db.commit()
@@ -655,6 +695,8 @@ async def on_customer_message(
         .where(Ticket.project_id == project_id, Ticket.subscriber_id == subscriber_id)
         .order_by(Ticket.id.desc())
         .limit(1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if ticket is None:
         return None
@@ -681,6 +723,7 @@ def mark_reopened(db: AsyncSession, ticket: Ticket, actor: str, at_ms: int) -> N
 async def set_rating(
     db: AsyncSession, ticket: Ticket, rating: int, comment: str | None, at_ms: int
 ) -> None:
+    await lock_ticket(db, ticket)
     ticket.rating = rating
     ticket.rating_comment = (comment or "").strip()[:1000] or None
     ticket.updated_at_ms = at_ms
@@ -714,6 +757,16 @@ async def close_resolved(db: AsyncSession, at_ms: int) -> int:
             )
         ).all()
     )
+    closed = 0
     for ticket in due:
-        await set_status(db, ticket, CLOSED_TICKET, "system", at_ms)
-    return len(due)
+        resolved_at = ticket.resolved_at_ms
+        try:
+            await lock_ticket(db, ticket, contact=True)
+        except TicketGone:
+            continue
+        if ticket.status == RESOLVED and ticket.resolved_at_ms == resolved_at:
+            await set_status(db, ticket, CLOSED_TICKET, "system", at_ms)
+            closed += 1
+        else:
+            await db.commit()  # the customer reopened it just now
+    return closed

@@ -52,6 +52,21 @@ class ChatScope:
         return or_(*parts) if parts else false()
 
 
+def tickets_seen(project: Project) -> list[ColumnElement[bool]]:
+    """The same rule as `ticket_visible`, for a SQL query on Ticket. Nothing: all of them."""
+    scope = pinned_scope(project)
+    if scope is None:
+        return []
+    chats = select(Lead.subscriber_id).where(Lead.project_id == project.id, scope.clause())
+    return [
+        or_(
+            Ticket.subscriber_id.in_(chats),
+            Ticket.assignee == scope.username,
+            Ticket.team_id.in_(sorted(scope.team_ids)),
+        )
+    ]
+
+
 async def _team_ids(db: AsyncSession, project_id: int, username: str) -> frozenset[int]:
     teams = (await db.scalars(select(InboxTeam).where(InboxTeam.project_id == project_id))).all()
     return frozenset(t.id for t in teams if username in (t.members or []))

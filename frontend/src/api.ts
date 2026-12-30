@@ -284,12 +284,13 @@ export const TZ_OFFSET_MIN = -new Date().getTimezoneOffset();
 
 /** Download a file from the API (with the project header), using the server's file name. */
 export async function downloadFile(path: string): Promise<string | null> {
-  const res = await api(path);
+  const res = await tryApi(path);
   if (!res.ok) {
     const data = await res.json().catch(() => null);
     return typeof data?.detail === 'string' ? data.detail : 'Download failed. Try again.';
   }
-  const blob = await res.blob();
+  const blob = await res.blob().catch(() => null);
+  if (!blob) return 'The download was cut off. Try again.';
   const match = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '');
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');

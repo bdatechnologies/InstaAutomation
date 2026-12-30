@@ -22,6 +22,7 @@ from app.models.project import Project
 from app.models.ticket import Ticket, TicketEvent
 from app.services import tickets as svc
 from app.services.ai.setter import generate_ai_reply
+from app.services.chat_access import tickets_seen
 
 # "Similar" needs the same category AND a close fingerprint. On short complaints the e5 score
 # alone overlaps too much (same problem 0.78-0.90, different problems up to 0.90), while the
@@ -429,22 +430,19 @@ async def trending(db: AsyncSession, project: Project, now_ms: int) -> list[dict
         return []
     matrix = np.vstack(vectors)
     scores = matrix @ matrix.T
-    n = len(recent)
-    pairs = np.array(
-        [
-            [alike(float(scores[i, j]), recent[i].category, recent[j].category) for j in range(n)]
-            for i in range(n)
-        ]
-    )
-    left = set(range(len(recent)))
+    # As `alike`, for all pairs at once: one by one, 500 tickets are 250,000 questions.
+    categories = np.array([t.category for t in recent])
+    same = (categories[:, None] == categories[None, :]) & (categories != "other")[:, None]
+    pairs = (scores >= SIMILAR_ANY_CATEGORY) | (same & (scores >= SIMILAR_SAME_CATEGORY))
+    left = np.ones(len(recent), dtype=bool)
     groups: list[dict[str, Any]] = []
-    while left:
+    while left.any():
         # The ticket with the most look-alikes still ungrouped leads the next group.
-        lead = max(left, key=lambda i: sum(1 for j in left if pairs[i, j]))
-        members = [j for j in left if pairs[lead, j]]
+        lead = int(np.argmax(np.where(left, (pairs & left).sum(axis=1), -1)))
+        members = [int(j) for j in np.flatnonzero(pairs[lead] & left)]
         if len(members) < TRENDING_MIN:
             break
-        left -= set(members)
+        left[members] = False
         groups.append(
             {
                 "count": len(members),
@@ -545,7 +543,7 @@ def _avg(values: list[int]) -> int | None:
     return int(sum(values) / len(values)) if values else None
 
 
-def _period(rows: list[Ticket], start: int, end: int, now_ms: int) -> dict[str, Any]:
+def _period(rows: list[Any], start: int, end: int, now_ms: int) -> dict[str, Any]:
     opened = [t for t in rows if start <= t.created_at_ms < end]
     resolved = [t for t in rows if t.resolved_at_ms and start <= t.resolved_at_ms < end]
     replied = [t for t in opened if t.first_response_at_ms]
@@ -576,11 +574,20 @@ async def ticket_report(
     """Numbers for the last `days` days and the same span before, plus what's open now."""
     span = days * svc.DAY_MS
     start, previous_start = now_ms - span, now_ms - 2 * span
+    mine = [Ticket.project_id == project.id, *tickets_seen(project)]
     rows = list(
         (
-            await db.scalars(
-                select(Ticket).where(
-                    Ticket.project_id == project.id,
+            await db.execute(
+                select(
+                    Ticket.created_at_ms,
+                    Ticket.resolved_at_ms,
+                    Ticket.first_response_at_ms,
+                    Ticket.due_at_ms,
+                    Ticket.rating,
+                    Ticket.category,
+                    Ticket.channel,
+                ).where(
+                    *mine,
                     or_(
                         Ticket.created_at_ms >= previous_start,
                         Ticket.resolved_at_ms >= previous_start,
@@ -599,13 +606,11 @@ async def ticket_report(
         by_channel[t.channel] = by_channel.get(t.channel, 0) + 1
 
     open_count = await db.scalar(
-        select(func.count(Ticket.id)).where(
-            Ticket.project_id == project.id, Ticket.status.in_(svc.ACTIVE)
-        )
+        select(func.count(Ticket.id)).where(*mine, Ticket.status.in_(svc.ACTIVE))
     )
     overdue_count = await db.scalar(
         select(func.count(Ticket.id)).where(
-            Ticket.project_id == project.id,
+            *mine,
             Ticket.status.in_(svc.ACTIVE),
             Ticket.first_response_at_ms.is_(None),
             Ticket.due_at_ms < now_ms,

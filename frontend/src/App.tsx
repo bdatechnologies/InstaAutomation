@@ -406,6 +406,13 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
 
   const [contacts, setContacts] = useState<ContactItem[]>([]);
   const [contactSearch, setContactSearch] = useKeptState('contacts.search', '');
+  /** Filters the server applies, for a project with more contacts than fit in the list. */
+  const [contactNarrow, setContactNarrow] = useState('');
+  const contactsUrl = `/api/contacts?q=${encodeURIComponent(contactSearch)}${contactNarrow && `&${contactNarrow}`}`;
+  /** Which list `contacts` is. */
+  const [contactsFrom, setContactsFrom] = useState('');
+  const [contactsFailed, setContactsFailed] = useState(false);
+  const [contactsTry, setContactsTry] = useState(0);
   const [profileOpen, setProfileOpen] = useState(false);
   const [changingPassword, setChangingPassword] = useState(false);
   const [phoneCode, setPhoneCode] = useState(false);
@@ -657,8 +664,9 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     { on: role === 'admin' && tab === 'dashboard' },
   );
   useLiveReload(
-    () => quietly(`/api/contacts?q=${encodeURIComponent(contactSearch)}`, (d) => Array.isArray(d) && setContacts(d)),
-    { on: role === 'admin' && tab === 'contacts' },
+    () => quietly(contactsUrl, (d) => Array.isArray(d) && setContacts(d)),
+    // Thousands of rows after every single message would keep the server busy for nothing.
+    { gap: contacts.length > 2000 ? 15_000 : 3000, on: role === 'admin' && tab === 'contacts' },
   );
   useLiveReload(() => quietly('/api/flows', (d) => Array.isArray(d) && setFlows(d)), {
     gap: 10_000,
@@ -708,6 +716,8 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
 
   useEffect(() => {
     setContacts([]);
+    setContactNarrow('');
+    setContactsFrom('');
   }, [projectId]);
 
   useEffect(() => {
@@ -715,14 +725,20 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     if (tab !== 'contacts') return;
     let live = true;
     const load = () =>
-      api(`/api/contacts?q=${encodeURIComponent(contactSearch)}`)
+      api(contactsUrl)
         .then((r) => (r.ok ? r.json() : Promise.reject(new Error('Contacts failed'))))
         .then((data) => {
           if (!live) return;
           if (Array.isArray(data)) setContacts(data);
+          setContactsFrom(contactsUrl);
+          setContactsFailed(false);
           setContactsOf(projectId);
         })
-        .catch(() => live && setContactsOf(projectId));
+        .catch(() => {
+          if (!live) return;
+          setContactsFailed(true);
+          setContactsOf(projectId);
+        });
     // Only debounce while typing a search; initial open and hard refresh load right away.
     if (!contactSearch.trim()) {
       void load();
@@ -735,7 +751,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
       live = false;
       window.clearTimeout(timer);
     };
-  }, [role, tab, contactSearch, projectId]);
+  }, [role, tab, contactsUrl, projectId, contactsTry]);
 
   // Every page opens at its top. (A refresh isn't opening: reloadMemory.ts goes back to the spot.)
   const page = [tab, tab === 'settings' && settingsSection, tab === 'flows' && automationsSection].join();
@@ -1900,6 +1916,11 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
             loading={contactsOf !== projectId}
             search={contactSearch}
             onSearch={setContactSearch}
+            narrow={contactNarrow}
+            onNarrow={setContactNarrow}
+            fresh={contactsFrom === contactsUrl}
+            failed={contactsFailed}
+            onRetry={() => setContactsTry((n) => n + 1)}
             onOpen={(id) =>
               zoomIntoChat(id, `c:${id}`, () => {
                 setOpenedContact(contacts.find((c) => c.subscriber_id === id) ?? null);

@@ -8,14 +8,16 @@ from typing import Any
 from arq.jobs import Job
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, desc, func, or_, select, update
+from sqlalchemy import and_, case, delete, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer, load_only
 
 from app.api.deps import get_current_user, get_inbox_project, get_project, require_ai
 from app.api.routes.inbox_teams import people_with_access, project_teams
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.redis import publish_inbox_event
+from app.core.text import contains
 from app.models.handover import HandedOver
 from app.models.inbox_read import TicketLink
 from app.models.lead import Lead
@@ -29,7 +31,7 @@ from app.services import ticket_ai
 from app.services import tickets as svc
 from app.services.audit import audited
 from app.services.bot.ticket_flow import notify_status, tell_customers
-from app.services.chat_access import lead_visible, pinned_scope, ticket_visible
+from app.services.chat_access import lead_visible, pinned_scope, ticket_visible, tickets_seen
 from app.services.chatbot_rules import apply_chatbot_rules
 from app.services.notifications import add_notifications, contact_name, project_usernames
 
@@ -102,6 +104,12 @@ def _exists(exc: svc.TicketExists) -> HTTPException:
     )
 
 
+def _gone() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND, detail="This ticket was just deleted."
+    )
+
+
 @router.get("/presence")
 async def presence(project: Project = Depends(get_inbox_project)) -> dict[str, Any]:
     """Whether visitors currently see the team as online."""
@@ -171,6 +179,15 @@ async def suggest_reply(
     return result
 
 
+def _late() -> Any:
+    """Waiting for a first reply longer than was promised."""
+    return and_(
+        Ticket.status.in_(svc.ACTIVE),
+        Ticket.first_response_at_ms.is_(None),
+        Ticket.due_at_ms < svc.now_ms(),
+    )
+
+
 def _base_query(
     project: Project,
     status_filter: str | None,
@@ -186,33 +203,27 @@ def _base_query(
         (Lead.project_id == Ticket.project_id) & (Lead.subscriber_id == Ticket.subscriber_id),
     )
     stmt = stmt.where(Ticket.project_id == project.id)
-    scope = pinned_scope(project)
-    if scope is not None:
-        stmt = stmt.where(
-            or_(
-                scope.clause(),
-                Ticket.assignee == scope.username,
-                Ticket.team_id.in_(sorted(scope.team_ids)),
-            )
-        )
+    stmt = stmt.where(*tickets_seen(project))
     if status_filter == "active":
         stmt = stmt.where(Ticket.status.in_(svc.ACTIVE))
     elif status_filter in svc.STATUSES:
         stmt = stmt.where(Ticket.status == status_filter)
     if overdue:
         stmt = stmt.where(
-            Ticket.status.in_(svc.ACTIVE),
-            Ticket.first_response_at_ms.is_(None),
-            Ticket.due_at_ms < svc.now_ms(),
+            _late(),
         )
     if category is not None:
         stmt = stmt.where(Ticket.category == category)
     if q and q.strip():
         term = q.strip().upper().removeprefix("#").removeprefix("TKT-")
-        like = f"%{q.strip()}%"
-        conditions: list[Any] = [Ticket.subject.ilike(like), Lead.first_name.ilike(like)]
-        conditions += [Lead.username.ilike(like), Ticket.contact_email.ilike(like)]
-        if term.isdigit():
+        like = contains(q.strip().lstrip("@") or q.strip())
+        conditions: list[Any] = [
+            column.ilike(like, escape="\\")
+            for column in (
+                Ticket.subject, Lead.first_name, Lead.username, Ticket.contact_email
+            )
+        ]
+        if term.isdecimal() and int(term) < 2**31:
             conditions.append(Ticket.id == int(term))
         stmt = stmt.where(or_(*conditions))
     return stmt
@@ -278,6 +289,7 @@ async def list_tickets(
         stmt = stmt.where(Ticket.subscriber_id == subscriber_id)
     if before is not None:
         stmt = stmt.where(Ticket.id < before)
+    stmt = stmt.options(defer(Ticket.embedding), load_only(Lead.first_name, Lead.username))
     rows = (await db.execute(stmt.order_by(desc(Ticket.id)).limit(limit))).all()
     return [{**svc.serialize(t), "contact": _contact(lead)} for t, lead in rows]
 
@@ -301,49 +313,67 @@ async def ticket_counts(
     People and teams are counted within the picked status; each status and "overdue" within the
     picked person or team.
     """
-    base = _base_query(project, status_filter, overdue, category, q)
-    # The database counts per (assignee, team) pair, so this stays quick with many tickets.
+    # A search reads every ticket once and is counted in every way: with 100,000 of them that
+    # isn't quick, and it runs on every letter typed. Without one, the picked status is read
+    # through its index and the other statuses are only counted.
+    once = bool(q and q.strip()) or not status_filter
+    late = case((_late(), 1), else_=0).label("late")
     rows = (
         await db.execute(
-            base.with_only_columns(Ticket.assignee, Ticket.team_id, func.count()).group_by(
-                Ticket.assignee, Ticket.team_id
-            )
+            _base_query(project, None if once else status_filter, overdue, category, q)
+            .with_only_columns(Ticket.assignee, Ticket.team_id, Ticket.status, late, func.count())
+            .group_by(Ticket.assignee, Ticket.team_id, Ticket.status, late)
         )
     ).all()
-
-    async def in_folder(stmt: Any) -> Any:
-        return await _in_folder(
-            stmt, db, project, user, mine=mine, unassigned=unassigned, assignee=assignee, team=team
-        )
-
-    by_status = await in_folder(_base_query(project, None, overdue, category, q))
-    statuses = {
-        s: n
-        for s, n in (
-            await db.execute(
-                by_status.with_only_columns(Ticket.status, func.count()).group_by(Ticket.status)
-            )
-        ).all()
-    }
-    late = await in_folder(_base_query(project, status_filter, True, category, q))
-    team_ids = {t.id for t in await project_teams(db, project.id)}
     me = user.get("sub")
+    known = await project_teams(db, project.id)
+    team_ids = {t.id for t in known}
+    my_teams = {t.id for t in known if me in (t.members or [])}
+
+    def status_fits(value: str) -> bool:
+        if status_filter == "active":
+            return value in svc.ACTIVE
+        return status_filter not in svc.STATUSES or value == status_filter
+
+    def folder_fits(who: str | None, team_id: int | None) -> bool:
+        """As _in_folder."""
+        if (mine and who != me) or (unassigned and who is not None):
+            return False
+        if assignee and who != assignee:
+            return False
+        if team is None:
+            return True
+        if team == "none":
+            return team_id not in team_ids
+        return team_id in (my_teams if team == "mine" else {int(team)})
+
+    counts = {"all": 0, "mine": 0, "unassigned": 0, "none": 0, "overdue": 0}
     teams: dict[str, int] = {}
-    none = 0
-    for _assignee, team_id, n in rows:
+    statuses: dict[str, int] = {}
+    for who, team_id, state, is_late, n in rows:
+        if once and folder_fits(who, team_id):
+            statuses[state] = statuses.get(state, 0) + n
+        if not status_fits(state):
+            continue
+        counts["all"] += n
+        counts["mine"] += n if who == me else 0
+        counts["unassigned"] += n if who is None else 0
         if team_id in team_ids:
             teams[str(team_id)] = teams.get(str(team_id), 0) + n
         else:
-            none += n
-    return {
-        "all": sum(n for _, _, n in rows),
-        "mine": sum(n for a, _, n in rows if a == me),
-        "unassigned": sum(n for a, _, n in rows if a is None),
-        "teams": teams,
-        "none": none,
-        "statuses": statuses,
-        "overdue": await db.scalar(late.with_only_columns(func.count())) or 0,
-    }
+            counts["none"] += n
+        if is_late and folder_fits(who, team_id):
+            counts["overdue"] += n
+    if not once:
+        others = await _in_folder(
+            _base_query(project, None, overdue, category, None), db, project, user,
+            mine=mine, unassigned=unassigned, assignee=assignee, team=team,
+        )
+        found = await db.execute(
+            others.with_only_columns(Ticket.status, func.count()).group_by(Ticket.status)
+        )
+        statuses = {state: n for state, n in found.all()}
+    return {**counts, "teams": teams, "statuses": statuses}
 
 
 @router.get("/teams/{team_id}/summary")
@@ -569,7 +599,9 @@ async def update_tickets(
         new_category = body.category is not None and body.category != ticket.category
         if body.status is not None and body.status != previous:
             try:
-                await svc.set_status(db, ticket, body.status, actor, at)
+                before = await svc.set_status(db, ticket, body.status, actor, at)
+            except svc.TicketGone:
+                continue
             except svc.TicketExists as exc:
                 skipped.append(
                     {
@@ -579,21 +611,25 @@ async def update_tickets(
                     }
                 )
                 continue
-            status_changes.append((ticket.id, previous))
+            if before is not None:  # else a teammate did it a moment ago, and told them
+                status_changes.append((ticket.id, before))
         elif not (new_person or new_team or new_category):
             continue
         if new_person or new_team or new_category:
-            await svc.update_fields(
-                db,
-                ticket,
-                actor,
-                at,
-                assignee=assignee,
-                assignee_set=new_person,
-                category=body.category,
-                team_id=body.team_id,
-                team_set=new_team,
-            )
+            try:
+                await svc.update_fields(
+                    db,
+                    ticket,
+                    actor,
+                    at,
+                    assignee=assignee,
+                    assignee_set=new_person,
+                    category=body.category,
+                    team_id=body.team_id,
+                    team_set=new_team,
+                )
+            except svc.TicketGone:
+                continue
         updated += 1
         if new_person:
             assigned.append(ticket)
@@ -716,16 +752,10 @@ async def update_ticket(
                 f"{user.get('sub')} assigned you ticket #TKT-{ticket.id}",
                 ticket.subject,
             )
-    if body.fields:
-        try:
-            ticket.fields = cf.set_values(
-                ticket.fields, cf.definitions(project.custom_fields, "ticket"), body.fields
-            )
-        except cf.FieldError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-        await db.commit()
+    if body.status is not None and body.status not in svc.STATUSES:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown status")
     try:
-        if assignee_set or team_set or body.category is not None:
+        if assignee_set or team_set or body.category is not None or body.fields:
             await svc.update_fields(
                 db,
                 ticket,
@@ -736,6 +766,8 @@ async def update_ticket(
                 category=body.category,
                 team_id=body.team_id,
                 team_set=team_set,
+                values=body.fields,
+                definitions=cf.definitions(project.custom_fields, "ticket"),
             )
         if team_changed and body.team_id is not None:
             await svc.notify_ticket_team(
@@ -747,10 +779,12 @@ async def update_ticket(
                 skip=str(user.get("sub")),
             )
         if body.status is not None:
-            previous = ticket.status
-            await svc.set_status(db, ticket, body.status, actor, at)
+            before = await svc.set_status(db, ticket, body.status, actor, at)
             # Tell the customer in the chat (resolved + rating, or reopened).
-            await notify_status(db, project, ticket, previous, at)
+            if before is not None:
+                await notify_status(db, project, ticket, before, at)
+    except svc.TicketGone as exc:
+        raise _gone() from exc
     except svc.TicketExists as exc:
         raise _exists(exc) from exc
     except ValueError as exc:
@@ -770,5 +804,8 @@ async def add_note(
     text = body.text.strip()
     if not text:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Note is empty")
-    await svc.add_note(db, ticket, _actor(user), text, svc.now_ms())
+    try:
+        await svc.add_note(db, ticket, _actor(user), text, svc.now_ms())
+    except svc.TicketGone as exc:
+        raise _gone() from exc
     return {"status": "ok"}

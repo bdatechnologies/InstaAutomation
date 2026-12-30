@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Bot, Calendar, ChevronDown, ChevronLeft, ChevronRight, Download, Loader2, Mail, Pencil, Search, Tag, Ticket, Users, X } from 'lucide-react';
-import { downloadFile, TZ_OFFSET_MIN } from '../api';
+import { api, downloadFile, TZ_OFFSET_MIN } from '../api';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ContactTagBar, type TagCount } from './ContactTagBar';
 import { DarkSelect } from './DarkSelect';
@@ -71,31 +71,29 @@ function formatContactDate(iso: string): string {
   return d.getFullYear() === now.getFullYear() ? base : `${base} ${d.getFullYear()}`;
 }
 
-function matchesDateFilter(iso: string, f: DateFilterState): boolean {
-  if (f.mode === 'all') return true;
-  const d = parseDate(iso);
-  if (!d) return false;
+/** When the period begins, and when it is over, in this person's own time zone. */
+function dateRange(f: DateFilterState): [number, number] | null {
   const now = new Date();
-  if (f.mode === 'today') {
-    return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  const [y, m, d] = [now.getFullYear(), now.getMonth(), now.getDate()];
+  const span = (from: Date, to: Date): [number, number] => [from.getTime(), to.getTime()];
+  switch (f.mode) {
+    case 'all':
+      return null;
+    case 'today':
+      return span(new Date(y, m, d), new Date(y, m, d + 1));
+    case 'last7':
+      return span(new Date(y, m, d - 6), new Date(y, m, d + 1));
+    case 'this_month':
+      return span(new Date(y, m, 1), new Date(y, m + 1, 1));
+    case 'this_year':
+      return span(new Date(y, 0, 1), new Date(y + 1, 0, 1));
+    case 'day':
+      return span(new Date(f.year, f.month, f.day), new Date(f.year, f.month, f.day + 1));
+    case 'month':
+      return span(new Date(f.year, f.month, 1), new Date(f.year, f.month + 1, 1));
+    case 'year':
+      return span(new Date(f.year, 0, 1), new Date(f.year + 1, 0, 1));
   }
-  if (f.mode === 'last7') {
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6).getTime();
-    return d.getTime() >= start && d.getTime() <= now.getTime() + 86_400_000;
-  }
-  if (f.mode === 'this_month') {
-    return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth();
-  }
-  if (f.mode === 'this_year') {
-    return d.getFullYear() === now.getFullYear();
-  }
-  if (f.mode === 'day') {
-    return d.getFullYear() === f.year && d.getMonth() === f.month && d.getDate() === f.day;
-  }
-  if (f.mode === 'month') {
-    return d.getFullYear() === f.year && d.getMonth() === f.month;
-  }
-  return d.getFullYear() === f.year;
 }
 
 function dateFilterLabel(f: DateFilterState): string {
@@ -146,6 +144,8 @@ function initials(name: string): string {
   return ((words[0]?.[0] ?? '?') + (words[1]?.[0] ?? '')).toUpperCase();
 }
 
+/** The server lists at most this many (MAX_LISTED in analytics.py). */
+const MOST_LISTED = 5000;
 const DELETE_BATCH = 50; // the server's limit per request
 const TAG_BATCH = 500; // the same, for tags
 const NOTE_MS = 6000;
@@ -289,6 +289,16 @@ const CHANNEL_LOOK: Record<ChannelId, Pick<SideRow<ChannelId>, 'icon' | 'tint'>>
   telegram: { icon: TelegramGlyph, tint: 'bg-sky-500/15 text-sky-300' },
 };
 
+/** The whole project's numbers, when it has more contacts than the page lists. */
+interface Overview {
+  channels: Partial<Record<ChannelId, number>>;
+  /** Channels anyone came from. */
+  used: ChannelId[];
+  tags: TagCount[];
+  /** When the first contact was added. */
+  first_at: string | null;
+}
+
 const SEARCH_HINTS = ['Names', 'Email addresses', 'Usernames'];
 
 const contactId = (c: ContactItem) => c.subscriber_id;
@@ -307,6 +317,11 @@ export function ContactsPage({
   onDeleted,
   onTagged,
   onTagRenamed,
+  narrow,
+  onNarrow,
+  fresh,
+  failed,
+  onRetry,
 }: {
   projectId: number | null;
   onDeleted: (subscriberIds: string[]) => void;
@@ -320,6 +335,14 @@ export function ContactsPage({
   search: string;
   onSearch: (q: string) => void;
   onOpen: (subscriberId: string) => void;
+  /** The filters the list was asked for with ('' for a list that is all here). */
+  narrow: string;
+  onNarrow: (params: string) => void;
+  /** `contacts` is what the search and filters ask for now, not still what they did before. */
+  fresh: boolean;
+  /** The list couldn't be loaded. */
+  failed: boolean;
+  onRetry: () => void;
 }) {
   const now = useMemo(() => new Date(), []);
   const [was] = useState(() => (isComingBack() && left?.projectId === projectId ? left : null));
@@ -337,6 +360,34 @@ export function ContactsPage({
   const [pickerTab, setPickerTab] = useState<PickerTab>('day');
   const [viewYear, setViewYear] = useState(now.getFullYear());
   const [viewMonth, setViewMonth] = useState(now.getMonth());
+  const period = useMemo(() => dateRange(dateFilter), [dateFilter]);
+  // More contacts than fit in the list: then the server filters and counts, or someone from three
+  // years ago would seem not to be there at all.
+  const [big, setBig] = useState(() => narrow !== '' || contacts.length >= MOST_LISTED);
+  useEffect(() => {
+    if (contacts.length >= MOST_LISTED) setBig(true);
+  }, [contacts]);
+  const [overview, setOverview] = useState<Overview | null>(null);
+  const within = new URLSearchParams({
+    ...(tag && { tag }),
+    ...(period && { from_ms: String(period[0]), to_ms: String(period[1]) }),
+  }).toString();
+  const wanted = big ? [channel !== 'all' && `channel=${channel}`, within].filter(Boolean).join('&') : '';
+  useEffect(() => onNarrow(wanted), [wanted]);
+  useEffect(() => {
+    if (!big) return;
+    let live = true;
+    const timer = window.setTimeout(() => {
+      api(`/api/contacts/overview?q=${encodeURIComponent(search)}&${within}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: Overview | null) => live && d && setOverview(d))
+        .catch(() => undefined);
+    }, 250);
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [big, search, within, contacts]);
   const dateRef = useRef<HTMLDivElement | null>(null);
   const [selecting, setSelecting] = useState(false);
   useStillRows(selecting);
@@ -398,8 +449,10 @@ export function ContactsPage({
       const d = parseDate(c.created_at);
       if (d) yrs.add(d.getFullYear());
     }
+    const first = overview?.first_at ? parseDate(overview.first_at) : null;
+    if (first) for (let y = first.getFullYear(); y < now.getFullYear(); y++) yrs.add(y);
     return Array.from(yrs).sort((a, b) => b - a);
-  }, [contacts, now]);
+  }, [contacts, now, overview]);
 
   const daysInViewMonth = useMemo(() => {
     const firstDay = new Date(viewYear, viewMonth, 1).getDay();
@@ -411,19 +464,23 @@ export function ContactsPage({
 
   const exportCsv = async () => {
     setExporting(true);
-    const params = new URLSearchParams({ q: search, channel, tag, tz_offset_min: String(TZ_OFFSET_MIN) });
-    const error = await downloadFile(`/api/exports/contacts.csv?${params}`);
+    const params = new URLSearchParams({ q: search, channel, tz_offset_min: String(TZ_OFFSET_MIN) });
+    const error = await downloadFile(`/api/exports/contacts.csv?${params}&${within}`);
+    if (!mounted.current) return;
     setExporting(false);
-    if (error) window.alert(error);
+    if (error) setNote({ text: error });
   };
   const dateMatched = useMemo(
     () =>
-      dateFilter.mode === 'all'
+      period === null
         ? contacts // latest message first
         : contacts
-            .filter((c) => matchesDateFilter(c.created_at, dateFilter))
+            .filter((c) => {
+              const at = Date.parse(c.created_at);
+              return at >= period[0] && at < period[1];
+            })
             .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)),
-    [contacts, dateFilter],
+    [contacts, period],
   );
   // The channels count what the tag leaves.
   const tagMatched = useMemo(
@@ -438,7 +495,11 @@ export function ContactsPage({
     whatsapp: 0,
     telegram: 0,
   };
-  for (const c of tagMatched) counts[channelOf(c)] += 1;
+  const known = big ? overview : null;
+  if (known) {
+    Object.assign(counts, known.channels);
+    counts.all = Object.values(known.channels).reduce((a, b) => a + b, 0);
+  } else for (const c of tagMatched) counts[channelOf(c)] += 1;
   const shown = useMemo(
     () => (channel === 'all' ? tagMatched : tagMatched.filter((c) => channelOf(c) === channel)),
     [tagMatched, channel],
@@ -452,10 +513,10 @@ export function ContactsPage({
       const known = new Set(everyTag.current.map((t) => t.tag));
       everyTag.current = [...everyTag.current, ...now.filter((t) => !known.has(t.tag))];
     }
-    return everyTag.current;
-  }, [contacts, search]);
+    return known?.tags ?? everyTag.current;
+  }, [contacts, search, known]);
   const tagRows = tag && !allTags.some((t) => t.tag === tag) ? [{ tag, count: 0 }, ...allTags] : allTags;
-  const usedChannels = useMemo(() => new Set(contacts.map(channelOf)), [contacts]);
+  const usedChannels = useMemo(() => new Set(known?.used ?? contacts.map(channelOf)), [contacts, known]);
   // All of them, so the scroll bar knows how long the list is from the start: rows added on the way
   // down made it shrink and jump. Only those near the screen are really drawn (ListBlocks).
   const list = JSON.stringify([projectId, channel, tag, dateFilter, search]);
@@ -636,7 +697,7 @@ export function ContactsPage({
           type="button"
           onClick={() => void exportCsv()}
           disabled={exporting}
-          title="Download the contacts shown (search, channel and tag apply) as a CSV file for Excel"
+          title="Download everyone the search and filters find as a CSV file for Excel"
           className="apple-press inline-flex items-center gap-1.5 h-9 md:px-3.5 max-md:w-[34px] max-md:h-[34px] max-md:justify-center rounded-full text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-zinc-200 hover:text-white disabled:opacity-50 shrink-0"
         >
           {exporting ? <Loader2 className="w-3.5 h-3.5 max-md:w-4 max-md:h-4 animate-spin" /> : <Download className="w-3.5 h-3.5 max-md:w-4 max-md:h-4" />}
@@ -1021,7 +1082,14 @@ export function ContactsPage({
         data-zoom-scroll
         className="pick-down contact-list flex-1 min-w-0 min-h-0 overflow-y-auto overscroll-contain no-scrollbar relative bg-white/[0.04] border border-white/[0.03] rounded-[22px]"
       >
-      {loading ? (
+      {failed && !fresh ? (
+        <EmptyState
+          icon={Users}
+          title="Couldn’t load your contacts"
+          text="Check your connection and try again."
+          action={{ label: 'Try again', onClick: onRetry }}
+        />
+      ) : loading || (!fresh && shown.length === 0) ? (
         <BoneRows count={8} boxed={false} label="Loading contacts" />
       ) : shown.length === 0 ? (
         <EmptyState
@@ -1061,9 +1129,10 @@ export function ContactsPage({
           />
         </div>
       )}
-      {contacts.length >= 5000 && (
+      {known && fresh && shown.length > 0 && counts[channel] > shown.length && (
         <p className="px-4 py-3 text-xs text-zinc-500 text-center">
-          Showing the latest 5,000 contacts. Use search or Export for older ones.
+          These are the {shown.length.toLocaleString()} most recent of {counts[channel].toLocaleString()}. Search and filters look
+          through everyone.
         </p>
       )}
       <OverlayScrollbar keep="contacts" topInset={16} bottomInset={selecting ? 64 : 16} />

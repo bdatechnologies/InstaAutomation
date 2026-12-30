@@ -375,6 +375,7 @@ export function TicketsPage({
   const wantFor = useRef<string | null>(null);
   const [hasMore, setHasMore] = useState((was?.tickets?.length ?? 0) >= PAGE);
   const [moreFailed, setMoreFailed] = useState(false);
+  const [failed, setFailed] = useState(false);
   const filters = (() => {
     const params = new URLSearchParams();
     if (filter) params.set('status', filter);
@@ -400,7 +401,7 @@ export function TicketsPage({
         api(`/api/tickets?${filters}&limit=${limit}`),
         api(`/api/tickets/counts?${filters}`),
       ]);
-      if (!res.ok) return;
+      if (!res.ok) throw new Error('tickets');
       const data: Ticket[] = await res.json();
       const countData = countRes.ok ? await countRes.json() : null;
       if (seq !== loadSeq.current) return;
@@ -409,6 +410,9 @@ export function TicketsPage({
       setMoreFailed(false);
       setLoadedFor(filters);
       setCounts(countData);
+      setFailed(false);
+    } catch {
+      if (seq === loadSeq.current) setFailed(true);
     } finally {
       if (seq === loadSeq.current) loading.current = false;
     }
@@ -974,7 +978,14 @@ export function TicketsPage({
             </div>
           ) : (
             <>
-              {tickets === null ? (
+              {failed && (tickets === null || (loadedFor && loadedFor !== filters)) ? (
+                <EmptyState
+                  icon={TicketIcon}
+                  title="Couldn’t load the tickets"
+                  text="Check your connection and try again."
+                  action={{ label: 'Try again', onClick: () => void load() }}
+                />
+              ) : tickets === null ? (
                 <BoneRows count={8} lead="none" boxed={false} label="Loading tickets" />
               ) : tickets.length === 0 ? (
                 <EmptyState

@@ -8,6 +8,13 @@ def storable(text: str) -> str:
     return text.replace("\x00", "").encode("utf-8", "ignore").decode("utf-8")
 
 
+def contains(text: str) -> str:
+    """A LIKE pattern for "has this in it", where % and _ in the text mean themselves.
+    Use it with escape="\\"."""
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 def storable_json(value: Any) -> Any:
     """The same for every text inside a piece of JSON."""
     if isinstance(value, str):

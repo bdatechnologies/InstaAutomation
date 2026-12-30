@@ -42,6 +42,7 @@ from app.core.live import tell_after_commit
 from app.core.realtime import relay_channel
 from app.core.redis import get_redis, inbox_project_channel, publish_inbox_event
 from app.core.security import verify_session_token
+from app.core.text import contains
 from app.models.help import HelpArticle
 from app.models.inbox_read import InboxRead, TicketLink
 from app.models.inbox_team import InboxTeam
@@ -71,6 +72,7 @@ from app.services.conversations import (
     STATUSES,
     apply_status,
     delete_conversation,
+    give_tag,
     lock_lead,
     publish_status,
     reopen_on_message,
@@ -760,8 +762,7 @@ async def search_conversations(
     query = q.strip()[:100]
     if len(query) < 2:
         return []
-    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    pattern = f"%{escaped}%"
+    pattern = contains(query)
     hits: dict[str, dict[str, Any]] = {}
 
     def keep(sid: str, kind: str, snippet: str, at_ms: int | None) -> None:
@@ -1387,15 +1388,6 @@ async def merge_chats(
     if other.conversation_status != "closed":
         apply_status(other, "closed", now_ms)
     other.needs_human = False
-    have = set(
-        (
-            await db.scalars(
-                select(LeadTag.tag).where(
-                    LeadTag.project_id == project.id, LeadTag.subscriber_id == subscriber_id
-                )
-            )
-        ).all()
-    )
     for tag in (
         await db.scalars(
             select(LeadTag.tag).where(
@@ -1403,9 +1395,7 @@ async def merge_chats(
             )
         )
     ).all():
-        if tag not in have:
-            db.add(LeadTag(project_id=project.id, subscriber_id=subscriber_id, tag=tag))
-            have.add(tag)
+        await give_tag(db, project.id, subscriber_id, tag)
     linked = set(
         (
             await db.scalars(
@@ -2207,15 +2197,8 @@ async def add_tag(
     """Assign a tag to a contact."""
     await _get_lead(db, project, subscriber_id)
     tag = body.tag.strip()
-    existing = await db.scalar(
-        select(LeadTag).where(
-            LeadTag.project_id == project.id,
-            LeadTag.subscriber_id == subscriber_id,
-            LeadTag.tag == tag,
-        )
-    )
-    if existing is None and tag:
-        db.add(LeadTag(project_id=project.id, subscriber_id=subscriber_id, tag=tag))
+    if tag:
+        await give_tag(db, project.id, subscriber_id, tag)
         await db.commit()
     return {"status": "ok"}
 

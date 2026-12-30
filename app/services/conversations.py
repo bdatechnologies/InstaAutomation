@@ -7,7 +7,8 @@ the contact reopens it, and a snooze ends on its own when its time is up.
 from typing import Any
 
 from sqlalchemy import delete, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.redis import publish_inbox_event
@@ -40,6 +41,10 @@ def apply_status(lead: Lead, status: str, now_ms: int, snoozed_until: int | None
             }
 
 
+class ContactGone(Exception):
+    """Someone deleted the contact a moment ago."""
+
+
 async def lock_lead(db: AsyncSession, lead: Lead) -> None:
     """Reload the contact and lock its row until the next commit.
 
@@ -49,7 +54,16 @@ async def lock_lead(db: AsyncSession, lead: Lead) -> None:
     nothing the caller already set is lost. (SQLite, used in tests, ignores the lock.)
     """
     await db.flush()
-    await db.refresh(lead, with_for_update=True)
+    try:
+        await db.refresh(lead, with_for_update=True)
+    except InvalidRequestError as exc:
+        raise ContactGone from exc
+
+
+async def give_tag(db: AsyncSession, project_id: int, subscriber_id: str, tag: str) -> None:
+    """Tag a contact (the caller commits). Two people adding the same tag at once is fine."""
+    row = {"project_id": project_id, "subscriber_id": subscriber_id, "tag": tag}
+    await db.execute(pg_insert(LeadTag).values(row).on_conflict_do_nothing())
 
 
 async def add_contact(db: AsyncSession, lead: Lead) -> tuple[Lead, bool]:

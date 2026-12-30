@@ -1,15 +1,16 @@
 """Downloads: contacts and chats as CSV (open in Excel), and one chat's transcript as text."""
 
+import asyncio
 import csv
 import io
 import time
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
-from sqlalchemy import desc, or_, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_inbox_project, get_project
@@ -22,11 +23,10 @@ from app.services import custom_fields as cf
 from app.services.audit import audited
 from app.services.chat_access import lead_visible
 from app.services.chat_rounds import period_start_ms
-from app.services.tickets import lead_phone
+from app.services.contact_list import Channel, Moment, matching
 
 router = APIRouter(prefix="/api/exports", tags=["exports"])
 
-MAX_CONTACTS = 50_000
 MAX_REPORT_MESSAGES = 200_000
 MAX_TRANSCRIPT_MESSAGES = 5_000
 WHO = {"lead": "Customer", "bot": "Bot", "agent": "Team"}
@@ -39,17 +39,21 @@ def _cell(value: Any) -> str:
     return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
 
 
+def _csv_file(text: str, filename: str) -> Response:
+    # The BOM makes Excel read names in Hindi, Bengali, emoji etc. correctly.
+    return Response(
+        content="﻿" + text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 def _csv(header: list[str], rows: list[list[Any]], filename: str) -> Response:
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(header)
     writer.writerows([[_cell(v) for v in row] for row in rows])
-    # The BOM makes Excel read names in Hindi, Bengali, emoji etc. correctly.
-    return Response(
-        content="﻿" + out.getvalue(),
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-    )
+    return _csv_file(out.getvalue(), filename)
 
 
 def _ts_ms(dt: datetime) -> int:
@@ -102,56 +106,72 @@ def _rating(lead: Lead) -> tuple[Any, Any]:
 )
 async def export_contacts(
     q: str = "",
-    channel: Literal["all", "web", "instagram", "email", "whatsapp", "telegram"] = "all",
+    channel: Channel = "all",
     tag: str = "",
+    from_ms: Moment = None,
+    to_ms: Moment = None,
     tz_offset_min: int = Query(default=330, ge=-720, le=840),
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> Response:
-    """Every contact matching the Contacts page's search, channel and tag."""
-    stmt = select(Lead).where(Lead.project_id == project.id)
-    if q.strip():
-        pattern = f"%{q.strip()}%"
-        stmt = stmt.where(
-            or_(
-                Lead.username.ilike(pattern),
-                Lead.first_name.ilike(pattern),
-                Lead.email.ilike(pattern),
-            )
+    """Every contact matching the Contacts page's search, channel, tag and period."""
+    split = "\x1f"  # tags may have commas
+    tags = (
+        select(func.aggregate_strings(LeadTag.tag, split))
+        .where(
+            LeadTag.project_id == Lead.project_id, LeadTag.subscriber_id == Lead.subscriber_id
         )
-    if channel == "web":  # anything unknown counts as a website chat, as on the page
-        stmt = stmt.where(Lead.channel.not_in(["instagram", "email", "whatsapp", "telegram"]))
-    elif channel != "all":
-        stmt = stmt.where(Lead.channel == channel)
-    if tag:
-        stmt = stmt.where(
-            Lead.subscriber_id.in_(
-                select(LeadTag.subscriber_id).where(
-                    LeadTag.project_id == project.id, LeadTag.tag == tag
-                )
-            )
+        .correlate(Lead)
+        .scalar_subquery()
+    )
+    found = await db.stream(
+        select(
+            Lead.first_name,
+            Lead.username,
+            Lead.email,
+            Lead.metadata_json["phone"].as_string().label("phone"),
+            Lead.channel,
+            Lead.status,
+            Lead.conversation_status,
+            Lead.created_at,
+            Lead.last_inbound_at,
+            tags.label("tags"),
         )
-    leads = (await db.scalars(stmt.order_by(desc(Lead.created_at)).limit(MAX_CONTACTS))).all()
-    tags = await _tags(db, project.id)
-    rows = [
-        [
-            lead.first_name or "",
-            lead.username or "",
-            lead.email or "",
-            lead_phone(lead) or "",
-            CHANNEL.get(lead.channel, lead.channel),
-            ", ".join(sorted(tags.get(lead.subscriber_id, []))),
-            "Blocked" if lead.status == "blocked" else lead.conversation_status.title(),
-            _local(_ts_ms(lead.created_at), tz_offset_min),
-            _local(lead.last_inbound_at, tz_offset_min),
-        ]
-        for lead in leads
-    ]
-    header = [
+        .where(*matching(project.id, q, channel, tag, from_ms, to_ms))
+        .order_by(desc(Lead.created_at))
+        .execution_options(yield_per=1000)
+    )
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow([
         "Name", "Username", "Email", "Phone", "Channel", "Tags", "Chat status",
         "First seen", "Last message",
-    ]
-    return _csv(header, rows, f"{_slug(project)}-contacts.csv")
+    ])
+
+    def write(people: Any) -> None:
+        writer.writerows(
+            [
+                _cell(value)
+                for value in (
+                    p.first_name,
+                    p.username,
+                    p.email,
+                    p.phone,
+                    CHANNEL.get(p.channel, p.channel),
+                    ", ".join(sorted((p.tags or "").split(split))),
+                    "Blocked" if p.status == "blocked" else p.conversation_status.title(),
+                    _local(_ts_ms(p.created_at), tz_offset_min),
+                    _local(p.last_inbound_at, tz_offset_min),
+                )
+            ]
+            for p in people
+        )
+
+    # A bit at a time and beside the server's other work: a big download must not hold up
+    # everyone else's chats.
+    async for people in found.partitions():
+        await asyncio.to_thread(write, people)
+    return _csv_file(out.getvalue(), f"{_slug(project)}-contacts.csv")
 
 
 @router.get(

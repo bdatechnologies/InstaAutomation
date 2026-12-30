@@ -29,6 +29,7 @@ from app.models.banner import BannerSignup, WebsiteBanner
 from app.models.project import Project
 from app.services import banners as svc
 from app.services.audit import audited
+from app.services.project_lock import lock_project
 
 router = APIRouter(tags=["banners"])
 
@@ -126,6 +127,7 @@ async def list_banners(
 async def create_banner(
     body: BannerIn, db: AsyncSession = Depends(get_db), project: Project = Depends(get_project)
 ) -> dict[str, Any]:
+    await lock_project(db, project)  # one at a time, so the limit holds
     count = await db.scalar(
         select(func.count()).select_from(WebsiteBanner).where(
             WebsiteBanner.project_id == project.id

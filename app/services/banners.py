@@ -7,8 +7,8 @@ it is sent (colours are real hex colours, links are http(s), lists are short).
 import re
 from typing import Any
 
-from app.api.routes.projects import clean_path_rules
 from app.models.banner import WebsiteBanner
+from app.services.chat_settings import clean_path_rules
 
 MAX_BANNERS = 20
 

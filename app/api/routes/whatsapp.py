@@ -18,6 +18,7 @@ from app.models.project import Project
 from app.services import whatsapp as wa
 from app.services.audit import audited
 from app.services.bot.respond import person_owes_reply
+from app.services.project_lock import lock_project
 
 router = APIRouter(tags=["whatsapp"])
 
@@ -138,6 +139,7 @@ async def update_whatsapp_settings(
     project: Project = Depends(get_project),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    await lock_project(db, project)  # the WhatsApp service may be reporting right now
     s = wa.wa_settings(project)
     if body.bot_enabled is not None:
         s["bot_enabled"] = body.bot_enabled
@@ -174,6 +176,7 @@ async def change_daily_limit(
     """Move the warm-up forward or back, or go above the usual maximum once it is finished.
 
     Sending more than now needs `accept_risk`; lowering never does."""
+    await lock_project(db, project)  # the WhatsApp service may be reporting right now
     now_ms = int(time.time() * 1000)
     before = await wa.daily_limit(db, project, now_ms)
     old = wa.wa_settings(project)

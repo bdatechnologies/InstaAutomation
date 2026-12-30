@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronUp, Hash, List, Loader2, Pencil, Plus, ToggleLeft, Trash2, Type, X } from 'lucide-react';
-import { api, jsonBody } from '../api';
+import { jsonBody, problemText, tryApi as api } from '../api';
 import { useRevealScroll } from './revealScroll';
 import { DarkSelect } from './DarkSelect';
 
@@ -193,13 +193,14 @@ export function CustomFieldsCard() {
     void (async () => {
       const res = await api('/api/custom-fields');
       setFields(res.ok ? (await res.json()).fields ?? [] : []);
+      if (!res.ok) setError(await problemText(res));
     })();
   }, []);
 
   const save = async (next: CustomField[]): Promise<boolean> => {
     setSaving(true);
     setError(null);
-    const res = await api('/api/custom-fields', { method: 'PUT', ...jsonBody({ fields: next }) });
+    const res = await api('/api/custom-fields', { method: 'PUT', ...jsonBody({ fields: next, seen: fields ?? [] }) });
     setSaving(false);
     if (!res.ok) {
       const data = await res.json().catch(() => null);

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Loader2, Pencil, Plus, Trash2, UserPlus, UsersRound, X } from 'lucide-react';
-import { api, jsonBody } from '../api';
+import { jsonBody, tryApi as api } from '../api';
 import { useRevealScroll } from './revealScroll';
 import { DarkSelect } from './DarkSelect';
 import { TeamIcon, TeamLookPicker } from './teamIcons';

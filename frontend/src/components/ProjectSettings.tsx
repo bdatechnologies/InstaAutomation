@@ -56,7 +56,8 @@ import OverlayScrollbar from './OverlayScrollbar';
 import { SideList, type SideRow } from './SideList';
 import { SWIPE_ROW, useShowActive } from './swipeRow';
 import {
-  api,
+  problemText,
+  tryApi as api,
   jsonBody,
   type BubbleStyle,
   type ChatWallpaper,
@@ -194,25 +195,30 @@ export function ProjectSettings({
       .catch(() => setError('Could not load settings'));
   }, [projectId, role]);
 
+  // A teammate's new wording shows here too, unless this person is changing it right now.
+  const wording = useRef({ prompt: '', handoff: '' });
+  useEffect(() => {
+    if (!stored) return;
+    const [was, now] = [wording.current, { prompt: stored.ai_system_prompt ?? '', handoff: stored.handoff_message ?? '' }];
+    wording.current = now;
+    setAiSystemPrompt((cur) => (cur === was.prompt ? now.prompt : cur));
+    setHandoffMessage((cur) => (cur === was.handoff ? now.handoff : cur));
+  }, [stored]);
+
   const save = async (data: Record<string, unknown>, label: string) => {
     setError(null);
     const url = role === 'agent' ? `/api/projects/${projectId}/chat-editor` : `/api/projects/${projectId}`;
-    let res: Response;
-    try {
-      res = await api(url, { method: 'PATCH', ...jsonBody(data) });
-    } catch {
-      setError("Couldn't reach the server, so this wasn't saved. Try again.");
-      return false;
-    }
+    const res = await api(url, { method: 'PATCH', ...jsonBody(data) });
     if (!res.ok) {
-      setError((await res.json().catch(() => null))?.detail ?? 'Could not save');
+      setError(await problemText(res, 'Could not save'));
       return false;
     }
-    setProject(await res.json());
+    const now = (await res.json()) as ProjectDetail;
+    setProject(now);
     onProjectChanged();
     setSaved(label);
     setTimeout(() => setSaved(null), 2000);
-    return true;
+    return now;
   };
 
   if (!project) {
@@ -357,10 +363,7 @@ export function ProjectSettings({
                       onClick={() =>
                         void save(
                           {
-                            widget_settings: {
-                              ...project.widget_settings,
-                              team_chat_editor: !teamChatEditor,
-                            },
+                            widget_settings: { team_chat_editor: !teamChatEditor },
                           },
                           'team-access',
                         )
@@ -399,7 +402,7 @@ export function ProjectSettings({
             saved={saved}
             onPreviewChange={setPreview}
             nav={editorNav}
-            onUndo={() => setEditorKey((k) => k + 1)}
+            onReload={() => setEditorKey((k) => k + 1)}
             onOpenGeneral={role === 'admin' ? () => onSectionChange?.('general') : undefined}
           />
         </section>
@@ -463,6 +466,7 @@ export function ProjectSettings({
                       id="bot-instructions"
                       aria-describedby="bot-instructions-help"
                       rows={4}
+                      maxLength={20000}
                       value={aiSystemPrompt}
                       onChange={(e) => setAiSystemPrompt(e.target.value)}
                       placeholder="You answer questions about our brand. Be warm, helpful, and brief."
@@ -478,6 +482,7 @@ export function ProjectSettings({
                       id="bot-handoff"
                       aria-describedby="bot-handoff-help"
                       rows={2}
+                      maxLength={4000}
                       value={handoffMessage}
                       onChange={(e) => setHandoffMessage(e.target.value)}
                       className={inputCls}
@@ -488,7 +493,10 @@ export function ProjectSettings({
                       disabled={!aiDirty}
                       onClick={() =>
                         save(
-                          { ai_system_prompt: aiSystemPrompt, handoff_message: handoffMessage },
+                          {
+                            ...(aiSystemPrompt !== project.ai_system_prompt && { ai_system_prompt: aiSystemPrompt }),
+                            ...(handoffMessage !== project.handoff_message && { handoff_message: handoffMessage }),
+                          },
                           'ai',
                         )
                       }
@@ -569,7 +577,7 @@ export function ProjectSettings({
                       <Switch
                         checked={bannersOn}
                         onChange={(v) =>
-                          void save({ widget_settings: { ...project.widget_settings, banners_enabled: v } }, 'banners')
+                          void save({ widget_settings: { banners_enabled: v } }, 'banners')
                         }
                         label="Use website banners"
                       />
@@ -609,7 +617,7 @@ export function ProjectSettings({
                       <Switch
                         checked={gravatarOn}
                         onChange={(v) =>
-                          void save({ widget_settings: { ...project.widget_settings, gravatar_photos: v } }, 'gravatar')
+                          void save({ widget_settings: { gravatar_photos: v } }, 'gravatar')
                         }
                         label="Use Gravatar photos"
                       />
@@ -1469,56 +1477,63 @@ const EDITOR_VIEW: Record<EditorPage, PreviewMode> = {
 /** A web address or a page of the same site ("/privacy"), as the server accepts it. */
 const PRIVACY_LINK = /^(https?:\/\/\S+|\/(?!\/)\S*)$/i;
 
+type EditorValues = Record<string, unknown>;
+/** Chat Editor changes that weren't saved when the page was left, for each project. */
+const unsavedEdits = new Map<number, { base: EditorValues; changed: EditorValues }>();
+
 function ChatEditorSettings({
   project,
   onSave,
   saved,
   onPreviewChange,
   nav,
-  onUndo,
+  onReload,
   onOpenGeneral,
 }: {
   nav: ReturnType<typeof useTopicPage<EditorPage>>;
-  onUndo: () => void;
+  onReload: () => void;
   onOpenGeneral?: () => void;
   project: ProjectDetail;
-  onSave: (data: Record<string, unknown>, label: string) => Promise<unknown>;
+  onSave: (data: Record<string, unknown>, label: string) => Promise<ProjectDetail | false>;
   saved: string | null;
   onPreviewChange: (values: PreviewValues) => void;
 }) {
   const ws = project.widget_settings;
-  const [title, setTitle] = useState(ws.title ?? '');
-  const [color, setColor] = useState(ws.color ?? '#111827');
-  const [headerStyle, setHeaderStyle] = useState<HeaderStyle>(ws.header_style ?? 'default');
-  const [headerColor, setHeaderColor] = useState(ws.header_color || '#071b3d');
-  const [headerColor2, setHeaderColor2] = useState(ws.header_color_2 || ws.color || '#0b5cff');
+  // Left the page with something unsaved? It is still here on coming back.
+  const [kept] = useState(() => unsavedEdits.get(project.id));
+  const start = { ...ws, ...kept?.changed };
+  const [title, setTitle] = useState(start.title ?? '');
+  const [color, setColor] = useState(start.color ?? '#111827');
+  const [headerStyle, setHeaderStyle] = useState<HeaderStyle>(start.header_style ?? 'default');
+  const [headerColor, setHeaderColor] = useState(start.header_color || '#071b3d');
+  const [headerColor2, setHeaderColor2] = useState(start.header_color_2 || start.color || '#0b5cff');
   const [headerGradientType, setHeaderGradientType] = useState<HeaderGradientType>(
-    ws.header_gradient_type ?? 'glow',
+    start.header_gradient_type ?? 'glow',
   );
   const [headerGradientAngle, setHeaderGradientAngle] = useState<number>(
-    ws.header_gradient_angle ?? 135,
+    start.header_gradient_angle ?? 135,
   );
   const [headerGradientHeight, setHeaderGradientHeight] = useState<number>(
-    ws.header_gradient_height ?? 80,
+    start.header_gradient_height ?? 80,
   );
   const [headerSolidHeight, setHeaderSolidHeight] = useState<number>(
-    ws.header_solid_height ?? 50,
+    start.header_solid_height ?? 50,
   );
-  const [greeting, setGreeting] = useState(ws.greeting ?? '');
-  const [avatarUrl, setAvatarUrl] = useState(ws.avatar_url ?? '');
-  const [theme, setTheme] = useState<WidgetTheme>(ws.theme ?? 'light');
-  const [position, setPosition] = useState<WidgetPosition>(ws.position ?? 'right');
-  const [sideOffset, setSideOffset] = useState<number>(ws.side_offset ?? 20);
-  const [bottomOffset, setBottomOffset] = useState<number>(ws.bottom_offset ?? 20);
-  const [launcherStyle, setLauncherStyle] = useState<LauncherStyle>(ws.launcher_style ?? 'circle');
-  const [launcherLabel, setLauncherLabel] = useState(ws.launcher_label ?? 'Chat with us');
-  const [launcherIcon, setLauncherIcon] = useState<LauncherIcon>(ws.launcher_icon ?? 'robot');
-  const [launcherLogoUrl, setLauncherLogoUrl] = useState(ws.launcher_logo_url ?? '');
-  const [inputPlaceholder, setInputPlaceholder] = useState(ws.input_placeholder ?? 'Ask a question…');
-  const [showAttachments, setShowAttachments] = useState<boolean>(ws.show_attachments ?? true);
-  const [showEmoji, setShowEmoji] = useState<boolean>(ws.show_emoji ?? true);
-  const [showVoice, setShowVoice] = useState<boolean>(ws.show_voice ?? true);
-  const [helpTab, setHelpTab] = useState<boolean>(Boolean(ws.help_tab));
+  const [greeting, setGreeting] = useState(start.greeting ?? '');
+  const [avatarUrl, setAvatarUrl] = useState(start.avatar_url ?? '');
+  const [theme, setTheme] = useState<WidgetTheme>(start.theme ?? 'light');
+  const [position, setPosition] = useState<WidgetPosition>(start.position ?? 'right');
+  const [sideOffset, setSideOffset] = useState<number>(start.side_offset ?? 20);
+  const [bottomOffset, setBottomOffset] = useState<number>(start.bottom_offset ?? 20);
+  const [launcherStyle, setLauncherStyle] = useState<LauncherStyle>(start.launcher_style ?? 'circle');
+  const [launcherLabel, setLauncherLabel] = useState(start.launcher_label ?? 'Chat with us');
+  const [launcherIcon, setLauncherIcon] = useState<LauncherIcon>(start.launcher_icon ?? 'robot');
+  const [launcherLogoUrl, setLauncherLogoUrl] = useState(start.launcher_logo_url ?? '');
+  const [inputPlaceholder, setInputPlaceholder] = useState(start.input_placeholder ?? 'Ask a question…');
+  const [showAttachments, setShowAttachments] = useState<boolean>(start.show_attachments ?? true);
+  const [showEmoji, setShowEmoji] = useState<boolean>(start.show_emoji ?? true);
+  const [showVoice, setShowVoice] = useState<boolean>(start.show_voice ?? true);
+  const [helpTab, setHelpTab] = useState<boolean>(Boolean(start.help_tab));
   const [publishedArticles, setPublishedArticles] = useState<number | null>(null);
   const [articleChoices, setArticleChoices] = useState<{ id: number; title: string }[]>([]);
   useEffect(() => {
@@ -1530,9 +1545,9 @@ function ChatEditorSettings({
       })
       .catch(() => setPublishedArticles(null));
   }, [project.id]);
-  const [suggestedIds, setSuggestedIds] = useState<number[]>(ws.suggested_articles?.article_ids ?? []);
+  const [suggestedIds, setSuggestedIds] = useState<number[]>(start.suggested_articles?.article_ids ?? []);
   const [suggestedRules, setSuggestedRules] = useState<{ page: string; article_ids: number[] }[]>(
-    ws.suggested_articles?.rules ?? [],
+    start.suggested_articles?.rules ?? [],
   );
   const suggestedPayload = {
     article_ids: suggestedIds.slice(0, 5),
@@ -1541,70 +1556,70 @@ function ChatEditorSettings({
       .filter((r) => r.page && r.article_ids.length),
   };
   const titleOf = (id: number) => articleChoices.find((a) => a.id === id)?.title;
-  const [soundEnabled, setSoundEnabled] = useState<boolean>(ws.sound_enabled ?? true);
-  const [springyMessages, setSpringyMessages] = useState<boolean>(ws.springy_messages ?? true);
-  const [emailAsk, setEmailAsk] = useState<boolean>(ws.email_ask ?? true);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(start.sound_enabled ?? true);
+  const [springyMessages, setSpringyMessages] = useState<boolean>(start.springy_messages ?? true);
+  const [emailAsk, setEmailAsk] = useState<boolean>(start.email_ask ?? true);
   const savedBackTime = ws.back_time ?? !ws.away_text; // as the server decides until it is saved
-  const [backTime, setBackTime] = useState<boolean>(savedBackTime);
-  const [endChat, setEndChat] = useState<boolean>(ws.end_chat ?? true);
-  const [botName, setBotName] = useState(ws.bot_name ?? '');
-  const [privacyUrl, setPrivacyUrl] = useState(ws.privacy_url ?? '');
-  const [privacyText, setPrivacyText] = useState(ws.privacy_text ?? '');
+  const [backTime, setBackTime] = useState<boolean>(start.back_time ?? savedBackTime);
+  const [endChat, setEndChat] = useState<boolean>(start.end_chat ?? true);
+  const [botName, setBotName] = useState(start.bot_name ?? '');
+  const [privacyUrl, setPrivacyUrl] = useState(start.privacy_url ?? '');
+  const [privacyText, setPrivacyText] = useState(start.privacy_text ?? '');
   const hours = project.ticket_settings;
-  const [proactiveEnabled, setProactiveEnabled] = useState<boolean>(Boolean(ws.proactive_enabled));
+  const [proactiveEnabled, setProactiveEnabled] = useState<boolean>(Boolean(start.proactive_enabled));
   const [proactiveMessage, setProactiveMessage] = useState(
-    ws.proactive_message ?? 'Need help? Ask us anything!',
+    start.proactive_message ?? 'Need help? Ask us anything!',
   );
   const [proactiveDelaySeconds, setProactiveDelaySeconds] = useState<number>(
-    ws.proactive_delay_seconds ?? 5,
+    start.proactive_delay_seconds ?? 5,
   );
   const [proactiveRules, setProactiveRules] = useState<ProactiveRule[]>(
-    Array.isArray(ws.proactive_rules) ? ws.proactive_rules : [],
+    Array.isArray(start.proactive_rules) ? start.proactive_rules : [],
   );
-  const [awayText, setAwayText] = useState(ws.away_text ?? '');
-  const [csatPrompt, setCsatPrompt] = useState(ws.csat_prompt ?? '');
-  const [homeHeadline, setHomeHeadline] = useState(ws.home_headline ?? 'Hi there 👋');
-  const [homeSubtitle, setHomeSubtitle] = useState(ws.home_subtitle ?? 'How can we help?');
-  const [homeHeadlineColor, setHomeHeadlineColor] = useState(ws.home_headline_color ?? '');
-  const [homeSubtitleColor, setHomeSubtitleColor] = useState(ws.home_subtitle_color ?? '');
+  const [awayText, setAwayText] = useState(start.away_text ?? '');
+  const [csatPrompt, setCsatPrompt] = useState(start.csat_prompt ?? '');
+  const [homeHeadline, setHomeHeadline] = useState(start.home_headline ?? 'Hi there 👋');
+  const [homeSubtitle, setHomeSubtitle] = useState(start.home_subtitle ?? 'How can we help?');
+  const [homeHeadlineColor, setHomeHeadlineColor] = useState(start.home_headline_color ?? '');
+  const [homeSubtitleColor, setHomeSubtitleColor] = useState(start.home_subtitle_color ?? '');
   const [homeLogoPosition, setHomeLogoPosition] = useState<HomeLogoPosition>(
-    ws.home_logo_position ?? 'left',
+    start.home_logo_position ?? 'left',
   );
-  const [headerAlign, setHeaderAlign] = useState<HeaderAlign>(ws.header_align ?? 'left');
-  const [headerUnderline, setHeaderUnderline] = useState<boolean>(Boolean(ws.header_underline));
-  const [headerUnderlineHome, setHeaderUnderlineHome] = useState<boolean>(Boolean(ws.header_underline_home));
+  const [headerAlign, setHeaderAlign] = useState<HeaderAlign>(start.header_align ?? 'left');
+  const [headerUnderline, setHeaderUnderline] = useState<boolean>(Boolean(start.header_underline));
+  const [headerUnderlineHome, setHeaderUnderlineHome] = useState<boolean>(Boolean(start.header_underline_home));
   const [layoutTab, setLayoutTab] = useState<'logo' | 'align' | 'underline'>('logo');
   const [starterPrompts, setStarterPrompts] = useState<string[]>(
-    Array.isArray(ws.starter_prompts) ? ws.starter_prompts.slice(0, 4) : [],
+    Array.isArray(start.starter_prompts) ? start.starter_prompts.slice(0, 4) : [],
   );
   const [homeLinks, setHomeLinks] = useState<HomeLink[]>(
-    Array.isArray(ws.home_links) ? ws.home_links : [],
+    Array.isArray(start.home_links) ? start.home_links : [],
   );
-  const [homeAsk, setHomeAsk] = useState<boolean>(Boolean(ws.home_ask));
-  const [homeStretch, setHomeStretch] = useState<boolean>(Boolean(ws.home_stretch));
-  const [homeCover, setHomeCover] = useState<HomeCover>(ws.home_cover ?? 'none');
-  const [homeCoverUrl, setHomeCoverUrl] = useState(ws.home_cover_url ?? '');
-  const [helpIcons, setHelpIcons] = useState<boolean>(Boolean(ws.help_icons));
+  const [homeAsk, setHomeAsk] = useState<boolean>(Boolean(start.home_ask));
+  const [homeStretch, setHomeStretch] = useState<boolean>(Boolean(start.home_stretch));
+  const [homeCover, setHomeCover] = useState<HomeCover>(start.home_cover ?? 'none');
+  const [homeCoverUrl, setHomeCoverUrl] = useState(start.home_cover_url ?? '');
+  const [helpIcons, setHelpIcons] = useState<boolean>(Boolean(start.help_icons));
   const [uploadingCover, setUploadingCover] = useState(false);
   const [coverError, setCoverError] = useState<string | null>(null);
   const coverInputRef = useRef<HTMLInputElement>(null);
-  const [responseTimeText, setResponseTimeText] = useState(ws.response_time_text ?? '');
-  const [chatWallpaper, setChatWallpaper] = useState<ChatWallpaper>(ws.chat_wallpaper ?? 'none');
-  const [bubbleStyle, setBubbleStyle] = useState<BubbleStyle>(ws.bubble_style ?? 'rounded');
-  const savedFont: FontFamily = ws.font_family && FONT_IDS.has(ws.font_family) ? ws.font_family : 'system';
-  const savedHeadingFont: FontFamily | '' = ws.heading_font && FONT_IDS.has(ws.heading_font) ? ws.heading_font : '';
-  const savedTextSize: TextSize = ws.text_size ?? 'medium';
+  const [responseTimeText, setResponseTimeText] = useState(start.response_time_text ?? '');
+  const [chatWallpaper, setChatWallpaper] = useState<ChatWallpaper>(start.chat_wallpaper ?? 'none');
+  const [bubbleStyle, setBubbleStyle] = useState<BubbleStyle>(start.bubble_style ?? 'rounded');
+  const savedFont: FontFamily = start.font_family && FONT_IDS.has(start.font_family) ? start.font_family : 'system';
+  const savedHeadingFont: FontFamily | '' = start.heading_font && FONT_IDS.has(start.heading_font) ? start.heading_font : '';
+  const savedTextSize: TextSize = start.text_size ?? 'medium';
   const [fontFamily, setFontFamily] = useState<FontFamily>(savedFont);
   const [headingFont, setHeadingFont] = useState<FontFamily | ''>(savedHeadingFont);
   const [textSize, setTextSize] = useState<TextSize>(savedTextSize);
-  const [visitorBubbleColor, setVisitorBubbleColor] = useState(ws.visitor_bubble_color ?? '');
-  const [botBubbleColor, setBotBubbleColor] = useState(ws.bot_bubble_color ?? '');
-  const [showPoweredBy, setShowPoweredBy] = useState(Boolean(ws.show_powered_by));
-  const [showOnMobile, setShowOnMobile] = useState(ws.show_on_mobile !== false);
-  const [hideOnPaths, setHideOnPaths] = useState(listToLines(ws.hide_on_paths));
-  const [showOnlyOnPaths, setShowOnlyOnPaths] = useState(listToLines(ws.show_only_on_paths));
-  const [poweredByText, setPoweredByText] = useState(ws.powered_by_text && ws.powered_by_text !== LEGACY_POWERED_BY ? ws.powered_by_text : 'Powered by HelpAssist');
-  const [poweredByUrl, setPoweredByUrl] = useState(ws.powered_by_url ?? '');
+  const [visitorBubbleColor, setVisitorBubbleColor] = useState(start.visitor_bubble_color ?? '');
+  const [botBubbleColor, setBotBubbleColor] = useState(start.bot_bubble_color ?? '');
+  const [showPoweredBy, setShowPoweredBy] = useState(Boolean(start.show_powered_by));
+  const [showOnMobile, setShowOnMobile] = useState(start.show_on_mobile !== false);
+  const [hideOnPaths, setHideOnPaths] = useState(listToLines(start.hide_on_paths));
+  const [showOnlyOnPaths, setShowOnlyOnPaths] = useState(listToLines(start.show_only_on_paths));
+  const [poweredByText, setPoweredByText] = useState(start.powered_by_text && start.powered_by_text !== LEGACY_POWERED_BY ? start.powered_by_text : 'Powered by HelpAssist');
+  const [poweredByUrl, setPoweredByUrl] = useState(start.powered_by_url ?? '');
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [avatarError, setAvatarError] = useState<string | null>(null);
   const avatarInputRef = useRef<HTMLInputElement>(null);
@@ -1775,80 +1790,107 @@ function ChatEditorSettings({
     onPreviewChange,
   ]);
 
-  const buildPayload = (overrides?: { avatar_url?: string; launcher_logo_url?: string; home_cover_url?: string }) => ({
-    widget_settings: {
-      ...project.widget_settings,
-      title: title.trim(),
-      color,
-      header_style: headerStyle,
-      header_color: headerStyle === 'default' ? '' : headerColor,
-      header_color_2: headerStyle === 'gradient' ? headerColor2 : '',
-      header_gradient_type: headerGradientType,
-      header_gradient_angle: Math.max(0, Math.min(360, Number.isFinite(headerGradientAngle) ? Math.round(headerGradientAngle) : 135)),
-      header_gradient_height: Math.max(10, Math.min(100, Number.isFinite(headerGradientHeight) ? Math.round(headerGradientHeight) : 80)),
-      header_solid_height: Math.max(10, Math.min(100, Number.isFinite(headerSolidHeight) ? Math.round(headerSolidHeight) : 50)),
-      greeting: greeting.trim(),
-      avatar_url: overrides?.avatar_url !== undefined ? overrides.avatar_url : avatarUrl.trim(),
-      theme,
-      position,
-      side_offset: clampOffset(sideOffset),
-      bottom_offset: clampOffset(bottomOffset),
-      launcher_style: launcherStyle,
-      launcher_label: launcherLabel.trim() || 'Chat with us',
-      launcher_icon: launcherIcon,
-      launcher_logo_url:
-        overrides?.launcher_logo_url !== undefined ? overrides.launcher_logo_url : launcherLogoUrl.trim(),
-      input_placeholder: inputPlaceholder.trim() || 'Ask a question…',
-      show_attachments: showAttachments,
-      show_emoji: showEmoji,
-      show_voice: showVoice,
-      help_tab: helpTab,
-      sound_enabled: soundEnabled,
-      springy_messages: springyMessages,
-      email_ask: emailAsk,
-      back_time: backTime,
-      end_chat: endChat,
-      bot_name: botName.trim(),
-      privacy_url: PRIVACY_LINK.test(privacyUrl.trim()) ? privacyUrl.trim() : '',
-      privacy_text: privacyText.trim(),
-      proactive_enabled: proactiveEnabled,
-      proactive_message: proactiveMessage.trim() || 'Need help? Ask us anything!',
-      proactive_delay_seconds: clampOffset(proactiveDelaySeconds),
-      proactive_rules: cleanProactiveRules(proactiveRules),
-      away_text: awayText.trim(),
-      csat_prompt: csatPrompt.trim(),
-      home_headline: homeHeadline.trim() || 'Hi there 👋',
-      home_subtitle: homeSubtitle.trim() || 'How can we help?',
-      home_headline_color: homeHeadlineColor.trim(),
-      home_subtitle_color: homeSubtitleColor.trim(),
-      home_logo_position: homeLogoPosition,
-      header_align: headerAlign,
-      header_underline: headerUnderline,
-      header_underline_home: headerUnderlineHome,
-      starter_prompts: starterPrompts.map((p) => p.trim()).filter(Boolean).slice(0, 4),
-      home_links: cleanHomeLinks(homeLinks),
-      home_ask: homeAsk,
-      home_stretch: homeStretch,
-      home_cover: homeCover,
-      home_cover_url: overrides?.home_cover_url ?? homeCoverUrl.trim(),
-      help_icons: helpIcons,
-      suggested_articles: suggestedPayload,
-      response_time_text: responseTimeText.trim(),
-      chat_wallpaper: chatWallpaper,
-      bubble_style: bubbleStyle,
-      font_family: fontFamily,
-      heading_font: headingFont,
-      text_size: textSize,
-      visitor_bubble_color: visitorBubbleColor.trim(),
-      bot_bubble_color: botBubbleColor.trim(),
-      show_powered_by: showPoweredBy,
-      show_on_mobile: showOnMobile,
-      hide_on_paths: linesToList(hideOnPaths),
-      show_only_on_paths: linesToList(showOnlyOnPaths),
-      powered_by_text: poweredByText.trim() || 'Powered by HelpAssist',
-      powered_by_url: poweredByUrl.trim(),
-    },
+  const everything = (overrides?: Partial<Record<'avatar_url' | 'launcher_logo_url' | 'home_cover_url', string>>): EditorValues => ({
+    title: title.trim(),
+    color,
+    header_style: headerStyle,
+    header_color: headerStyle === 'default' ? '' : headerColor,
+    header_color_2: headerStyle === 'gradient' ? headerColor2 : '',
+    header_gradient_type: headerGradientType,
+    header_gradient_angle: Math.max(0, Math.min(360, Number.isFinite(headerGradientAngle) ? Math.round(headerGradientAngle) : 135)),
+    header_gradient_height: Math.max(10, Math.min(100, Number.isFinite(headerGradientHeight) ? Math.round(headerGradientHeight) : 80)),
+    header_solid_height: Math.max(10, Math.min(100, Number.isFinite(headerSolidHeight) ? Math.round(headerSolidHeight) : 50)),
+    greeting: greeting.trim(),
+    avatar_url: overrides?.avatar_url !== undefined ? overrides.avatar_url : avatarUrl.trim(),
+    theme,
+    position,
+    side_offset: clampOffset(sideOffset),
+    bottom_offset: clampOffset(bottomOffset),
+    launcher_style: launcherStyle,
+    launcher_label: launcherLabel.trim() || 'Chat with us',
+    launcher_icon: launcherIcon,
+    launcher_logo_url:
+      overrides?.launcher_logo_url !== undefined ? overrides.launcher_logo_url : launcherLogoUrl.trim(),
+    input_placeholder: inputPlaceholder.trim() || 'Ask a question…',
+    show_attachments: showAttachments,
+    show_emoji: showEmoji,
+    show_voice: showVoice,
+    help_tab: helpTab,
+    sound_enabled: soundEnabled,
+    springy_messages: springyMessages,
+    email_ask: emailAsk,
+    back_time: backTime,
+    end_chat: endChat,
+    bot_name: botName.trim(),
+    privacy_url: PRIVACY_LINK.test(privacyUrl.trim()) ? privacyUrl.trim() : '',
+    privacy_text: privacyText.trim(),
+    proactive_enabled: proactiveEnabled,
+    proactive_message: proactiveMessage.trim() || 'Need help? Ask us anything!',
+    proactive_delay_seconds: clampOffset(proactiveDelaySeconds),
+    proactive_rules: cleanProactiveRules(proactiveRules),
+    away_text: awayText.trim(),
+    csat_prompt: csatPrompt.trim(),
+    home_headline: homeHeadline.trim() || 'Hi there 👋',
+    home_subtitle: homeSubtitle.trim() || 'How can we help?',
+    home_headline_color: homeHeadlineColor.trim(),
+    home_subtitle_color: homeSubtitleColor.trim(),
+    home_logo_position: homeLogoPosition,
+    header_align: headerAlign,
+    header_underline: headerUnderline,
+    header_underline_home: headerUnderlineHome,
+    starter_prompts: starterPrompts.map((p) => p.trim()).filter(Boolean).slice(0, 4),
+    home_links: cleanHomeLinks(homeLinks),
+    home_ask: homeAsk,
+    home_stretch: homeStretch,
+    home_cover: homeCover,
+    home_cover_url: overrides?.home_cover_url ?? homeCoverUrl.trim(),
+    help_icons: helpIcons,
+    suggested_articles: suggestedPayload,
+    response_time_text: responseTimeText.trim(),
+    chat_wallpaper: chatWallpaper,
+    bubble_style: bubbleStyle,
+    font_family: fontFamily,
+    heading_font: headingFont,
+    text_size: textSize,
+    visitor_bubble_color: visitorBubbleColor.trim(),
+    bot_bubble_color: botBubbleColor.trim(),
+    show_powered_by: showPoweredBy,
+    show_on_mobile: showOnMobile,
+    hide_on_paths: linesToList(hideOnPaths),
+    show_only_on_paths: linesToList(showOnlyOnPaths),
+    powered_by_text: poweredByText.trim() || 'Powered by HelpAssist',
+    powered_by_url: poweredByUrl.trim(),
   });
+
+  /** What this page started from. Only what differs from it is saved, so a teammate's change to
+      something else, made while this page was open, stays. */
+  const [base] = useState(() => ({ values: kept?.base ?? everything() }));
+  const latest = useRef(everything());
+  latest.current = everything();
+  const changedFrom = (all: EditorValues) => {
+    const changed: EditorValues = Object.fromEntries(
+      Object.entries(all).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(base.values[k])),
+    );
+    // Until it is saved, the server decides this one from the away text.
+    if ('away_text' in changed) changed.back_time = all.back_time;
+    return changed;
+  };
+  const saveEdits = async (overrides?: Parameters<typeof everything>[0]) => {
+    const all = everything(overrides);
+    const changed = changedFrom(all);
+    const before = ws as EditorValues;
+    const now = await onSave({ widget_settings: changed }, 'chat-editor');
+    if (!now) return;
+    base.values = all;
+    const after = now.widget_settings as EditorValues;
+    const theirs = Object.keys(all).some((k) => !(k in changed) && JSON.stringify(after[k]) !== JSON.stringify(before[k]));
+    if (theirs && !Object.keys(changedFrom(latest.current)).length) onReload();
+  };
+  const undone = useRef(false);
+  const undo = () => {
+    undone.current = true;
+    onReload();
+  };
 
   const uploadImage = async (
     file: File,
@@ -1887,7 +1929,7 @@ function ChatEditorSettings({
       inputRef: avatarInputRef,
       onSuccess: async (url) => {
         setAvatarUrl(url);
-        await onSave(buildPayload({ avatar_url: url }), 'chat-editor');
+        await saveEdits({ avatar_url: url });
       },
     });
 
@@ -1898,7 +1940,7 @@ function ChatEditorSettings({
       inputRef: launcherLogoInputRef,
       onSuccess: async (url) => {
         setLauncherLogoUrl(url);
-        await onSave(buildPayload({ launcher_logo_url: url }), 'chat-editor');
+        await saveEdits({ launcher_logo_url: url });
       },
     });
 
@@ -1909,7 +1951,7 @@ function ChatEditorSettings({
       inputRef: coverInputRef,
       onSuccess: async (url) => {
         setHomeCoverUrl(url);
-        await onSave(buildPayload({ home_cover_url: url }), 'chat-editor');
+        await saveEdits({ home_cover_url: url });
       },
     });
 
@@ -2073,6 +2115,23 @@ function ChatEditorSettings({
   // Phones: the list, then a page per topic. Computers: the list, and the chosen topic beside it.
   const rows = groups.flatMap((g) => g.rows);
   const unsaved = rows.filter((r) => r.unsaved);
+  const anyUnsaved = useRef(false);
+  anyUnsaved.current = unsaved.length > 0;
+  useEffect(() => {
+    unsavedEdits.delete(project.id);
+    const stay = (e: BeforeUnloadEvent) => {
+      if (anyUnsaved.current) e.preventDefault();
+    };
+    window.addEventListener('beforeunload', stay);
+    return () => {
+      window.removeEventListener('beforeunload', stay);
+      const changed = changedFrom(latest.current);
+      if (anyUnsaved.current && !undone.current && Object.keys(changed).length) {
+        unsavedEdits.set(project.id, { base: base.values, changed });
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id]);
   const topic = (id: EditorPage, children: React.ReactNode) => {
     const row = rows.find((r) => r.id === id)!;
     const Icon = row.icon;
@@ -2150,7 +2209,7 @@ function ChatEditorSettings({
                     type="button"
                     onClick={() => {
                       setAvatarUrl('');
-                      void onSave(buildPayload({ avatar_url: '' }), 'chat-editor');
+                      void saveEdits({ avatar_url: '' });
                     }}
                     className="shrink-0 px-3 py-2 rounded-full text-xs text-zinc-400 hover:text-white hover:bg-white/[0.06]"
                   >
@@ -3146,7 +3205,7 @@ function ChatEditorSettings({
                       type="button"
                       onClick={() => {
                         setLauncherLogoUrl('');
-                        void onSave(buildPayload({ launcher_logo_url: '' }), 'chat-editor');
+                        void saveEdits({ launcher_logo_url: '' });
                       }}
                       className="shrink-0 px-3 py-2 rounded-full text-xs text-zinc-400 hover:text-white hover:bg-white/[0.06]"
                     >
@@ -3481,7 +3540,7 @@ function ChatEditorSettings({
               {unsaved.length > 0 && (
                 <button
                   type="button"
-                  onClick={onUndo}
+                  onClick={undo}
                   className="apple-press min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-full text-sm text-zinc-400 hover:text-white hover:bg-white/[0.06]"
                 >
                   Undo
@@ -3489,7 +3548,7 @@ function ChatEditorSettings({
               )}
               <button
                 disabled={unsaved.length === 0}
-                onClick={() => void onSave(buildPayload(), 'chat-editor')}
+                onClick={() => void saveEdits()}
                 className={`${primaryBtn} !w-auto`}
               >
                 Save
@@ -3633,13 +3692,18 @@ function WebsiteChatSetup({
   const saveSetup = () =>
     onSave(
       {
-        widget_origins: origins.split('\n').map((s) => s.trim()).filter(Boolean),
+        // Only what was changed here, so a teammate's change to something else stays.
+        ...(origins !== savedOrigins && {
+          widget_origins: origins.split('\n').map((s) => s.trim()).filter(Boolean),
+          widget_origins_seen: project.widget_origins,
+        }),
         widget_settings: {
-          ...project.widget_settings,
-          identify_mode: mode,
-          ask_contact: mode === 'form' || (mode === 'login' && askLoggedOut),
-          always_ask_ticket_contact: alwaysAskTicketContact,
-          email_powered_by: emailPoweredBy,
+          ...((mode !== savedMode || (mode === 'login' && askLoggedOut !== savedAskContact)) && {
+            identify_mode: mode,
+            ask_contact: mode === 'form' || (mode === 'login' && askLoggedOut),
+          }),
+          ...(alwaysAskTicketContact !== savedAlwaysAsk && { always_ask_ticket_contact: alwaysAskTicketContact }),
+          ...(emailPoweredBy !== savedPoweredBy && { email_powered_by: emailPoweredBy }),
         },
       },
       'widget-setup',

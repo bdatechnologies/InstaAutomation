@@ -18,6 +18,7 @@ from app.models.project import Project
 from app.services import telegram as tg
 from app.services.audit import audited
 from app.services.bot.respond import person_owes_reply
+from app.services.project_lock import lock_project
 
 router = APIRouter(tags=["telegram"])
 
@@ -139,6 +140,7 @@ async def update_telegram_settings(
     project: Project = Depends(get_project),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    await lock_project(db, project)  # the Telegram service may be reporting right now
     s = tg.tg_settings(project)
     if body.bot_enabled is not None:
         s["bot_enabled"] = body.bot_enabled

@@ -80,9 +80,13 @@ def clean_settings(raw: dict[str, Any]) -> dict[str, Any]:
     out = dict(DEFAULT_SETTINGS)
     out["hours_enabled"] = bool(raw.get("hours_enabled", False))
     days = raw.get("days", DEFAULT_SETTINGS["days"])
-    if not isinstance(days, list) or not all(isinstance(d, int) and 0 <= d <= 6 for d in days):
+    if not isinstance(days, list) or not all(
+        type(d) is int and 0 <= d <= 6 for d in days
+    ):
         raise ValueError("Working days must be numbers from 0 (Monday) to 6 (Sunday).")
     out["days"] = sorted(set(days))
+    if out["hours_enabled"] and not days:
+        raise ValueError("Pick at least one working day.")
     for key in ("start", "end"):
         value = str(raw.get(key, DEFAULT_SETTINGS[key]))
         if not _TIME_RE.match(value):
@@ -91,11 +95,11 @@ def clean_settings(raw: dict[str, Any]) -> dict[str, Any]:
     if out["start"] >= out["end"]:
         raise ValueError("Working hours must end after they start.")
     offset = raw.get("tz_offset_minutes", DEFAULT_SETTINGS["tz_offset_minutes"])
-    if not isinstance(offset, int) or not -720 <= offset <= 840:
+    if type(offset) is not int or not -720 <= offset <= 840:
         raise ValueError("Unknown time zone.")
     out["tz_offset_minutes"] = offset
     target = raw.get("reply_target_min", DEFAULT_SETTINGS["reply_target_min"])
-    if not isinstance(target, int) or not 0 <= target <= 1440:
+    if type(target) is not int or not 0 <= target <= 1440:
         raise ValueError("Reply target must be between 0 and 1440 minutes.")
     out["reply_target_min"] = target
     out["auto_assign"] = bool(raw.get("auto_assign", False))

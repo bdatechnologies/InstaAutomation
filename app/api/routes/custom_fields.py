@@ -14,7 +14,9 @@ from app.models.lead import Lead
 from app.models.project import Project
 from app.services import custom_fields as cf
 from app.services.chat_access import lead_visible
+from app.services.chatbot_rules import merge_rules
 from app.services.conversations import lock_lead
+from app.services.project_lock import lock_project
 
 router = APIRouter(tags=["custom-fields"])
 
@@ -29,6 +31,8 @@ class FieldIn(BaseModel):
 
 class FieldsIn(BaseModel):
     fields: list[FieldIn] = Field(max_length=cf.MAX_FIELDS)
+    # The fields this person's page showed, so what a teammate changed meanwhile is kept.
+    seen: list[FieldIn] | None = Field(default=None, max_length=cf.MAX_FIELDS)
 
 
 class ValuesIn(BaseModel):
@@ -48,8 +52,13 @@ async def save_fields(
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
     """Replace the project's field list (admins only)."""
+    await lock_project(db, project)
     try:
         fields = cf.clean_definitions([f.model_dump() for f in body.fields])
+        if body.seen is not None:
+            seen = cf.clean_definitions([f.model_dump() for f in body.seen])
+            now = cf.definitions(project.custom_fields)
+            fields = cf.clean_definitions(merge_rules(now, seen, fields))
     except cf.FieldError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     # A field keeps its id (and so its saved values) while its type stays the same. Changing

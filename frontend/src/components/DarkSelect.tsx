@@ -107,10 +107,10 @@ export function DarkSelect({
           role="listbox"
           aria-hidden={!open}
           style={{
-            transitionDuration: shown ? '320ms' : '130ms',
-            transitionTimingFunction: shown ? 'var(--pop)' : 'cubic-bezier(0.4, 0, 1, 1)',
+            transitionDuration: shown ? '260ms' : '130ms',
+            transitionTimingFunction: shown ? 'var(--glide)' : 'cubic-bezier(0.4, 0, 1, 1)',
           }}
-          className={`hidden md:block absolute ${align === 'right' ? 'right-0 origin-top-right' : 'left-0 origin-top-left'} mt-1.5 z-30 min-w-full w-max ${md ? 'max-w-[320px] max-h-[min(24rem,60vh)]' : 'max-w-[220px] max-h-[min(20rem,60vh)]'} overflow-y-auto no-scrollbar overscroll-contain rounded-[14px] border border-white/[0.09] bg-[#1c1c1f]/80 backdrop-blur-2xl backdrop-saturate-150 shadow-[0_12px_40px_rgba(0,0,0,0.55),0_2px_8px_rgba(0,0,0,0.35)] p-1.5 transition-[opacity,scale,translate] motion-reduce:transition-none ${
+          className={`hidden md:block absolute ${align === 'right' ? 'right-0 origin-top-right' : 'left-0 origin-top-left'} mt-1.5 z-30 min-w-full w-max ${md ? 'max-w-[320px] max-h-[min(24rem,60vh)]' : 'max-w-[220px] max-h-[min(20rem,60vh)]'} overflow-y-auto no-scrollbar overscroll-contain rounded-[14px] border border-white/[0.09] bg-[#1c1c1f]/80 backdrop-blur-2xl backdrop-saturate-150 shadow-[0_12px_40px_rgba(0,0,0,0.55),0_2px_8px_rgba(0,0,0,0.35)] p-1.5 will-change-transform transition-[opacity,scale,translate] motion-reduce:transition-none ${
             shown ? 'opacity-100 scale-100 translate-y-0' : 'opacity-0 scale-[0.94] -translate-y-1 pointer-events-none'
           } ${menuClassName}`}
         >

@@ -1,9 +1,9 @@
 """Saved replies (canned responses) — admin manages, all agents can read."""
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,9 +30,13 @@ def _clean_tags(tags: list[str] | None) -> list[str] | None:
     return seen or None
 
 
+# Only spaces is nothing: it would be a reply nobody can see in the list.
+Words = Annotated[str, StringConstraints(strip_whitespace=True)]
+
+
 class ReplyCreate(BaseModel):
-    title: str = Field(min_length=1, max_length=128)
-    text: str = Field(min_length=1, max_length=4000)
+    title: Words = Field(min_length=1, max_length=128)
+    text: Words = Field(min_length=1, max_length=4000)
     add_tags: list[str] | None = None
     assign_to: str | None = Field(default=None, max_length=64)
     set_status: MacroStatus | None = None
@@ -40,8 +44,8 @@ class ReplyCreate(BaseModel):
 
 
 class ReplyUpdate(BaseModel):
-    title: str | None = Field(default=None, min_length=1, max_length=128)
-    text: str | None = Field(default=None, min_length=1, max_length=4000)
+    title: Words | None = Field(default=None, min_length=1, max_length=128)
+    text: Words | None = Field(default=None, min_length=1, max_length=4000)
     add_tags: list[str] | None = None
     assign_to: str | None = Field(default=None, max_length=64)
     set_status: MacroStatus | None = None

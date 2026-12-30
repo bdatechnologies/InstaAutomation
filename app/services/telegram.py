@@ -32,6 +32,7 @@ from app.services.conversations import (
     publish_status,
     reopen_on_message,
 )
+from app.services.project_lock import lock_project
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,9 @@ def service_configured() -> bool:
     return bool(get_settings().TELEGRAM_SERVICE_SECRET)
 
 
-async def _call(method: str, path: str, json: dict[str, Any] | None = None) -> dict[str, Any]:
+async def _call(
+    method: str, path: str, json: dict[str, Any] | None = None, timeout: float = 30
+) -> dict[str, Any]:
     s = get_settings()
     if not service_configured():
         raise TelegramError("Telegram isn't set up on this server yet (TELEGRAM_SERVICE_SECRET).")
@@ -74,7 +77,7 @@ async def _call(method: str, path: str, json: dict[str, Any] | None = None) -> d
         async with httpx.AsyncClient(
             base_url=s.TELEGRAM_SERVICE_URL.rstrip("/"),
             headers={"x-telegram-secret": s.TELEGRAM_SERVICE_SECRET},
-            timeout=30,
+            timeout=timeout,
         ) as client:
             res = await client.request(method, path, json=json)
     except httpx.HTTPError as exc:
@@ -86,7 +89,7 @@ async def _call(method: str, path: str, json: dict[str, Any] | None = None) -> d
 
 
 async def service_status(project_id: int) -> dict[str, Any]:
-    return await _call("GET", f"/sessions/{project_id}")
+    return await _call("GET", f"/sessions/{project_id}", timeout=3)  # a page waits for it
 
 
 async def service_start(
@@ -128,6 +131,7 @@ async def send_text(project: Project, lead: Lead, text: str) -> str | None:
 
 
 async def apply_status(db: AsyncSession, project: Project, event: dict[str, Any]) -> None:
+    await lock_project(db, project)  # a teammate may be saving settings right now
     s = tg_settings(project)
     status = str(event.get("status") or "off")
     now_ms = int(time.time() * 1000)
@@ -153,6 +157,7 @@ async def apply_status(db: AsyncSession, project: Project, event: dict[str, Any]
 async def save_known_chats(db: AsyncSession, project: Project, ids: list[str]) -> int:
     """"Import existing chats": people already in the account's chats; the bot never answers."""
     clean = sorted({"".join(ch for ch in i if ch.isdigit())[:20] for i in ids} - {""})
+    await lock_project(db, project)  # a teammate may be saving settings right now
     s = tg_settings(project)
     s["known_ids"] = clean[:MAX_KNOWN]
     project.telegram_settings = s

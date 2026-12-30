@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Mail, X } from 'lucide-react';
-import { api, jsonBody } from '../api';
+import { jsonBody, tryApi as api } from '../api';
 import { DarkSelect } from './DarkSelect';
 import { EmailConnectGuide, MicrosoftAppSetup } from './EmailConnectHelp';
 import { InfoTip, Switch } from './SettingsUi';
@@ -179,8 +179,9 @@ export function EmailSettingsCard({
     setBusy(true);
     try {
       const r = await api('/api/email/settings', { method: 'DELETE' });
-      if (r.ok) apply((await r.json()) as EmailSettings);
       setConfirmOff(false);
+      if (!r.ok) return setMsg({ ok: false, text: 'Could not disconnect the mailbox. Try again.' });
+      apply((await r.json()) as EmailSettings);
       setMsg({
         ok: true,
         text:

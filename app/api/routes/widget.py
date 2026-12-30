@@ -37,17 +37,6 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.routes.projects import (
-    clean_home_links as _clean_home_links_for_widget,
-)
-from app.api.routes.projects import (
-    clean_path_rules,
-    clean_privacy_url,
-    clean_suggested,
-)
-from app.api.routes.projects import (
-    clean_proactive_rules as _clean_proactive_rules_for_widget,
-)
 from app.core.client_ip import client_ip
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, get_db
@@ -71,6 +60,19 @@ from app.services import banners as banner_svc
 from app.services import tickets as ticket_svc
 from app.services import updates as updates_svc
 from app.services.bot import ticket_flow
+from app.services.chat_settings import (
+    CHAT_WALLPAPERS,
+    HOME_COVERS,
+    TEXT_SIZES,
+    WIDGET_FONTS,
+    WIDGET_THEMES,
+    clean_path_rules,
+    clean_privacy_url,
+    clean_suggested,
+    readable,
+)
+from app.services.chat_settings import clean_home_links as _clean_home_links_for_widget
+from app.services.chat_settings import clean_proactive_rules as _clean_proactive_rules_for_widget
 from app.services.chatbot_rules import apply_chatbot_rules
 from app.services.conversations import (
     CLOSED,
@@ -91,26 +93,9 @@ router = APIRouter(tags=["widget"])
 
 WIDGET_JS = Path(__file__).resolve().parents[2] / "widget" / "widget.js"
 WIDGET_FONTS_DIR = Path(__file__).resolve().parents[2] / "widget" / "fonts"
-# Fonts the brand can pick: self-hosted open-source fonts, built-in stacks, or the website's own.
-WIDGET_FONTS = frozenset({
-    "system", "site", "serif", "mono",
-    "inter", "roboto", "open-sans", "lato", "dm-sans", "manrope",
-    "poppins", "nunito", "plus-jakarta-sans", "montserrat",
-    "playfair-display", "lora", "merriweather", "jetbrains-mono", "noto-sans-devanagari",
-})
-TEXT_SIZES = frozenset({"small", "medium", "large"})
 # The doodle wallpaper drawing: one file, coloured on the way out for the theme that asks.
 WIDGET_DOODLES = Path(__file__).resolve().parents[2] / "widget" / "doodles.svg"
 _HEX6 = re.compile(r"^[0-9a-f]{6}$")
-DOODLE_WALLPAPERS = frozenset(
-    f"doodle-{c}"
-    for c in (
-        "green", "emerald", "purple", "magenta", "orange", "teal",
-        "blue", "ocean", "olive", "red", "slate",
-    )
-)
-# Dots, grid and waves are no longer offered, but websites already using them keep them.
-CHAT_WALLPAPERS = DOODLE_WALLPAPERS | {"none", "mesh", "dots", "grid", "waves"}
 _FONT_FILE = re.compile(r"^[a-z0-9-]+\.(woff2|css)$")
 MAX_MESSAGE_CHARS = 1000
 # Visitors can send photos and documents (no video), smaller than the team's limit.
@@ -293,9 +278,6 @@ def _apply_identity(lead: Lead, visitor: WidgetVisitor) -> None:
         lead.profile_pic_url = visitor.profile_pic_url
 
 
-WIDGET_THEMES = ("light", "dark", "auto")
-
-
 def _theme(project: Project) -> str:
     theme = project.widget_settings.get("theme")
     return theme if theme in WIDGET_THEMES else "light"
@@ -306,9 +288,6 @@ def _clean_avatar_url(value: Any) -> str:
     if len(url) <= 1000 and (url.startswith("https://") or url.startswith("http://")):
         return url
     return ""
-
-
-HOME_COVERS = {"none", "color", "image"}
 
 
 def _face_url(value: Any) -> str:
@@ -757,7 +736,7 @@ async def widget_config(
 ) -> dict[str, Any]:
     project = await _project_by_key(db, key)
     _check_origin(project, _request_origin(request))
-    ws = project.widget_settings
+    ws = readable(project.widget_settings)
     members = (
         await db.scalars(
             select(TeamUser)

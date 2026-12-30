@@ -31,8 +31,8 @@ def clean_settings(raw: Any) -> dict[str, Any]:
     return {
         "enabled": bool(raw.get("enabled")),
         "name": " ".join(str(raw.get("name") or "").split())[:14] or "Updates",
-        "icon": raw.get("icon") if raw.get("icon") in ICONS else "megaphone",
-        "layout": raw.get("layout") if raw.get("layout") in LAYOUTS else "large",
+        "icon": raw.get("icon") if str(raw.get("icon")) in ICONS else "megaphone",
+        "layout": raw.get("layout") if str(raw.get("layout")) in LAYOUTS else "large",
         "reactions": raw.get("reactions") is not False,
         "emojis": emojis[:6],
         "show_dates": raw.get("show_dates") is not False,

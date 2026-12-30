@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_admin, get_project
@@ -16,6 +17,7 @@ from app.services import email_channel as mail
 from app.services import microsoft_mail
 from app.services.audit import audited
 from app.services.email_inbox import mailbox_connected
+from app.services.project_lock import lock_project
 
 router = APIRouter(prefix="/api/email", tags=["email"])
 
@@ -168,10 +170,29 @@ async def save_email_settings(
         new["error"] = ""
         new["checked_at_ms"] = int(time.time() * 1000)
         new.setdefault("connected_at_ms", int(time.time() * 1000))
-    project.email_address = address
-    project.email_settings = new
-    await db.commit()
+    await store_mailbox(db, project, address, old, new)
     return await _view(project, db)
+
+
+async def store_mailbox(
+    db: AsyncSession, project: Project, address: str, old: dict[str, Any], new: dict[str, Any]
+) -> None:
+    """Save a mailbox after its (slow) login test: only what changed from `old`, so emails read
+    meanwhile aren't read twice and a teammate's change to something else stays."""
+    changed = {k: v for k, v in new.items() if old.get(k) != v}
+    gone = [k for k in old if k not in new]
+    await lock_project(db, project)
+    now = project.email_settings if project.email_address == address else None
+    saved = {**(now or old), **changed}
+    project.email_address = address
+    project.email_settings = {k: v for k, v in saved.items() if k not in gone}
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "This mailbox is already connected to another project."
+        ) from exc
 
 
 async def _save_microsoft(
@@ -194,8 +215,7 @@ async def _save_microsoft(
         except mail.MailboxError as exc:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
         mark_connected(new, validity, uidnext, same_folder=folder == old.get("folder"))
-    project.email_settings = new
-    await db.commit()
+    await store_mailbox(db, project, str(project.email_address), old, new)
     return await _view(project, db)
 
 
@@ -222,6 +242,7 @@ async def save_email_tracking(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Turn "opened" and "clicked" ticks for email replies on or off."""
+    await lock_project(db, project)
     project.email_settings = {**dict(project.email_settings or {}), "track_opens": body.track_opens}
     await db.commit()
     return await _view(project, db)
@@ -235,6 +256,7 @@ async def disconnect_email(
     project: Project = Depends(get_project), db: AsyncSession = Depends(get_db)
 ) -> dict[str, Any]:
     """Forget the mailbox and its password. Past email conversations stay in the Inbox."""
+    await lock_project(db, project)
     project.email_address = None
     project.email_settings = {}
     await db.commit()

@@ -219,6 +219,8 @@ async def get_site_settings(
 
 class SiteSettingsIn(BaseModel):
     settings: dict[str, Any]
+    # What this person's page showed, so what a teammate changed meanwhile is kept.
+    seen: dict[str, Any] | None = None
     slug: str | None = Field(default=None, max_length=64)
 
 
@@ -230,7 +232,11 @@ async def save_site_settings(
 ) -> dict[str, Any]:
     await hc.hold(db, project)
     try:
-        project.help_settings = site.clean_site_settings(body.settings)
+        sent = body.settings
+        if body.seen is not None:
+            mine = {k: v for k, v in sent.items() if k not in body.seen or body.seen[k] != v}
+            sent = {**sent, **(project.help_settings or {}), **mine}
+        project.help_settings = site.clean_site_settings(sent)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if body.slug is not None:

@@ -35,7 +35,17 @@ export function WorkingHoursCard({
 }) {
   const [s, setS] = useState<TicketSettings>(project.ticket_settings);
 
-  useEffect(() => setS(project.ticket_settings), [project.ticket_settings]);
+  // Only when the saved hours really changed: saving something else loads the project again too,
+  // and must not throw away what is being typed here.
+  const savedHours = JSON.stringify(project.ticket_settings);
+  useEffect(() => setS(JSON.parse(savedHours) as TicketSettings), [savedHours]);
+  /** Only what was changed here, so a teammate's change to something else stays. */
+  const changed = () =>
+    Object.fromEntries(
+      Object.entries(s).filter(
+        ([k, v]) => JSON.stringify(v) !== JSON.stringify(project.ticket_settings[k as keyof TicketSettings]),
+      ),
+    );
 
   const toggleDay = (d: number) =>
     setS((cur) => ({
@@ -178,7 +188,7 @@ export function WorkingHoursCard({
         <div className="flex flex-wrap items-center gap-3">
           <button
             disabled={!dirty}
-            onClick={() => void onSave({ ticket_settings: s }, 'hours')}
+            onClick={() => void onSave({ ticket_settings: changed() }, 'hours')}
             className="apple-press w-full sm:w-auto min-h-[44px] md:min-h-0 bg-white hover:bg-zinc-200 text-[#0a0a0a] font-medium text-sm px-5 py-2 rounded-full transition-colors disabled:bg-white/[0.08] disabled:text-zinc-500 disabled:hover:bg-white/[0.08] disabled:cursor-not-allowed"
           >
             Save

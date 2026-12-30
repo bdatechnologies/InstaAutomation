@@ -13,7 +13,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { api, jsonBody, type ProjectSummary } from '../api';
+import { jsonBody, problemText, tryApi as api, type ProjectSummary } from '../api';
 import { useLiveReload } from '../live';
 import { ConfirmDialog } from './ConfirmDialog';
 import { SlidingPill } from './SlidingPill';
@@ -293,7 +293,7 @@ export function ProjectsPage({
     try {
       const res = await api('/api/projects/overview');
       if (!res.ok) {
-        setError((await res.json().catch(() => null))?.detail ?? 'Could not load project overview');
+        setError(await problemText(res, 'Could not load project overview'));
         return;
       }
       setOverview(await res.json());
@@ -320,7 +320,7 @@ export function ProjectsPage({
     setError(null);
     const res = await api(path, init);
     if (!res.ok) {
-      setError((await res.json().catch(() => null))?.detail ?? 'Something went wrong');
+      setError(await problemText(res));
       return null;
     }
     return res;

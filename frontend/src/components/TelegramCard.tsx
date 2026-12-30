@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, ChevronDown, Info, KeyRound, Loader2, QrCode, ShieldCheck, X } from 'lucide-react';
-import { api, jsonBody } from '../api';
+import { jsonBody, tryApi as api } from '../api';
 import { TelegramAppIcon } from './brandIcons';
 import { Switch } from './SettingsUi';
 import { StatusPill, TileHeader, tile } from './channelUi';

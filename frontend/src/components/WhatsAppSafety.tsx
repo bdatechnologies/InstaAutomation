@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, ChevronDown, ShieldAlert, TrendingUp, X } from 'lucide-react';
-import { api, jsonBody } from '../api';
+import { jsonBody, tryApi as api } from '../api';
 import type { WhatsAppState } from './WhatsAppWebCard';
 
 /** What keeps a linked WhatsApp number from being restricted: warnings, the daily limit, why. */

@@ -117,6 +117,7 @@ export function HelpSiteSettings({ onClose, onSaved }: { onClose: () => void; on
   const [error, setError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const target = useRef<ImageKey>('logo_url');
+  const opened = useRef<Record<string, unknown> | null>(null); // so only what is changed here is saved
 
   useEffect(() => {
     void (async () => {
@@ -159,6 +160,27 @@ export function HelpSiteSettings({ onClose, onSaved }: { onClose: () => void; on
     else setError(typeof data?.detail === 'string' ? data.detail : 'Upload failed');
   };
 
+  const values = s && {
+    enabled: s.enabled,
+    title: s.title,
+    hero_title: s.hero_title,
+    meta_description: s.meta_description,
+    brand_color: s.brand_color,
+    logo_url: s.logo_url,
+    website_url: s.website_url,
+    website_label: s.website_label,
+    show_chat: s.show_chat,
+    theme: s.theme,
+    show_title: s.show_title,
+    favicon_url: s.favicon_url,
+    header_image_url: s.header_image_url,
+    header_overlay: s.header_overlay,
+    font: s.font,
+    footer_text: s.footer_text,
+    footer_links: s.footer_links,
+  };
+  if (values && !opened.current) opened.current = values;
+
   const save = async () => {
     if (!s) return;
     setSaving(true);
@@ -167,25 +189,8 @@ export function HelpSiteSettings({ onClose, onSaved }: { onClose: () => void; on
       method: 'PUT',
       ...jsonBody({
         slug,
-        settings: {
-          enabled: s.enabled,
-          title: s.title,
-          hero_title: s.hero_title,
-          meta_description: s.meta_description,
-          brand_color: s.brand_color,
-          logo_url: s.logo_url,
-          website_url: s.website_url,
-          website_label: s.website_label,
-          show_chat: s.show_chat,
-          theme: s.theme,
-          show_title: s.show_title,
-          favicon_url: s.favicon_url,
-          header_image_url: s.header_image_url,
-          header_overlay: s.header_overlay,
-          font: s.font,
-          footer_text: s.footer_text,
-          footer_links: s.footer_links,
-        },
+        settings: values,
+        seen: opened.current,
       }),
     });
     setSaving(false);

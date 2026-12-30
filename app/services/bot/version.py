@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
 from app.models.project import Project
+from app.services.project_lock import lock_project
 
 
 async def lock_knowledge(db: AsyncSession, project: Project) -> None:
@@ -12,7 +13,7 @@ async def lock_knowledge(db: AsyncSession, project: Project) -> None:
     teammates saving at once both find nothing there yet and both save. Take it before touching
     any document or Q&A row, always in that order, so two changes never wait for each other.
     `project` is read again too: its rules may have changed since the request began."""
-    await db.refresh(project, with_for_update={"key_share": True})
+    await lock_project(db, project)
 
 
 async def bump_knowledge_version(db: AsyncSession, project: Project) -> None:

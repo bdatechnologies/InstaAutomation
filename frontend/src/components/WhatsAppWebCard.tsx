@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, Loader2, QrCode, ShieldCheck, Smartphone, X } from 'lucide-react';
-import { api, jsonBody } from '../api';
+import { jsonBody, tryApi as api } from '../api';
 import { useLiveReload } from '../live';
 import { WhatsAppAppIcon, WhatsAppGlyph } from './brandIcons';
 import { StatusPill, TileHeader, tile, tileRow } from './channelUi';

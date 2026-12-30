@@ -25,7 +25,7 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import { api, jsonBody } from '../api';
+import { jsonBody, tryApi as api } from '../api';
 import { imageTooBig, smallPhoto } from '../smallPhoto';
 import { ConfirmDialog } from './ConfirmDialog';
 import { EmptyState } from './EmptyState';

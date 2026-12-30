@@ -16,6 +16,7 @@ from app.models.project import Project
 from app.models.team import ProjectMember, TeamUser
 from app.services.audit import audited
 from app.services.chat_access import SCOPE_TEAMS, team_only_scopes
+from app.services.project_lock import lock_project
 
 router = APIRouter(prefix="/api/inbox/teams", tags=["inbox-teams"])
 
@@ -214,6 +215,7 @@ async def create_team(
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Make a team (admins and the project's manager)."""
+    await lock_project(db, project)  # two people making "Billing" at once: one team, not two
     if len(await project_teams(db, project.id)) >= MAX_TEAMS:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=f"You can have up to {MAX_TEAMS} teams"
@@ -243,6 +245,7 @@ async def update_team(
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Rename a team or change who is in it (admins and the project's manager)."""
+    await lock_project(db, project)
     team = await _team(db, project, team_id)
     if body.name is not None:
         name = _clean_name(body.name)

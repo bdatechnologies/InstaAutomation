@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { DarkSelect } from './DarkSelect';
 import { Check, Pencil, Plus, Tag, Trash2, UserCheck, X, Zap } from 'lucide-react';
-import { api, jsonBody } from '../api';
+import { jsonBody, problemText, tryApi as api } from '../api';
 import { EmptyState } from './EmptyState';
 import { useRevealScroll } from './revealScroll';
 
@@ -53,6 +53,7 @@ export function SavedRepliesCard({ projectId }: { projectId: number }) {
   const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState<ReplyFormState>(EMPTY_FORM);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
   const titleRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -61,7 +62,7 @@ export function SavedRepliesCard({ projectId }: { projectId: number }) {
 
   const load = async () => {
     const res = await api(`/api/saved-replies?project_id=${projectId}`);
-    if (!res.ok) return;
+    if (!res.ok) return setError(await problemText(res));
     setReplies(await res.json());
     setLoaded(true);
   };
@@ -98,11 +99,12 @@ export function SavedRepliesCard({ projectId }: { projectId: number }) {
     setAdding(false);
   };
 
-  const cancel = () => { setAdding(false); setEditingId(null); };
+  const cancel = () => { setAdding(false); setEditingId(null); setError(null); };
 
   const save = async () => {
     if (!form.title.trim() || !form.text.trim()) return;
     setBusy(true);
+    setError(null);
     const parsedTags = form.tagsText
       .split(',')
       .map((s) => s.trim())
@@ -129,7 +131,7 @@ export function SavedRepliesCard({ projectId }: { projectId: number }) {
         const updated: SavedReply = await res.json();
         setReplies((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
         setEditingId(null);
-      }
+      } else setError(await problemText(res));
     } else {
       const res = await api(`/api/saved-replies?project_id=${projectId}`, {
         method: 'POST',
@@ -139,19 +141,26 @@ export function SavedRepliesCard({ projectId }: { projectId: number }) {
         const created: SavedReply = await res.json();
         setReplies((prev) => [...prev, created].sort((a, b) => a.title.localeCompare(b.title)));
         setAdding(false);
-      }
+      } else setError(await problemText(res));
     }
     setBusy(false);
   };
 
   const remove = async (id: number) => {
-    await api(`/api/saved-replies/${id}?project_id=${projectId}`, { method: 'DELETE' });
+    setError(null);
+    const res = await api(`/api/saved-replies/${id}?project_id=${projectId}`, { method: 'DELETE' });
+    if (!res.ok && res.status !== 404) return setError(await problemText(res));
     setReplies((prev) => prev.filter((r) => r.id !== id));
     setConfirmDelete(null);
   };
 
   return (
     <div ref={rootRef} className="space-y-4">
+      {error && (
+        <p role="alert" className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 px-3 py-2 rounded-xl">
+          {error}
+        </p>
+      )}
       {/* Reply list */}
       {loaded && replies.length === 0 && (
         <div

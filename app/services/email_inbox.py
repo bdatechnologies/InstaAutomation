@@ -26,6 +26,7 @@ from app.services.conversations import (
 )
 from app.services.email import reply_keys
 from app.services.media.cloudinary_svc import upload_bytes_to_cloudinary
+from app.services.project_lock import lock_project
 
 logger = logging.getLogger(__name__)
 
@@ -76,8 +77,30 @@ def _set_status(project: Project, status: str, error: str = "") -> None:
     project.email_settings = es
 
 
-async def _record_error(db: AsyncSession, project: Project, detail: str) -> None:
+async def _hold_mailbox(db: AsyncSession, project: Project, used: dict[str, Any]) -> bool:
+    """Hold the project before saving what the mailbox answered. Reading takes seconds: False if
+    someone disconnected or changed the mailbox meanwhile, so an old login never comes back."""
+    address = project.email_address
+    await lock_project(db, project)
+    now = project.email_settings or {}
+    return project.email_address == address and all(
+        now.get(k) == used.get(k) for k in ("auth", "imap_host", "username", "folder", "password_enc")
+    ) and mailbox_connected(project)
+
+
+def _renewed(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """A Microsoft mailbox gets new keys now and then: only those, not the other settings."""
+    return {k: v for k, v in after.items() if before.get(k) != v}
+
+
+async def _record_error(
+    db: AsyncSession, project: Project, detail: str, used: dict[str, Any], renewed: dict[str, Any]
+) -> None:
     """Show the problem in Settings once (not every minute) and keep a log line."""
+    if not await _hold_mailbox(db, project, used):
+        await db.commit()
+        return
+    project.email_settings = {**project.email_settings, **renewed}
     was_ok = (project.email_settings or {}).get("status") != "error"
     _set_status(project, "error", detail)
     if was_ok:
@@ -100,20 +123,25 @@ async def check_mailbox(db: AsyncSession, project: Project) -> int:
     """Import new emails from the project's label. Returns how many became messages."""
     if not mailbox_connected(project):
         return 0
-    es = dict(project.email_settings or {})
+    used = dict(project.email_settings or {})
+    es = used
     try:
-        cfg, es = await microsoft_mail.mailbox_config(str(project.email_address), es, db)
-        project.email_settings = es  # a renewed Microsoft key is saved with the commit below
+        cfg, es = await microsoft_mail.mailbox_config(str(project.email_address), used, db)
         result = await mail.fetch_new(
             cfg, int(es.get("last_uid") or 0), int(es.get("uidvalidity") or 0)
         )
     except mail.MailboxError as exc:
-        await _record_error(db, project, str(exc))
+        await _record_error(db, project, str(exc), used, _renewed(used, es))
         return 0
-    es = dict(project.email_settings or {})
-    es["uidvalidity"] = result.uidvalidity
-    es["last_uid"] = result.last_uid
-    project.email_settings = es
+    if not await _hold_mailbox(db, project, used):
+        await db.commit()
+        return 0  # nothing is lost: they are read again if this mailbox is still connected
+    project.email_settings = {
+        **project.email_settings,
+        **_renewed(used, es),
+        "uidvalidity": result.uidvalidity,
+        "last_uid": result.last_uid,
+    }
     _set_status(project, "connected")
     await db.commit()
 
@@ -495,14 +523,14 @@ async def send_email_reply(
         text = f"{text}\n\n{label}: {attachment['url']}".strip()
     meta = dict(lead.metadata_json or {})
     thread = dict(meta.get("email_thread") or {})
+    used = dict(project.email_settings or {})
     try:
-        cfg, es = await microsoft_mail.mailbox_config(
-            str(project.email_address), dict(project.email_settings or {}), db
-        )
+        cfg, es = await microsoft_mail.mailbox_config(str(project.email_address), used, db)
     except mail.MailboxError as exc:
-        await _record_error(db, project, str(exc))
+        await _record_error(db, project, str(exc), used, {})
         raise
-    project.email_settings = es
+    if (renewed := _renewed(used, es)) and await _hold_mailbox(db, project, used):
+        project.email_settings = {**project.email_settings, **renewed}
     if not cfg.from_name:
         cfg.from_name = project.name
     signature = str((project.email_settings or {}).get("signature") or "")
@@ -531,7 +559,7 @@ async def send_email_reply(
     try:
         await mail.send(cfg, msg)
     except mail.MailboxError as exc:
-        await _record_error(db, project, str(exc))
+        await _record_error(db, project, str(exc), used, {})
         raise
     sent_id = str(msg["Message-ID"])
     thread["last_id"] = sent_id

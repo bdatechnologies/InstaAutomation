@@ -11,12 +11,13 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.routes.widget import DOODLE_WALLPAPERS, handoff_frame
+from app.api.routes.widget import handoff_frame
 from app.core.config import get_settings
 from app.core.security import WidgetVisitor, create_widget_token, widget_identity_hash
 from app.models.lead import Lead
 from app.models.message import Message
 from app.models.project import Project
+from app.services.chat_settings import DOODLE_WALLPAPERS
 
 SITE = "https://shop.example.com"
 
@@ -851,7 +852,7 @@ async def test_where_to_show_rules_reach_the_widget(
     site_project: Project,
     fake_redis: fakeredis.aioredis.FakeRedis,
 ) -> None:
-    from app.api.routes.projects import clean_path_rules
+    from app.services.chat_settings import clean_path_rules
 
     # Blank lines, repeats and over-long lists are cleaned up; text with lines also works.
     assert clean_path_rules(["/checkout", " ", "/checkout", "/login "]) == ["/checkout", "/login"]
@@ -1215,6 +1216,6 @@ async def test_bot_name_and_privacy_line_settings(
     ],
 )
 def test_privacy_link_is_cleaned(raw: Any, clean: str) -> None:
-    from app.api.routes.projects import clean_privacy_url
+    from app.services.chat_settings import clean_privacy_url
 
     assert clean_privacy_url(raw) == clean

@@ -8,13 +8,13 @@ signed in), swaps Microsoft's code for keys, tests reading and sending, and save
 from typing import Any
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_project_manager, load_project, require_manager
-from app.api.routes.email_settings import mark_connected
+from app.api.routes.email_settings import mark_connected, store_mailbox
 from app.core.database import get_db
 from app.models.project import Project
 from app.services import email_channel as mail
@@ -83,8 +83,9 @@ async def microsoft_callback(
         return _back(email_error=f"{address} is already connected to "
             + (f"the project {clash}." if _admin.get("role") == "admin" else "another project."))
 
-    old = dict(project.email_settings or {}) if project.email_address == address else {}
-    old.pop("password_enc", None)  # a Microsoft mailbox never keeps an app password
+    before = dict(project.email_settings or {}) if project.email_address == address else {}
+    # A Microsoft mailbox never keeps an app password.
+    old = {k: v for k, v in before.items() if k != "password_enc"}
     folder = str(data.get("folder") or mail.DEFAULT_FOLDER)
     new: dict[str, Any] = {
         **old,
@@ -100,7 +101,8 @@ async def microsoft_callback(
     except mail.MailboxError as exc:
         return _back(email_error=str(exc))
     mark_connected(new, validity, uidnext, same_folder=bool(old) and folder == old.get("folder"))
-    project.email_address = address
-    project.email_settings = new
-    await db.commit()
+    try:
+        await store_mailbox(db, project, address, before, new)
+    except HTTPException as exc:
+        return _back(email_error=str(exc.detail))
     return _back(email_connected=address)

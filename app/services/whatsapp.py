@@ -37,6 +37,7 @@ from app.services.conversations import (
     reopen_on_message,
 )
 from app.services.media import contact_photo
+from app.services.project_lock import lock_project
 
 logger = logging.getLogger(__name__)
 
@@ -244,12 +245,14 @@ def service_configured() -> bool:
     return bool(get_settings().WHATSAPP_SERVICE_SECRET)
 
 
-async def _call(method: str, path: str, json: dict[str, Any] | None = None) -> dict[str, Any]:
+async def _call(
+    method: str, path: str, json: dict[str, Any] | None = None, timeout: float = 30
+) -> dict[str, Any]:
     if not service_configured():
         raise WhatsAppError("WhatsApp isn't set up on this server yet (WHATSAPP_SERVICE_SECRET).")
     try:
         async with _client() as client:
-            res = await client.request(method, path, json=json)
+            res = await client.request(method, path, json=json, timeout=timeout)
     except httpx.HTTPError as exc:
         raise WhatsAppError("The WhatsApp service isn't reachable right now. Try again.") from exc
     if res.status_code != 200:
@@ -259,7 +262,7 @@ async def _call(method: str, path: str, json: dict[str, Any] | None = None) -> d
 
 
 async def service_status(project_id: int) -> dict[str, Any]:
-    return await _call("GET", f"/sessions/{project_id}")
+    return await _call("GET", f"/sessions/{project_id}", timeout=3)  # a page waits for it
 
 
 async def service_start(
@@ -308,6 +311,7 @@ async def send_text(
 
 
 async def apply_status(db: AsyncSession, project: Project, event: dict[str, Any]) -> None:
+    await lock_project(db, project)  # a teammate may be saving settings right now
     s = wa_settings(project)
     status = str(event.get("status") or "off")
     now_ms = int(time.time() * 1000)
@@ -367,6 +371,7 @@ async def apply_ack(db: AsyncSession, project: Project, mid: str, ack: int) -> b
 async def save_known_contacts(db: AsyncSession, project: Project, numbers: list[str]) -> int:
     """"Import existing contacts": people already on the phone, whom the bot never answers."""
     clean = sorted({"".join(ch for ch in n if ch.isdigit())[:20] for n in numbers} - {""})
+    await lock_project(db, project)  # a teammate may be saving settings right now
     s = wa_settings(project)
     s["known_numbers"] = clean[:MAX_KNOWN]
     project.whatsapp_settings = s

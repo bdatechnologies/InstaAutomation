@@ -1,14 +1,17 @@
 """Project (workspace) management: create, rename, settings, Instagram disconnect."""
 
+import asyncio
+import json
 import re
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -31,218 +34,20 @@ from app.models.setting import AppSetting
 from app.models.team import ProjectMember
 from app.services.audit import audited
 from app.services.chat_access import SCOPE_MANAGER
+from app.services.chat_settings import CHAT_EDITOR_KEYS, clean_chat_settings
 from app.services.chatbot_rules import clean_chatbot_rules, merge_rules, rule_stats
 from app.services.conversations import schedule_media_cleanup
 from app.services.media.cleanup import delete_unused_media, forget_cached, project_media
+from app.services.project_lock import lock_project
 from app.services.tickets import clean_settings, ticket_settings
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
-_CHAT_EDITOR_KEYS = frozenset(
-    {
-        "title",
-        "color",
-        "header_style",
-        "header_color",
-        "header_color_2",
-        "header_gradient_type",
-        "header_gradient_angle",
-        "header_gradient_height",
-        "header_solid_height",
-        "suggested_articles",
-        "greeting",
-        "avatar_url",
-        "theme",
-        "position",
-        "side_offset",
-        "bottom_offset",
-        "launcher_style",
-        "launcher_label",
-        "launcher_icon",
-        "launcher_logo_url",
-        "input_placeholder",
-        "show_attachments",
-        "show_emoji",
-        "show_voice",
-        "help_tab",
-        "sound_enabled",
-        "springy_messages",
-        "email_ask",
-        "back_time",
-        "end_chat",
-        "bot_name",
-        "privacy_url",
-        "privacy_text",
-        "proactive_enabled",
-        "proactive_message",
-        "proactive_delay_seconds",
-        "proactive_rules",
-        "away_text",
-        "csat_prompt",
-        "home_headline",
-        "home_subtitle",
-        "home_headline_color",
-        "home_subtitle_color",
-        "home_logo_position",
-        "header_align",
-        "header_underline",
-        "header_underline_home",
-        "starter_prompts",
-        "home_links",
-        "home_ask",
-        "home_stretch",
-        "home_cover",
-        "home_cover_url",
-        "help_icons",
-        "response_time_text",
-        "chat_wallpaper",
-        "bubble_style",
-        "font_family",
-        "heading_font",
-        "text_size",
-        "visitor_bubble_color",
-        "bot_bubble_color",
-        "show_powered_by",
-        "powered_by_text",
-        "powered_by_url",
-        "hide_on_paths",
-        "show_only_on_paths",
-        "show_on_mobile",
-    }
+MAX_WEBSITES = 200
+_NEVER_EMPTY = (
+    "name", "ai_chatbot", "ai_inbox", "ai_writing", "ai_system_prompt", "bot_threshold",
+    "handoff_message",
 )
-
-
-_HOME_LINK_ICONS = {"book", "calendar", "sparkles", "tag", "globe", "link"}
-
-
-def clean_proactive_rules(raw: Any) -> list[dict[str, Any]]:
-    """Sanitize URL-targeted proactive message rules."""
-    if not isinstance(raw, list):
-        return []
-    cleaned: list[dict[str, Any]] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        match = str(item.get("match") or "").strip()[:120]
-        message = str(item.get("message") or "").strip()[:160]
-        if not match or not message:
-            continue
-        delay_raw = item.get("delay_seconds")
-        delay: int | None = None
-        if delay_raw is not None and str(delay_raw).strip() != "":
-            try:
-                delay = max(0, min(120, int(delay_raw)))
-            except (TypeError, ValueError):
-                delay = None
-        cleaned.append(
-            {
-                "match": match,
-                "message": message,
-                **({"delay_seconds": delay} if delay is not None else {}),
-            }
-        )
-    return cleaned
-
-
-MAX_PATH_RULES = 30
-
-
-def clean_path_rules(raw: Any) -> list[str]:
-    """Page rules like "/checkout" or "/account/*": one per entry, no blanks or repeats."""
-    if isinstance(raw, str):
-        raw = raw.splitlines()
-    if not isinstance(raw, list):
-        return []
-    out: list[str] = []
-    for item in raw:
-        rule = str(item or "").strip()[:120]
-        if rule and rule not in out:
-            out.append(rule)
-        if len(out) >= MAX_PATH_RULES:
-            break
-    return out
-
-
-MAX_SUGGESTED = 5
-MAX_SUGGESTED_RULES = 10
-
-
-def _article_ids(raw: Any) -> list[int]:
-    out: list[int] = []
-    for item in raw if isinstance(raw, list) else []:
-        try:
-            n = int(item)
-        except (TypeError, ValueError):
-            continue
-        if n > 0 and n not in out:
-            out.append(n)
-        if len(out) >= MAX_SUGGESTED:
-            break
-    return out
-
-
-def clean_suggested(raw: Any) -> dict[str, Any]:
-    """Suggested articles on the widget's Home: a default list, plus lists for certain pages."""
-    raw = raw if isinstance(raw, dict) else {}
-    rules: list[dict[str, Any]] = []
-    for item in raw.get("rules") if isinstance(raw.get("rules"), list) else []:
-        if not isinstance(item, dict):
-            continue
-        page = str(item.get("page") or "").strip()[:120]
-        ids = _article_ids(item.get("article_ids"))
-        if page and ids:
-            rules.append({"page": page, "article_ids": ids})
-        if len(rules) >= MAX_SUGGESTED_RULES:
-            break
-    return {"article_ids": _article_ids(raw.get("article_ids")), "rules": rules}
-
-
-def clean_privacy_url(raw: Any) -> str:
-    """The privacy policy's address: http(s) or a page of the same site; anything else is dropped."""
-    url = str(raw or "").strip()[:300]
-    if not url or re.search(r"\s", url):
-        return ""
-    if url.lower().startswith(("http://", "https://")):
-        return url
-    if url.startswith("/") and not url.startswith("//"):
-        return url
-    if re.match(r"[\w-]+(\.[\w-]+)+([/?#]|$)", url):
-        return f"https://{url}"
-    return ""
-
-
-def clean_home_links(raw: Any) -> list[dict[str, Any]]:
-    """Sanitize custom Home link cards (http/https or relative URLs only)."""
-    if not isinstance(raw, list):
-        return []
-    cleaned: list[dict[str, Any]] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        title = str(item.get("title") or "").strip()[:50]
-        url = str(item.get("url") or "").strip()[:500]
-        if not title or not url:
-            continue
-        if not (url.startswith("https://") or url.startswith("http://") or url.startswith("/")):
-            if "://" not in url and "." in url:
-                url = f"https://{url}"
-            else:
-                continue
-        subtitle = str(item.get("subtitle") or "").strip()[:80]
-        icon = str(item.get("icon") or "link").strip()
-        if icon not in _HOME_LINK_ICONS:
-            icon = "link"
-        new_tab = item.get("new_tab")
-        cleaned.append(
-            {
-                "title": title,
-                "subtitle": subtitle,
-                "url": url,
-                "icon": icon,
-                "new_tab": True if new_tab is None else bool(new_tab),
-            }
-        )
-    return cleaned
 
 
 class ChatEditorUpdate(BaseModel):
@@ -263,16 +68,18 @@ class ProjectCreate(BaseModel):
 
 class ProjectUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
-    ig_token: str | None = None
-    ig_user_id: str | None = None
-    ig_handle: str | None = None
+    ig_token: str | None = Field(default=None, max_length=2000)
+    ig_user_id: str | None = Field(default=None, max_length=64)
+    ig_handle: str | None = Field(default=None, max_length=128)
     ai_chatbot: bool | None = None
     ai_inbox: bool | None = None
     ai_writing: bool | None = None
-    ai_system_prompt: str | None = None
+    ai_system_prompt: str | None = Field(default=None, max_length=20_000)
     bot_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
-    handoff_message: str | None = None
-    widget_origins: list[str] | None = None
+    handoff_message: str | None = Field(default=None, max_length=4000)
+    widget_origins: list[str] | None = Field(default=None, max_length=MAX_WEBSITES)
+    # The websites this person's page showed, so one a teammate added meanwhile is kept.
+    widget_origins_seen: list[str] | None = Field(default=None, max_length=MAX_WEBSITES)
     widget_settings: dict[str, Any] | None = None
     ticket_settings: dict[str, Any] | None = None
 
@@ -294,12 +101,24 @@ def _normalize_origin(value: str) -> str:
         return ""
     if "://" not in value:
         value = f"https://{value}"
-    parts = urlsplit(value)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+        host = (parts.hostname or "").rstrip(".")
+    except ValueError:
+        parts, port, host = None, None, ""
+    if (
+        parts is None
+        or parts.scheme not in ("http", "https")
+        or "@" in parts.netloc
+        or not re.fullmatch(r"[\w-]+(\.[\w-]+)*", host)
+        or len(host) > 253
+    ):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid website: {value}"
+            status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid website: {value[:100]}"
         )
-    return f"{parts.scheme}://{parts.netloc.lower()}"
+    usual = {"http": 80, "https": 443}[parts.scheme]  # browsers never send the usual port
+    return f"{parts.scheme}://{host}" + (f":{port}" if port and port != usual else "")
 
 
 def _summary(p: Project) -> dict[str, Any]:
@@ -531,7 +350,7 @@ def _chat_editor_detail(p: Project) -> dict[str, Any]:
         **_summary(p),
         "widget_key": p.widget_key,
         "widget_settings": {
-            k: v for k, v in ws.items() if k in _CHAT_EDITOR_KEYS or k == "team_chat_editor"
+            k: v for k, v in ws.items() if k in CHAT_EDITOR_KEYS or k == "team_chat_editor"
         },
         "ticket_settings": ticket_settings(p),  # the hours, for "We're back tomorrow at 10 am"
     }
@@ -581,35 +400,11 @@ async def update_chat_editor(
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     project = await _load_chat_editor_project(db, project_id, user)
-    merged = dict(project.widget_settings or {})
-    for k, v in (body.widget_settings or {}).items():
-        if k in _CHAT_EDITOR_KEYS:
-            if k == "home_links":
-                merged[k] = clean_home_links(v)
-            elif k == "proactive_rules":
-                merged[k] = clean_proactive_rules(v)
-            elif k in ("hide_on_paths", "show_only_on_paths"):
-                merged[k] = clean_path_rules(v)
-            elif k == "privacy_url":
-                merged[k] = clean_privacy_url(v)
-            elif k == "suggested_articles":
-                merged[k] = clean_suggested(v)
-            elif k in (
-                "show_on_mobile",
-                "help_tab",
-                "home_ask",
-                "home_stretch",
-                "help_icons",
-                "springy_messages",
-                "email_ask",
-                "back_time",
-                "end_chat",
-            ):
-                merged[k] = bool(v)
-            else:
-                merged[k] = v
-        elif k == "team_chat_editor" and user.get("role") == "admin":
-            merged["team_chat_editor"] = bool(v)
+    changes = clean_chat_settings(body.widget_settings, CHAT_EDITOR_KEYS)
+    if user.get("role") == "admin" and "team_chat_editor" in body.widget_settings:
+        changes["team_chat_editor"] = bool(body.widget_settings["team_chat_editor"])
+    await lock_project(db, project)  # a teammate may be saving something else right now
+    merged = {**(project.widget_settings or {}), **changes}
     project.widget_settings = merged
     await db.commit()
     return _chat_editor_detail(project)
@@ -627,9 +422,10 @@ async def update_project(
 ) -> dict[str, Any]:
     project = await load_project(db, project_id)
     data = body.model_dump(exclude_unset=True)
-    for key in ("ai_chatbot", "ai_inbox", "ai_writing"):
+    for key in _NEVER_EMPTY:
         if key in data and data[key] is None:
             del data[key]
+    await lock_project(db, project)  # a teammate may be saving something else right now
 
     ig_fields: dict[str, str | None] = {
         key: (data.pop(key) or "").strip() or None
@@ -651,58 +447,37 @@ async def update_project(
     for ig_key, ig_value in ig_fields.items():
         setattr(project, ig_key, ig_value)
     if "widget_origins" in data:
-        origins = [_normalize_origin(o) for o in data.pop("widget_origins") or []]
-        project.widget_origins = list(dict.fromkeys(o for o in origins if o))
+        origins = [o for o in map(_normalize_origin, data.pop("widget_origins") or []) if o]
+        seen_sites = data.pop("widget_origins_seen", None)
+        if seen_sites is not None:
+            # Only what this person changed: a website a teammate just added stays.
+            now = project.widget_origins or []
+            origins = [o for o in origins if o in now or o not in seen_sites] + [
+                o for o in now if o not in seen_sites
+            ]
+        project.widget_origins = list(dict.fromkeys(origins))[:MAX_WEBSITES]
+    data.pop("widget_origins_seen", None)
     if "name" in data:
         project.name = data.pop("name").strip()
     if "ticket_settings" in data:
         try:
-            project.ticket_settings = clean_settings(data.pop("ticket_settings") or {})
+            project.ticket_settings = clean_settings(
+                {**ticket_settings(project), **(data.pop("ticket_settings") or {})}
+            )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     if "widget_settings" in data and isinstance(data["widget_settings"], dict):
-        incoming = data["widget_settings"]
-        ws = dict(project.widget_settings or {})
-        # Updates have their own page: an older copy sent along here must not undo it.
-        incoming.pop("updates", None)
-        if isinstance(seen := incoming.pop("chatbot_rules_seen", None), list):
-            # Only what this person changed: a rule a teammate just saved stays.
-            await db.refresh(project, with_for_update={"key_share": True})
-            ws = dict(project.widget_settings or {})
-            incoming["chatbot_rules"] = merge_rules(
-                clean_chatbot_rules(ws.get("chatbot_rules")),
-                clean_chatbot_rules(seen),
-                clean_chatbot_rules(incoming.get("chatbot_rules")),
-            )
-        ws.update(incoming)
-        if "home_links" in incoming:
-            ws["home_links"] = clean_home_links(ws["home_links"])
-        if "proactive_rules" in incoming:
-            ws["proactive_rules"] = clean_proactive_rules(ws["proactive_rules"])
-        for key in ("hide_on_paths", "show_only_on_paths"):
-            if key in incoming:
-                ws[key] = clean_path_rules(ws[key])
-        if "privacy_url" in incoming:
-            ws["privacy_url"] = clean_privacy_url(ws["privacy_url"])
-        if "suggested_articles" in incoming:
-            ws["suggested_articles"] = clean_suggested(ws["suggested_articles"])
-        for key in (
-            "show_on_mobile",
-            "help_tab",
-            "home_ask",
-            "home_stretch",
-            "help_icons",
-            "springy_messages",
-            "email_ask",
-            "back_time",
-            "end_chat",
-            "banners_enabled",
-            "gravatar_photos",
-        ):
-            if key in incoming:
-                ws[key] = bool(ws[key])
-        if "chatbot_rules" in incoming:
-            ws["chatbot_rules"] = clean_chatbot_rules(ws["chatbot_rules"])
+        sent = data["widget_settings"]
+        ws = {**(project.widget_settings or {}), **clean_chat_settings(sent)}
+        # (Updates have their own page: an older copy sent along here doesn't undo it.)
+        if "chatbot_rules" in sent:
+            rules = clean_chatbot_rules(sent["chatbot_rules"])
+            if isinstance(seen := sent.get("chatbot_rules_seen"), list):
+                # Only what this person changed: a rule a teammate just saved stays.
+                rules = merge_rules(
+                    clean_chatbot_rules(ws.get("chatbot_rules")), clean_chatbot_rules(seen), rules
+                )
+            ws["chatbot_rules"] = rules
         ws.pop("sla_settings", None)  # retired: replaced by the overdue alert
         data["widget_settings"] = ws
     for key, value in data.items():
@@ -797,6 +572,27 @@ async def channel_stats(
     "chats_answered" is those that got a bot or team reply after it.
     """
     await load_project(db, project_id)
+    redis, key = get_redis(), f"instaflow:{project_id}:channel-stats:{range_}:{tz_offset_min}"
+    # Counting a busy month takes a moment. Then the answer is shared for a few seconds, so a
+    # whole team with this page open doesn't count the same messages again and again.
+    async with _counting.setdefault(key, asyncio.Lock()):
+        if kept := await redis.get(key):
+            return dict(json.loads(kept))
+        began = time.monotonic()
+        stats = await _count_channels(db, project_id, range_, tz_offset_min)
+        took = time.monotonic() - began
+        if took > 0.2:
+            await redis.set(key, json.dumps(stats), ex=min(30, round(took * 40)))
+    return stats
+
+
+# One count at a time for each graph. (Forgotten once nobody is waiting for it.)
+_counting: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+async def _count_channels(
+    db: AsyncSession, project_id: int, range_: str, tz_offset_min: int
+) -> dict[str, Any]:
     count, step = _STAT_RANGES[range_]
     offset = tz_offset_min * 60_000
     now_ms = int(time.time() * 1000)
@@ -816,42 +612,49 @@ async def channel_stats(
         }
 
     channels: dict[str, dict[str, Any]] = {key: empty() for key in CHANNEL_STAT_KEYS}
-    rows = (
-        await db.execute(
-            select(Message.created_at_ms, Message.role, Lead.channel, Message.subscriber_id)
-            .join(
-                Lead,
-                (Lead.project_id == Message.project_id)
-                & (Lead.subscriber_id == Message.subscriber_id),
-            )
-            .where(
-                Message.project_id == project_id,
-                Lead.is_test.is_(False),
-                Message.created_at_ms >= first_start,
-            )
+    asked = Message.role == "lead"
+    replied = Message.role.in_(("bot", "agent"))
+    # Counted by the database: a busy project has hundreds of thousands of messages a month.
+    per_chat = (
+        select(
+            Lead.channel.label("channel"),
+            func.min(case((asked, Message.created_at_ms))).label("first_ask"),
+            func.max(case((replied, Message.created_at_ms))).label("last_reply"),
         )
-    ).all()
-    first_ask: dict[tuple[str, str], int] = {}  # chat -> its first customer message in range
-    reply_times: dict[tuple[str, str], list[int]] = {}
-    for created_at_ms, role, channel, sid in rows:
-        stats = channels.get(channel or "")
-        idx = (created_at_ms - first_start) // step
-        if stats is None or not 0 <= idx < count:
+        .join(
+            Lead,
+            (Lead.project_id == Message.project_id)
+            & (Lead.subscriber_id == Message.subscriber_id),
+        )
+        .where(
+            Message.project_id == project_id,
+            Lead.is_test.is_(False),
+            Message.created_at_ms >= first_start,
+            Message.created_at_ms < first_start + count * step,
+        )
+    )
+    bucket = ((Message.created_at_ms - first_start) // step).label("bucket")
+    for channel, idx, got, sent in await db.execute(
+        per_chat.with_only_columns(
+            Lead.channel, bucket, func.count(case((asked, 1))), func.count(case((replied, 1)))
+        ).group_by(Lead.channel, bucket)
+    ):
+        if (stats := channels.get(channel or "")) is None:
             continue
-        chat = (channel, sid)
-        if role == "lead":
-            stats["received"][idx] += 1
-            stats["total_received"] += 1
-            first_ask[chat] = min(created_at_ms, first_ask.get(chat, created_at_ms))
-        elif role in ("bot", "agent"):
-            stats["replied"][idx] += 1
-            stats["total_replied"] += 1
-            reply_times.setdefault(chat, []).append(created_at_ms)
-    for chat, asked_at in first_ask.items():
-        stats = channels[chat[0]]
-        stats["chats"] += 1
-        if any(t >= asked_at for t in reply_times.get(chat, ())):
-            stats["chats_answered"] += 1
+        stats["received"][int(idx)] = got
+        stats["replied"][int(idx)] = sent
+        stats["total_received"] += got
+        stats["total_replied"] += sent
+    chats = per_chat.group_by(Lead.channel, Message.subscriber_id).subquery()
+    for channel, total, answered in await db.execute(
+        select(
+            chats.c.channel,
+            func.count(chats.c.first_ask),
+            func.count(case((chats.c.last_reply >= chats.c.first_ask, 1))),
+        ).group_by(chats.c.channel)
+    ):
+        if (stats := channels.get(channel or "")) is not None:
+            stats["chats"], stats["chats_answered"] = total, answered
     return {
         "range": range_,
         "step_ms": step,
@@ -887,35 +690,32 @@ async def instagram_stats(
         }
         cur += timedelta(days=1)
 
-    rows = (
-        await db.execute(
-            select(Message.created_at_ms, Message.role)
-            .join(
-                Lead,
-                (Lead.project_id == Message.project_id)
-                & (Lead.subscriber_id == Message.subscriber_id),
-            )
-            .where(
-                Message.project_id == project_id,
-                Lead.channel == "instagram",
-                Lead.is_test.is_(False),
-                Message.created_at_ms >= since_ms,
-            )
-        )
-    ).all()
-
+    asked = Message.role == "lead"
+    replied = Message.role.in_(("bot", "agent"))
+    day = (Message.created_at_ms // DAY_MS).label("day")
     total_sent = 0
     total_received = 0
-    for created_at_ms, role in rows:
-        day_key = datetime.fromtimestamp(created_at_ms / 1000, UTC).date().isoformat()
-        if day_key not in buckets:
+    for number, sent, got in await db.execute(
+        select(day, func.count(case((replied, 1))), func.count(case((asked, 1))))
+        .join(
+            Lead,
+            (Lead.project_id == Message.project_id)
+            & (Lead.subscriber_id == Message.subscriber_id),
+        )
+        .where(
+            Message.project_id == project_id,
+            Lead.channel == "instagram",
+            Lead.is_test.is_(False),
+            Message.created_at_ms >= since_ms,
+        )
+        .group_by(day)
+    ):
+        key = datetime.fromtimestamp(int(number) * DAY_MS / 1000, UTC).date().isoformat()
+        if key not in buckets:
             continue
-        if role in ("bot", "agent"):
-            buckets[day_key]["sent"] += 1
-            total_sent += 1
-        elif role == "lead":
-            buckets[day_key]["received"] += 1
-            total_received += 1
+        buckets[key]["sent"], buckets[key]["received"] = sent, got
+        total_sent += sent
+        total_received += got
 
     return {
         "days": days,

@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { EmptyState } from './EmptyState';
 import { BoneRows } from './Skeleton';
-import { api, downloadFile, jsonBody } from '../api';
+import { downloadFile, jsonBody, problemText, tryApi as api } from '../api';
 import { MobileBottomSheet, SheetGroup, SheetRow } from './MobileBottomSheet';
 import { InfoTip, Switch } from './SettingsUi';
 import { PageTour, TourButton, useTour, type TourStep } from './PageTour';
@@ -739,8 +739,9 @@ function BannerStats({ banner, onChanged }: { banner: Banner; onChanged: () => v
   }, [banner.id, banner.design.action]);
 
   const reset = async () => {
-    await api(`/api/banners/${banner.id}/reset-stats`, { method: 'POST' });
+    const res = await api(`/api/banners/${banner.id}/reset-stats`, { method: 'POST' });
     setConfirmReset(false);
+    if (!res.ok) return setMsg(await problemText(res));
     onChanged();
   };
 
@@ -838,7 +839,10 @@ export function BannersPage({
       const list: Banner[] = await res.json();
       setBanners(list);
       setEditing((cur) => (cur && cur !== 'new' ? list.find((b) => b.id === cur.id) ?? null : cur));
-    } else setBanners([]);
+    } else {
+      setBanners((cur) => cur ?? []); // what is on screen stays: they are not gone
+      setError(await problemText(res, 'Couldn’t load the banners. Try again.'));
+    }
   }, []);
 
   useEffect(() => {
@@ -881,7 +885,9 @@ export function BannersPage({
   };
 
   const remove = async (id: number) => {
-    await api(`/api/banners/${id}`, { method: 'DELETE' });
+    setError(null);
+    const res = await api(`/api/banners/${id}`, { method: 'DELETE' });
+    if (!res.ok) setError(await problemText(res, 'Couldn’t delete the banner. Try again.'));
     setConfirmDelete(null);
     await load();
   };

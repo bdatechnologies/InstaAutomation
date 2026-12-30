@@ -13,6 +13,7 @@ import { SlidingPill } from './SlidingPill';
 import { usePhone } from './SwipeChatRow';
 import OverlayScrollbar from './OverlayScrollbar';
 import { smallPhoto } from '../smallPhoto';
+import { Toast } from './Toast';
 
 interface ReportData {
   days: number;
@@ -88,7 +89,12 @@ interface ReportData {
 }
 
 const RANGES = [7, 30, 90] as const;
+/** Teammates listed before "Show all". */
+const FIRST_PEOPLE = 12;
 const card = 'bg-white/[0.04] border border-white/[0.03] rounded-[22px] p-5 max-md:p-4';
+
+/** From two days on, "3.5d" is easier to read than "84h". */
+const DAYS_FROM = 2 * 86_400_000;
 
 function formatDuration(ms: number | null): string {
   if (ms === null || ms < 0) return '—';
@@ -96,6 +102,7 @@ function formatDuration(ms: number | null): string {
   if (sec < 60) return `${sec}s`;
   const min = Math.round(sec / 60);
   if (min < 60) return `${min}m`;
+  if (ms >= DAYS_FROM) return `${(ms / 86_400_000).toFixed(1).replace(/\.0$/, '')}d`;
   const hr = (min / 60).toFixed(1).replace(/\.0$/, '');
   return `${hr}h`;
 }
@@ -105,12 +112,20 @@ function durationOnTheWay(ms: number, to: number): string {
   if (ms === to) return formatDuration(to);
   if (to < 59_500) return `${Math.round(ms / 1000)}s`;
   if (Math.round(to / 60_000) < 60) return `${Math.round(ms / 60_000)}m`;
+  if (to >= DAYS_FROM) return `${(ms / 86_400_000).toFixed(1).replace(/\.0$/, '')}d`;
   return `${(ms / 3_600_000).toFixed(1).replace(/\.0$/, '')}h`;
 }
 
 export function ReportsPage({ projectId }: { projectId: number }) {
   const [days, setDays] = useKeptState<number>('reports.days', 7);
   const [exporting, setExporting] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [allPeople, setAllPeople] = useState(false);
+  useEffect(() => {
+    if (!note) return;
+    const timer = window.setTimeout(() => setNote(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [note]);
   const [data, setData] = useState<ReportData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -129,7 +144,7 @@ export function ReportsPage({ projectId }: { projectId: number }) {
       `/api/exports/chats.csv?days=${days}&tz_offset_min=${TZ_OFFSET_MIN}${teamQuery}`,
     );
     setExporting(false);
-    if (err) window.alert(err);
+    if (err) setNote(err);
   };
 
   useEffect(() => {
@@ -212,6 +227,7 @@ export function ReportsPage({ projectId }: { projectId: number }) {
 
   return (
     <div className="space-y-5">
+      {note && <Toast text={note} />}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="max-md:w-full flex items-center justify-between gap-3">
         <div>
@@ -268,6 +284,11 @@ export function ReportsPage({ projectId }: { projectId: number }) {
           </button>
         </div>
       )}
+      {/* A long period can take a moment: the old numbers step back until the new ones are here. */}
+      <div
+        aria-busy={loading}
+        className={`space-y-5 transition-opacity duration-200 ${loading && data ? 'opacity-50 delay-200' : ''}`}
+      >
       <div className="grid grid-cols-2 xl:grid-cols-4 gap-2.5 md:gap-3.5 max-md:*:p-4">
         <div className={card}>
           <div className="flex items-center justify-between text-xs text-zinc-400">
@@ -565,7 +586,7 @@ export function ReportsPage({ projectId }: { projectId: number }) {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/[0.05]">
-                  {data.team.map((m) => (
+                  {(allPeople ? data.team : data.team.slice(0, FIRST_PEOPLE)).map((m) => (
                     <tr key={m.username}>
                       <td className="py-2.5 pr-2">
                         <div className="flex items-center gap-2 min-w-0">
@@ -593,6 +614,15 @@ export function ReportsPage({ projectId }: { projectId: number }) {
                   ))}
                 </tbody>
               </table>
+              {data.team.length > FIRST_PEOPLE && (
+                <button
+                  type="button"
+                  onClick={() => setAllPeople((all) => !all)}
+                  className="apple-press mt-2 min-h-[36px] rounded-full bg-white/[0.06] px-4 text-[13px] text-zinc-200 hover:bg-white/[0.1]"
+                >
+                  {allPeople ? 'Show fewer' : `Show all ${data.team.length}`}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -678,6 +708,8 @@ export function ReportsPage({ projectId }: { projectId: number }) {
           </div>
         </div>
       )}
+
+      </div>
 
       {/* Bot & Knowledge Health (moved from Knowledge page) */}
       <BotHealthCard projectId={projectId} />

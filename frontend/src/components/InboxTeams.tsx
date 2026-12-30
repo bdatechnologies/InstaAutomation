@@ -74,7 +74,8 @@ export function InboxTeamsCard() {
 
   const load = useCallback(async () => {
     const [t, p] = await Promise.all([api('/api/inbox/teams'), api('/api/inbox/teams/people')]);
-    setTeams(t.ok ? await t.json() : []);
+    if (t.ok) setTeams(await t.json());
+    else setError('Couldn’t load the teams. Check your connection and open this page again.');
     if (p.ok) setPeople(await p.json());
   }, []);
 

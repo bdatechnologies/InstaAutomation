@@ -1,22 +1,24 @@
 """Teams: admins make named groups of teammates; chats can then be given to a team."""
 
 import time
+from collections.abc import Collection
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, false, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_inbox_project, get_project
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.models.inbox_team import InboxTeam
+from app.models.lead import Lead
 from app.models.project import Project
 from app.models.team import ProjectMember, TeamUser
 from app.services.audit import audited
 from app.services.chat_access import SCOPE_TEAMS, team_only_scopes
-from app.services.project_lock import lock_project
+from app.services.project_lock import lock_accounts, lock_project
 
 router = APIRouter(prefix="/api/inbox/teams", tags=["inbox-teams"])
 
@@ -67,6 +69,14 @@ async def project_teams(db: AsyncSession, project_id: int) -> list[InboxTeam]:
     )
 
 
+def given_to_team(team: str, known: Collection[int]) -> ColumnElement[bool]:
+    """Contacts whose chat is with this team now. "none": with no team, or one that was deleted."""
+    now = Lead.metadata_json["team_id"].as_integer()
+    if team == "none":
+        return or_(now.is_(None), now.not_in(list(known)))
+    return now == int(team) if int(team) in known else false()
+
+
 async def _with_access(db: AsyncSession, project: Project) -> set[str]:
     """Everyone who can open this project's Inbox: main admin, extra admins, members."""
     members = (
@@ -100,6 +110,8 @@ async def _grant_access(
     """Give these teammates access to the project (only the ones being added to the team).
     Admins only: a manager runs the project but doesn't decide who gets into it."""
     wanted = {m.strip() for m in members or []}
+    if usernames:
+        await lock_accounts(db)  # an admin may be giving, or taking away, the same access
     have = await _with_access(db, project)
     for name in dict.fromkeys(u.strip() for u in usernames):
         if not name or name not in wanted or name in have:
@@ -220,6 +232,8 @@ async def create_team(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=f"You can have up to {MAX_TEAMS} teams"
         )
+    if body.members:
+        await lock_accounts(db)
     name = _clean_name(body.name)
     await _check_unique(db, project, name, None)
     await _grant_access(db, project, user, body.grant_access, body.members)
@@ -246,6 +260,8 @@ async def update_team(
 ) -> dict[str, Any]:
     """Rename a team or change who is in it (admins and the project's manager)."""
     await lock_project(db, project)
+    if body.members is not None:
+        await lock_accounts(db)  # nobody leaves while they are being put in the team
     team = await _team(db, project, team_id)
     if body.name is not None:
         name = _clean_name(body.name)
@@ -272,6 +288,7 @@ async def delete_team(
     project: Project = Depends(get_project),
 ) -> Response:
     """Delete a team. Its chats simply have no team any more (admins and the manager)."""
+    await lock_project(db, project)
     team = await _team(db, project, team_id)
     await db.delete(team)
     await db.commit()

@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -138,12 +138,15 @@ def _still_with(rec: HandedOver, assignee: str | None, team_id: int | None) -> b
 async def open_work(db: AsyncSession, project_id: int) -> dict[str, dict[str, int]]:
     """Open chats and tickets per username, including people who can't sign in any more."""
     out: dict[str, dict[str, int]] = {}
-    leads = _open_leads(project_id).with_only_columns(Lead.metadata_json["assigned_to"].as_string())
-    tickets = _open_tickets(project_id).with_only_columns(Ticket.assignee)
-    for kind, stmt in (("chats", leads), ("tickets", tickets)):
-        for name in (await db.scalars(stmt)).all():
+    chat_with = Lead.metadata_json["assigned_to"].as_string()
+    for kind, stmt, who in (
+        ("chats", _open_leads(project_id), chat_with),
+        ("tickets", _open_tickets(project_id), Ticket.assignee),
+    ):
+        each = stmt.with_only_columns(who, func.count()).group_by(who)
+        for name, n in (await db.execute(each)).all():
             if name:
-                out.setdefault(name, {"chats": 0, "tickets": 0})[kind] += 1
+                out.setdefault(name, {"chats": 0, "tickets": 0})[kind] = n
     return out
 
 

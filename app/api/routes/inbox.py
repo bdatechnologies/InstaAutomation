@@ -315,34 +315,23 @@ async def list_inbox_team(
         select(AppSetting).where(AppSetting.key == f"user_avatar:{settings.ADMIN_USERNAME}")
     )
 
-    open_chats: dict[str, int] = {}
-    lead_metas = (
-        await db.scalars(
-            select(Lead.metadata_json).where(
-                Lead.project_id == project.id,
-                Lead.conversation_status != "closed",
-                Lead.status != BLOCKED,
-            )
+    chat_with = Lead.metadata_json["assigned_to"].as_string()
+    chats_each = await db.execute(
+        select(chat_with, func.count())
+        .where(
+            Lead.project_id == project.id,
+            Lead.conversation_status != "closed",
+            Lead.status != BLOCKED,
         )
-    ).all()
-    for meta in lead_metas:
-        assignee = (meta or {}).get("assigned_to") if isinstance(meta, dict) else None
-        if assignee:
-            open_chats[assignee] = open_chats.get(assignee, 0) + 1
-
-    open_tickets: dict[str, int] = {}
-    ticket_assignees = (
-        await db.scalars(
-            select(Ticket.assignee).where(
-                Ticket.project_id == project.id,
-                Ticket.status == ticket_svc.OPEN,
-                Ticket.assignee.is_not(None),
-            )
-        )
-    ).all()
-    for assignee in ticket_assignees:
-        if assignee:
-            open_tickets[assignee] = open_tickets.get(assignee, 0) + 1
+        .group_by(chat_with)
+    )
+    open_chats: dict[str, int] = {name: n for name, n in chats_each.all() if name}
+    tickets_each = await db.execute(
+        select(Ticket.assignee, func.count())
+        .where(Ticket.project_id == project.id, Ticket.status == ticket_svc.OPEN)
+        .group_by(Ticket.assignee)
+    )
+    open_tickets: dict[str, int] = {name: n for name, n in tickets_each.all() if name}
 
     away = await away_usernames()
     online = await app_usernames()

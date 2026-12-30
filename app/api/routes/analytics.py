@@ -9,14 +9,14 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, delete, desc, false, func, or_, select
+from sqlalchemy import and_, delete, desc, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_project
-from app.api.routes.inbox_teams import project_teams
+from app.api.routes.inbox_teams import given_to_team, project_teams
 from app.core.config import get_settings
-from app.core.database import get_db
+from app.core.database import get_db, room_to_count
 from app.core.live import tell_after_commit
 from app.models.comment import CommentEvent
 from app.models.flow import Flow, FlowSend
@@ -33,6 +33,7 @@ from app.services.audit import audited
 from app.services.chat_rounds import load_rounds, only_these, period_start_ms
 from app.services.contact_list import NAMED, Channel, Moment, last_active, matching
 from app.services.conversations import delete_conversation, schedule_media_cleanup
+from app.services.shared_result import in_turns, shared_result
 from app.services.tickets import ACTIVE
 
 router = APIRouter(prefix="/api", tags=["analytics"])
@@ -323,6 +324,16 @@ async def get_reports(
     `team` narrows everything to one team's chats ("none": chats with no team). A chat
     counts for the team it is given to now.
     """
+    return await shared_result(
+        f"instaflow:{project.id}:report:{days}:{tz_offset_min}:{team or 'all'}",
+        lambda: _count_report(db, project, days, tz_offset_min, team),
+    )
+
+
+async def _count_report(
+    db: AsyncSession, project: Project, days: int, tz_offset_min: int, team: str | None
+) -> dict[str, Any]:
+    await room_to_count(db)
     pid = project.id
     now_ms = int(time.time() * 1000)
     since_ms = period_start_ms(now_ms, days, tz_offset_min)
@@ -335,7 +346,21 @@ async def get_reports(
         tid = ld.team_id
         return tid if tid in team_names else None
 
-    # Only the columns the report reads: with tens of thousands of chats, whole rows take seconds.
+    in_report: list[Any] = [Lead.project_id == pid, Lead.is_test.is_(False)]
+    if team is not None:
+        in_report.append(given_to_team(team, team_names))
+
+    lately = select(Message.subscriber_id).where(
+        Message.project_id == pid, Message.created_at_ms >= since_ms
+    )
+    rated_at = func.coalesce(Ticket.resolved_at_ms, Ticket.updated_at_ms, Ticket.created_at_ms)
+    rated = (
+        Ticket.project_id == pid,
+        Ticket.rating.between(1, 5),
+        rated_at >= since_ms,
+    )
+    # Only the chats this period is about, and only the columns the report reads: with years of
+    # chats, reading them all takes seconds.
     leads: list[Any] = list(
         (
             await db.execute(
@@ -353,19 +378,30 @@ async def get_reports(
                         Lead.metadata_json[key].label(key)
                         for key in ("team_id", "assigned_to", "conversation_rating")
                     ),
-                ).where(Lead.project_id == pid, Lead.is_test.is_(False))
+                ).where(
+                    *in_report,
+                    or_(
+                        Lead.closed_at >= since_ms,
+                        Lead.metadata_json["conversation_rating"]["rated_at_ms"].as_float()
+                        >= since_ms,
+                        Lead.subscriber_id.in_(lately),
+                        Lead.subscriber_id.in_(select(Ticket.subscriber_id).where(*rated)),
+                    ),
+                )
             )
         ).all()
     )
-    in_report = [Lead.project_id == pid, Lead.is_test.is_(False)]
-    if team is not None:
-        wanted = None if team == "none" else int(team)
-        leads = [ld for ld in leads if team_of(ld) == wanted]
-        given_to = Lead.metadata_json["team_id"].as_integer()
-        if wanted is None:
-            in_report.append(or_(given_to.is_(None), given_to.not_in(list(team_names))))
-        else:
-            in_report.append(given_to == wanted if wanted in team_names else false())
+    # As the Inbox counts them.
+    team_now = Lead.metadata_json["team_id"].as_integer()
+    open_by_team: Counter[int | None] = Counter()
+    for tid, count in (
+        await db.execute(
+            select(team_now, func.count())
+            .where(*in_report, Lead.conversation_status == "open", Lead.status != "blocked")
+            .group_by(team_now)
+        )
+    ).all():
+        open_by_team[tid if tid in team_names else None] += count
     lead_by_sub = {ld.subscriber_id: ld for ld in leads}
 
     in_report += only_these(lead_by_sub)
@@ -473,7 +509,7 @@ async def get_reports(
     sub_close_diff: dict[str, int] = {}
 
     admin_uname = get_settings().ADMIN_USERNAME
-    for sub_id, wrote in per_sub.items():
+    async for sub_id, wrote in in_turns(per_sub.items()):
         first_lead = min((w.first_ms for w in wrote if w.role == "lead"), default=None)
         first_any_reply = min(
             (w.first_ms for w in wrote if w.role in ("bot", "agent")), default=None
@@ -487,7 +523,8 @@ async def get_reports(
                 agent_replies[author_key] = agent_replies.get(author_key, 0) + w.messages
                 agent_subs.setdefault(author_key, set()).add(sub_id)
 
-    for sub_id, rnd in (await load_rounds(db, pid, lead_by_sub, since_ms)).items():
+    rounds = await load_rounds(db, pid, lead_by_sub, since_ms)
+    async for sub_id, rnd in in_turns(rounds.items()):
         ld = lead_by_sub[sub_id]
         first_team = rnd.first_team_reply
         wait = rnd.team_wait_ms
@@ -504,12 +541,8 @@ async def get_reports(
                 closed_answered += 1
                 bot_solved += rnd.solved_by_bot
 
-    def is_open(ld: Any) -> bool:  # as the Inbox counts them
-        return ld.conversation_status == "open" and ld.status != "blocked"
-
-    open_count = sum(1 for ld in leads if is_open(ld))
     closed_in_range = 0
-    for ld in leads:
+    async for ld in in_turns(leads):
         if ld.conversation_status == "closed" and ld.closed_at and ld.closed_at >= since_ms:
             closed_in_range += 1
             owner = ld.assigned_to
@@ -576,21 +609,20 @@ async def get_reports(
     rating_values: list[int] = []
     recent_ratings: list[dict[str, Any]] = []
 
-    tickets = list(
-        (
-            await db.scalars(
-                select(Ticket).where(
-                    Ticket.project_id == pid,
-                    Ticket.rating.is_not(None),
-                )
-            )
-        ).all()
-    )
-    tickets = [tk for tk in tickets if tk.subscriber_id in lead_by_sub]
+    tickets = (
+        await db.execute(
+            select(
+                Ticket.id,
+                Ticket.subscriber_id,
+                Ticket.rating,
+                Ticket.rating_comment,
+                rated_at.label("at_ms"),
+            ).where(*rated)
+        )
+    ).all()
     sub_ratings: dict[str, list[int]] = {}
     for tk in tickets:
-        at_ms = tk.resolved_at_ms or tk.updated_at_ms or tk.created_at_ms
-        if at_ms >= since_ms and tk.rating is not None and 1 <= tk.rating <= 5:
+        if tk.subscriber_id in lead_by_sub:
             sub_ratings.setdefault(tk.subscriber_id, []).append(int(tk.rating))
             dist[str(tk.rating)] += 1
             rating_values.append(int(tk.rating))
@@ -600,7 +632,7 @@ async def get_reports(
                     "label": f"#TKT-{tk.id}",
                     "rating": int(tk.rating),
                     "comment": tk.rating_comment,
-                    "at_ms": at_ms,
+                    "at_ms": tk.at_ms,
                 }
             )
 
@@ -638,11 +670,11 @@ async def get_reports(
 
     for t in teams:
         bucket(t.id)
-    for ld in leads:
+    for tid, count in open_by_team.items():
+        bucket(tid)["open"] = count
+    async for ld in in_turns(leads):
         b = bucket(team_of(ld))
         sid = ld.subscriber_id
-        if is_open(ld):
-            b["open"] += 1
         if ld.conversation_status == "closed" and ld.closed_at and ld.closed_at >= since_ms:
             b["closed"] += 1
         if sid in per_sub:
@@ -680,7 +712,7 @@ async def get_reports(
             "inbound_messages": inbound_count,
             "bot_replies": bot_count,
             "human_replies": human_count,
-            "open_conversations": open_count,
+            "open_conversations": sum(open_by_team.values()),
             "closed_conversations": closed_in_range,
             "median_first_reply_ms": int(median(first_reply_diffs)) if first_reply_diffs else None,
             "median_human_reply_ms": int(median(human_reply_diffs)) if human_reply_diffs else None,
@@ -726,7 +758,13 @@ async def _field_breakdown(
     chat_values: list[dict[str, Any]] = []
     if any(f["applies_to"] == "chat" for f in fields):
         filled = select(Lead.subscriber_id, Lead.metadata_json["fields"]).where(
-            Lead.project_id == project.id, Lead.is_test.is_(False)
+            Lead.project_id == project.id,
+            Lead.is_test.is_(False),
+            Lead.subscriber_id.in_(
+                select(Message.subscriber_id).where(
+                    Message.project_id == project.id, Message.created_at_ms >= since_ms
+                )
+            ),
         )
         chat_values = [
             answers or {} for sid, answers in (await db.execute(filled)).all() if sid in active_subs

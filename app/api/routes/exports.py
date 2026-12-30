@@ -4,18 +4,17 @@ import asyncio
 import csv
 import io
 import time
-from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
-from sqlalchemy import desc, func, select
+from sqlalchemy import case, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_inbox_project, get_project
-from app.api.routes.inbox_teams import project_teams
-from app.core.database import get_db
+from app.api.routes.inbox_teams import given_to_team, project_teams
+from app.core.database import get_db, room_to_count
 from app.models.lead import Lead, LeadTag
 from app.models.message import Message
 from app.models.project import Project
@@ -27,7 +26,7 @@ from app.services.contact_list import Channel, Moment, matching
 
 router = APIRouter(prefix="/api/exports", tags=["exports"])
 
-MAX_REPORT_MESSAGES = 200_000
+TAG_SPLIT = "\x1f"  # tags may have commas
 MAX_TRANSCRIPT_MESSAGES = 5_000
 WHO = {"lead": "Customer", "bot": "Bot", "agent": "Team"}
 CHANNEL = {"web": "Chatbot", "instagram": "Instagram", "email": "Email", "whatsapp": "WhatsApp", "telegram": "Telegram"}
@@ -68,7 +67,7 @@ def _local(ms: int | None, tz_offset_min: int) -> str:
     return at.strftime("%Y-%m-%d %H:%M")
 
 
-def _name(lead: Lead) -> str:
+def _name(lead: Any) -> str:
     return lead.first_name or (f"@{lead.username}" if lead.username else "") or "Visitor"
 
 
@@ -81,22 +80,20 @@ def _ascii_slug(text: str) -> str:
     return "".join(c if c.isascii() and c.isalnum() else "-" for c in text).strip("-")
 
 
-async def _tags(db: AsyncSession, project_id: int) -> dict[str, list[str]]:
-    rows = (
-        await db.execute(
-            select(LeadTag.subscriber_id, LeadTag.tag).where(LeadTag.project_id == project_id)
+def _tags_of_lead() -> Any:
+    return (
+        select(func.aggregate_strings(LeadTag.tag, TAG_SPLIT))
+        .where(
+            LeadTag.project_id == Lead.project_id, LeadTag.subscriber_id == Lead.subscriber_id
         )
-    ).all()
-    tags: dict[str, list[str]] = defaultdict(list)
-    for sid, tag in rows:
-        tags[sid].append(tag)
-    return tags
+        .correlate(Lead)
+        .scalar_subquery()
+    )
 
 
-def _rating(lead: Lead) -> tuple[Any, Any]:
-    cr = (lead.metadata_json or {}).get("conversation_rating")
-    if isinstance(cr, dict) and isinstance(cr.get("rating"), int):
-        return cr["rating"], cr.get("comment") or ""
+def _rating(given: Any) -> tuple[Any, Any]:
+    if isinstance(given, dict) and isinstance(given.get("rating"), int):
+        return given["rating"], given.get("comment") or ""
     return "", ""
 
 
@@ -115,15 +112,6 @@ async def export_contacts(
     project: Project = Depends(get_project),
 ) -> Response:
     """Every contact matching the Contacts page's search, channel, tag and period."""
-    split = "\x1f"  # tags may have commas
-    tags = (
-        select(func.aggregate_strings(LeadTag.tag, split))
-        .where(
-            LeadTag.project_id == Lead.project_id, LeadTag.subscriber_id == Lead.subscriber_id
-        )
-        .correlate(Lead)
-        .scalar_subquery()
-    )
     found = await db.stream(
         select(
             Lead.first_name,
@@ -135,7 +123,7 @@ async def export_contacts(
             Lead.conversation_status,
             Lead.created_at,
             Lead.last_inbound_at,
-            tags.label("tags"),
+            _tags_of_lead().label("tags"),
         )
         .where(*matching(project.id, q, channel, tag, from_ms, to_ms))
         .order_by(desc(Lead.created_at))
@@ -158,7 +146,7 @@ async def export_contacts(
                     p.email,
                     p.phone,
                     CHANNEL.get(p.channel, p.channel),
-                    ", ".join(sorted((p.tags or "").split(split))),
+                    ", ".join(sorted((p.tags or "").split(TAG_SPLIT))),
                     "Blocked" if p.status == "blocked" else p.conversation_status.title(),
                     _local(_ts_ms(p.created_at), tz_offset_min),
                     _local(p.last_inbound_at, tz_offset_min),
@@ -186,93 +174,95 @@ async def export_chats(
     project: Project = Depends(get_project),
 ) -> Response:
     """One row per chat with any message in the last `days` days (for the Reports page)."""
+    await room_to_count(db)
     since_ms = period_start_ms(int(time.time() * 1000), days, tz_offset_min)
-    msgs = (
-        await db.execute(
-            select(Message.subscriber_id, Message.role, Message.created_at_ms)
-            .where(Message.project_id == project.id, Message.created_at_ms >= since_ms)
-            .order_by(Message.created_at_ms)
-            .limit(MAX_REPORT_MESSAGES)
+    # The database adds up each chat: reading a busy year's messages here took too long, and
+    # held up everyone else.
+    in_period = (Message.project_id == project.id, Message.created_at_ms >= since_ms)
+    from_customer = case((Message.role == "lead", Message.created_at_ms))
+    chats = (
+        select(
+            Message.subscriber_id.label("sid"),
+            func.min(Message.created_at_ms).label("first"),
+            func.max(Message.created_at_ms).label("last"),
+            func.count().label("total"),
+            func.count(from_customer).label("customer"),
+            func.min(from_customer).label("asked"),
         )
-    ).all()
-    per_chat: dict[str, dict[str, Any]] = {}
-    for sid, role, at in msgs:
-        c = per_chat.setdefault(
-            sid, {"first": at, "last": at, "total": 0, "customer": 0, "asked": None, "reply": None}
+        .where(*in_period)
+        .group_by(Message.subscriber_id)
+        .cte("chats")
+    )
+    # The team's first reply after the customer first wrote.
+    replies = (
+        select(Message.subscriber_id.label("sid"), func.min(Message.created_at_ms).label("reply"))
+        .join(chats, chats.c.sid == Message.subscriber_id)
+        .where(*in_period, Message.role == "agent", Message.created_at_ms >= chats.c.asked)
+        .group_by(Message.subscriber_id)
+        .subquery()
+    )
+    wanted: list[Any] = [Lead.project_id == project.id, Lead.is_test.is_(False)]
+    if team is not None:
+        wanted.append(given_to_team(team, {t.id for t in await project_teams(db, project.id)}))
+    found = await db.stream(
+        select(
+            Lead.first_name,
+            Lead.username,
+            Lead.email,
+            Lead.channel,
+            Lead.status,
+            Lead.conversation_status,
+            Lead.metadata_json["assigned_to"].as_string().label("assigned_to"),
+            Lead.metadata_json["conversation_rating"].label("rating"),
+            Lead.metadata_json["fields"].label("fields"),
+            _tags_of_lead().label("tags"),
+            chats,
+            replies.c.reply,
         )
-        c["last"] = at
-        c["total"] += 1
-        if role == "lead":
-            c["customer"] += 1
-            if c["asked"] is None:
-                c["asked"] = at
-        elif role == "agent" and c["asked"] is not None and c["reply"] is None:
-            c["reply"] = at  # the team's first reply after the customer first wrote
-    lead_rows = list(
-        (
-            await db.scalars(
-                select(Lead).where(
-                    Lead.project_id == project.id,
-                    Lead.subscriber_id.in_(list(per_chat)),
-                    Lead.is_test.is_(False),
-                )
-            )
-        ).all()
-    ) if per_chat else []
-    if team is not None and lead_rows:
-        team_ids = {t.id for t in await project_teams(db, project.id)}
-        wanted = None if team == "none" else int(team)
-        lead_rows = [
-            ld
-            for ld in lead_rows
-            if (
-                (ld.metadata_json or {}).get("team_id")
-                if (ld.metadata_json or {}).get("team_id") in team_ids
-                else None
-            )
-            == wanted
-        ]
-    leads = {lead.subscriber_id: lead for lead in lead_rows}
-    tags = await _tags(db, project.id)
+        .join(chats, chats.c.sid == Lead.subscriber_id)
+        .outerjoin(replies, replies.c.sid == Lead.subscriber_id)
+        .where(*wanted)
+        .order_by(chats.c.last.desc(), chats.c.sid)
+        .execution_options(yield_per=2000)
+    )
     chat_fields = cf.definitions(project.custom_fields, "chat")
-    rows: list[list[Any]] = []
-    for sid, c in sorted(per_chat.items(), key=lambda kv: -kv[1]["last"]):
-        lead = leads.get(sid)
-        if lead is None:
-            continue
-        rating, comment = _rating(lead)
-        first_reply = (
-            round((c["reply"] - c["asked"]) / 60000, 1) if c["reply"] and c["asked"] else ""
-        )
-        rows.append(
-            [
-                _name(lead),
-                lead.username or "",
-                lead.email or "",
-                CHANNEL.get(lead.channel, lead.channel),
-                "Blocked" if lead.status == "blocked" else lead.conversation_status.title(),
-                (lead.metadata_json or {}).get("assigned_to") or "",
-                ", ".join(sorted(tags.get(sid, []))),
-                _local(c["first"], tz_offset_min),
-                _local(c["last"], tz_offset_min),
-                first_reply,
-                c["total"],
-                c["customer"],
-                rating,
-                comment,
-                *[
-                    cf.display(f, ((lead.metadata_json or {}).get("fields") or {}).get(f["id"]))
-                    for f in chat_fields
-                ],
-            ]
-        )
-    header = [
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow([
         "Contact", "Username", "Email", "Channel", "Status", "Assigned to", "Tags",
         "First message", "Last message", "First reply (minutes)", "Messages",
         "Customer messages", "Rating (1-5)", "Rating comment",
         *[f["label"] for f in chat_fields],
-    ]
-    return _csv(header, rows, f"{_slug(project)}-chats-last-{days}-days.csv")
+    ])
+
+    def write(rows: Any) -> None:
+        for c in rows:
+            rating, comment = _rating(c.rating)
+            waited = c.reply is not None and c.asked is not None
+            writer.writerow([
+                _cell(v)
+                for v in (
+                    _name(c),
+                    c.username or "",
+                    c.email or "",
+                    CHANNEL.get(c.channel, c.channel),
+                    "Blocked" if c.status == "blocked" else c.conversation_status.title(),
+                    c.assigned_to or "",
+                    ", ".join(sorted(c.tags.split(TAG_SPLIT))) if c.tags else "",
+                    _local(c.first, tz_offset_min),
+                    _local(c.last, tz_offset_min),
+                    round((c.reply - c.asked) / 60000, 1) if waited else "",
+                    c.total,
+                    c.customer,
+                    rating,
+                    comment,
+                    *[cf.display(f, (c.fields or {}).get(f["id"])) for f in chat_fields],
+                )
+            ])
+
+    async for rows in found.partitions():
+        await asyncio.to_thread(write, rows)
+    return _csv_file(out.getvalue(), f"{_slug(project)}-chats-last-{days}-days.csv")
 
 
 @router.get(

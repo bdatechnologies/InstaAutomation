@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.knowledge import BotReplyLog
 from app.models.lead import Lead
 from app.models.message import Message
+from app.services.shared_result import in_turns
 
 DAY_MS = 86_400_000
 FEW_CHATS = 500
@@ -186,7 +187,7 @@ async def load_rounds(
             summed[sid] = (lead_ms, bot_ms, agent_ms)
             if at is not None and (rnd := round_of(sid, at)) is not None:
                 rnd.messages.append((role, at, author))
-    for sid, (lead_ms, bot_ms, agent_ms) in summed.items():
+    async for sid, (lead_ms, bot_ms, agent_ms) in in_turns(summed.items()):
         later = [
             (role, at, None)
             for role, at in (("lead", lead_ms), ("bot", bot_ms))
@@ -196,11 +197,15 @@ async def load_rounds(
             if (rnd := round_of(sid, at)) is not None:
                 rnd.messages.append((role, at, by))
 
+    began = [at for firsts in summed.values() for at in firsts if at is not None]
     for handed_sid, at in (
         await db.execute(
             select(BotReplyLog.subscriber_id, BotReplyLog.created_at_ms).where(
                 BotReplyLog.project_id == project_id,
                 BotReplyLog.kind == "handoff",
+                # Not every handover of the past years: none is older than the oldest round.
+                BotReplyLog.created_at_ms >= min(began, default=since_ms) - DAY_MS,
+                *([BotReplyLog.subscriber_id.in_(ids)] if len(ids) <= FEW_CHATS else []),
             )
         )
     ).all():

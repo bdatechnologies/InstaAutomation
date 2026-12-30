@@ -15,12 +15,14 @@ from app.core.database import get_db
 from app.core.live import tell_after_commit
 from app.core.security import hash_password
 from app.models.handover import HandedOver
+from app.models.inbox_team import InboxTeam
 from app.models.notification import Notification
 from app.models.project import Project
 from app.models.team import ProjectMember, TeamUser
 from app.services.account_email import send_invite, send_reset
 from app.services.audit import audit_note, audited
 from app.services.email import domain_accepts_mail, email_configured
+from app.services.project_lock import lock_accounts
 from app.services.tickets import EMAIL_RE
 
 logger = logging.getLogger(__name__)
@@ -90,7 +92,9 @@ async def _valid_project_ids(db: AsyncSession, ids: list[int]) -> list[int]:
     unique = list(dict.fromkeys(ids))
     if not unique:
         return []
-    found = set((await db.scalars(select(Project.id).where(Project.id.in_(unique)))).all())
+    # Held until the commit: a project deleted at this moment can't be given to anyone.
+    there = select(Project.id).where(Project.id.in_(unique)).order_by(Project.id)
+    found = set((await db.scalars(there.with_for_update(read=True, key_share=True))).all())
     return [pid for pid in unique if pid in found]
 
 
@@ -163,13 +167,17 @@ async def create_teammate(
     dname = body.display_name.strip()
     if not dname:
         raise _bad("Display name cannot be empty.")
-    email = await _clean_email(db, body.email or "")
     avatar_url = clean_avatar_url(body.avatar_url)
     invite = not body.password
+    # An invited teammate gets an unguessable placeholder until they pick a password.
+    password_hash = hash_password(body.password or secrets.token_urlsafe(32))
+    email = await _clean_email(db, body.email or "")
     if invite:
         if email is None:
             raise _bad("Enter an email to send an invite, or set a password.")
         await _require_sendable(email)
+    await lock_accounts(db)
+    await _clean_email(db, body.email or "")  # still free?
     if uname.lower() == get_settings().ADMIN_USERNAME.lower():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -187,8 +195,7 @@ async def create_teammate(
         username=uname,
         display_name=dname,
         avatar_url=avatar_url,
-        # An invited teammate gets an unguessable placeholder until they pick a password.
-        password_hash=hash_password(body.password or secrets.token_urlsafe(32)),
+        password_hash=password_hash,
         email=email,
         invite_pending=invite,
         is_active=True,
@@ -229,6 +236,7 @@ async def update_teammate(
     db: AsyncSession = Depends(get_db),
     admin: dict[str, Any] = Depends(get_current_admin),
 ) -> dict[str, Any]:
+    await lock_accounts(db)
     user = await db.scalar(select(TeamUser).where(TeamUser.id == user_id))
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Teammate not found")
@@ -332,6 +340,7 @@ async def reset_two_factor(
     admin: dict[str, Any] = Depends(get_current_admin),
 ) -> dict[str, Any]:
     """They lost their phone: sign-in asks only for the password until they set it up again."""
+    await lock_accounts(db)
     user = await db.scalar(select(TeamUser).where(TeamUser.id == user_id))
     if user is None:
         raise _bad("Teammate not found", status.HTTP_404_NOT_FOUND)
@@ -352,6 +361,7 @@ async def delete_teammate(
     db: AsyncSession = Depends(get_db),
     admin: dict[str, Any] = Depends(get_current_admin),
 ) -> Response:
+    await lock_accounts(db)
     user = await db.scalar(select(TeamUser).where(TeamUser.id == user_id))
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Teammate not found")
@@ -363,6 +373,9 @@ async def delete_teammate(
     # A future account with the same username must not inherit these.
     await db.execute(delete(Notification).where(Notification.username == user.username))
     await db.execute(delete(HandedOver).where(HandedOver.owner == user.username))
+    for team in (await db.scalars(select(InboxTeam).order_by(InboxTeam.id))).all():
+        if user.username in (team.members or []):
+            team.members = [m for m in team.members if m != user.username]
     audit_note(user.display_name)
     tell_after_commit(db, "account", [user.username])
     tell_after_commit(db, "team")

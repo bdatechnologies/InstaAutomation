@@ -4,7 +4,7 @@ import { SlidingPill } from './SlidingPill';
 import { smallBtn, useHandOver, workText } from './HandOver';
 import { BoneRows } from './Skeleton';
 import { KeyRound, Mail, Pencil, Plus, ShieldOff, Trash2, Upload, UsersRound, X } from 'lucide-react';
-import { api, jsonBody, type ProjectSummary } from '../api';
+import { jsonBody, problemText, tryApi as api, type ProjectSummary } from '../api';
 import { useLiveReload } from '../live';
 import { ActivityCard } from './ActivityCard';
 import { useRevealScroll } from './revealScroll';
@@ -39,6 +39,8 @@ interface TeamMember {
 
 type ChatScope = 'all' | 'teams' | 'manager';
 
+const NOT_LOADED = 'Could not load teammates. Check your connection and try again.';
+
 const TEAM_CHANGED = /^(team|projects|reconnected)$/;
 
 /** The two roles. "Only their teams' chats" is a limit on an agent, not a role of its own. */
@@ -56,18 +58,6 @@ const inputCls =
   'w-full min-h-[44px] md:min-h-0 bg-[#141416] border border-[#262629] rounded-xl px-3.5 py-2 text-base md:text-sm text-white placeholder-zinc-500';
 const primaryBtn =
   'apple-press inline-flex items-center gap-2 min-h-[44px] md:min-h-0 bg-white hover:bg-zinc-200 text-[#0a0a0a] font-semibold text-sm px-4 py-2 rounded-full disabled:opacity-50 transition-colors';
-
-function errorMessage(data: unknown, fallback: string): string {
-  const detail = (data as { detail?: unknown } | null)?.detail;
-  if (typeof detail === 'string' && detail) return detail;
-  if (Array.isArray(detail)) {
-    const msgs = detail
-      .map((item) => (typeof (item as { msg?: unknown })?.msg === 'string' ? (item as { msg: string }).msg : ''))
-      .filter(Boolean);
-    if (msgs.length > 0) return msgs.join('; ');
-  }
-  return fallback;
-}
 
 export function TeamPage({
   projects,
@@ -112,18 +102,22 @@ export function TeamPage({
   const [isAdmin, setIsAdmin] = useState(false);
   const [selectedProjects, setSelectedProjects] = useState<number[]>([]);
   const [projectScopes, setProjectScopes] = useState<Record<number, ChatScope>>({});
+  const [saving, setSaving] = useState(false);
+  const sending = useRef(false); // fast double clicks arrive before the button turns off
+  /** The person as the form was opened: only what was changed here is saved. */
+  const opened = useRef<TeamMember | null>(null);
 
   const load = useCallback(async () => {
     try {
       const res = await api('/api/team');
       if (!res.ok) {
-        const data = await res.json().catch(() => null);
-        setError(errorMessage(data, 'Could not load teammates.'));
+        setError(NOT_LOADED);
         return;
       }
       setMembers(await res.json());
+      setError((now) => (now === NOT_LOADED ? null : now));
     } catch {
-      setError('Could not load teammates.');
+      setError(NOT_LOADED);
     } finally {
       setLoaded(true);
     }
@@ -154,6 +148,7 @@ export function TeamPage({
     setError(null);
     setNotice(null);
     setEditing(m.id);
+    opened.current = m;
     setUsername(m.username);
     setDisplayName(m.display_name);
     setEmail(m.email || '');
@@ -212,6 +207,37 @@ export function TeamPage({
       setError('Username must be at least 2 characters.');
       return;
     }
+    if (sending.current) return;
+    sending.current = true;
+    setSaving(true);
+    try {
+      await send(trimmedUser, trimmedDisplay);
+    } finally {
+      sending.current = false;
+      setSaving(false);
+    }
+  };
+
+  /** What this form changed. The rest may have been changed by another admin meanwhile: an old
+   *  form must not switch an account back on. */
+  const changes = (trimmedDisplay: string) => {
+    const was = opened.current;
+    const scopes = scopesToSend();
+    const before = Object.fromEntries((was?.project_ids ?? []).map((id) => [String(id), was?.project_scopes?.[String(id)] ?? 'all']));
+    const same =
+      Object.keys(scopes).length === Object.keys(before).length && Object.entries(scopes).every(([id, s]) => before[id] === s);
+    return {
+      ...(trimmedDisplay !== was?.display_name && { display_name: trimmedDisplay }),
+      ...(email.trim() !== (was?.email ?? '') && { email: email.trim() }),
+      ...(password && { password }),
+      ...(avatarUrl.trim() !== (was?.avatar_url ?? '') && { avatar_url: avatarUrl.trim() }),
+      ...(isActive !== was?.is_active && { is_active: isActive }),
+      ...(isAdmin !== Boolean(was?.is_admin) && { is_admin: isAdmin }),
+      ...(!same && { project_ids: selectedProjects, project_scopes: scopes }),
+    };
+  };
+
+  const send = async (trimmedUser: string, trimmedDisplay: string) => {
     const res =
       editing === 'new'
         ? await api('/api/team', {
@@ -229,20 +255,10 @@ export function TeamPage({
           })
         : await api(`/api/team/${editing}`, {
             method: 'PATCH',
-            ...jsonBody({
-              display_name: trimmedDisplay,
-              email: email.trim(),
-              ...(password ? { password } : {}),
-              avatar_url: avatarUrl.trim(),
-              is_active: isActive,
-              is_admin: isAdmin,
-              project_ids: selectedProjects,
-              project_scopes: scopesToSend(),
-            }),
+            ...jsonBody(changes(trimmedDisplay)),
           });
     if (!res.ok) {
-      const data = await res.json().catch(() => null);
-      setError(errorMessage(data, 'Could not save teammate'));
+      setError(await problemText(res, 'Could not save teammate'));
       return;
     }
     const saved = await res.json().catch(() => null);
@@ -759,7 +775,7 @@ export function TeamPage({
                 </label>
               )}
               <div className="flex gap-2 pt-1">
-                <button className={primaryBtn}>Save</button>
+                <button disabled={saving} className={primaryBtn}>{saving ? 'Saving…' : 'Save'}</button>
                 <button
                   type="button"
                   onClick={() => setEditing(null)}

@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncGenerator
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -47,3 +48,10 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
             yield session
         finally:
             await session.close()
+
+
+async def room_to_count(db: AsyncSession) -> None:
+    """For a report over a long period: until the commit, the database may add things up in
+    memory. With its usual 4 MB it writes them to disk and reads them back."""
+    if db.get_bind().dialect.name == "postgresql":
+        await db.execute(text("SET LOCAL work_mem = '32MB'"))

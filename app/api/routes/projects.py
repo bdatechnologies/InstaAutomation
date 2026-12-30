@@ -1,13 +1,10 @@
 """Project (workspace) management: create, rename, settings, Instagram disconnect."""
 
-import asyncio
-import json
 import re
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
-from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, field_validator
@@ -39,6 +36,7 @@ from app.services.chatbot_rules import clean_chatbot_rules, merge_rules, rule_st
 from app.services.conversations import schedule_media_cleanup
 from app.services.media.cleanup import delete_unused_media, forget_cached, project_media
 from app.services.project_lock import lock_project
+from app.services.shared_result import shared_result
 from app.services.tickets import clean_settings, ticket_settings
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -572,22 +570,10 @@ async def channel_stats(
     "chats_answered" is those that got a bot or team reply after it.
     """
     await load_project(db, project_id)
-    redis, key = get_redis(), f"instaflow:{project_id}:channel-stats:{range_}:{tz_offset_min}"
-    # Counting a busy month takes a moment. Then the answer is shared for a few seconds, so a
-    # whole team with this page open doesn't count the same messages again and again.
-    async with _counting.setdefault(key, asyncio.Lock()):
-        if kept := await redis.get(key):
-            return dict(json.loads(kept))
-        began = time.monotonic()
-        stats = await _count_channels(db, project_id, range_, tz_offset_min)
-        took = time.monotonic() - began
-        if took > 0.2:
-            await redis.set(key, json.dumps(stats), ex=min(30, round(took * 40)))
-    return stats
-
-
-# One count at a time for each graph. (Forgotten once nobody is waiting for it.)
-_counting: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+    return await shared_result(
+        f"instaflow:{project_id}:channel-stats:{range_}:{tz_offset_min}",
+        lambda: _count_channels(db, project_id, range_, tz_offset_min),
+    )
 
 
 async def _count_channels(

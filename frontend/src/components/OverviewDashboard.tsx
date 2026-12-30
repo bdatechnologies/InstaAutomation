@@ -55,7 +55,9 @@ interface TicketOverview {
 
 interface OverviewDashboardProps {
   projectId: number;
-  summary: DashboardSummary;
+  /** null: still being counted. The rest of the page doesn't wait for it. */
+  summary: DashboardSummary | null;
+  summaryFailed: boolean;
   onOpenThread: (subscriberId: string, row: string) => void;
   onOpenList: (list: InboxFilter | 'tickets') => void;
 }
@@ -85,19 +87,21 @@ const load = async <T,>(path: string): Promise<T> => {
   if (!res.ok) throw new Error(path);
   return res.json() as Promise<T>;
 };
+/** Tickets shown on the Dashboard. */
+const LISTED = 5;
 const loadInbox = () => load<InboxOverview>('/api/inbox/overview');
 const loadTickets = async (): Promise<TicketOverview> => {
-  const [tickets, open, overdue] = await Promise.all([
-    load<Ticket[]>('/api/tickets?status=open'),
-    load<{ all?: number }>('/api/tickets/counts?status=open'),
-    load<{ all?: number }>('/api/tickets/counts?status=open&overdue=true'),
+  const [tickets, open] = await Promise.all([
+    load<Ticket[]>(`/api/tickets?status=open&limit=${LISTED}`),
+    load<{ all?: number; overdue?: number }>('/api/tickets/counts?status=open'),
   ]);
-  return { tickets, open: open.all ?? null, overdue: overdue.all ?? null };
+  return { tickets, open: open.all ?? null, overdue: open.overdue ?? null };
 };
 
 export function OverviewDashboard({
   projectId,
   summary,
+  summaryFailed,
   onOpenThread,
   onOpenList,
 }: OverviewDashboardProps) {
@@ -144,39 +148,47 @@ export function OverviewDashboard({
     };
   }, [projectId, refresh]);
 
+  // After a failure: again every few seconds until it works.
+  const failed = inboxError || deskError;
+  useEffect(() => {
+    if (!failed) return;
+    const timer = window.setInterval(() => !document.hidden && refresh(), 5000);
+    return () => window.clearInterval(timer);
+  }, [failed, refresh]);
+
   const now = Date.now();
   // A failed refresh keeps what is already shown.
-  const error = (inboxError && !inbox) || (deskError && !desk);
+  const error = (inboxError && !inbox) || (deskError && !desk) || (summaryFailed && !summary);
   const tickets = desk?.tickets ?? [];
   const totalOpenTickets = desk?.open ?? tickets.length;
   const overdueCount = desk?.overdue ?? tickets.filter((t) => dueLabel(t, now)?.overdue).length;
-  const chats = (n: number | undefined) => (n === undefined ? '—' : `${n} ${n === 1 ? 'chat' : 'chats'}`);
+  const chats = (n: number | undefined) => (n === undefined ? '—' : `${n.toLocaleString()} ${n === 1 ? 'chat' : 'chats'}`);
 
   const recentThreads = inbox?.threads ?? [];
-  const recentTickets = tickets.slice(0, 5);
+  const recentTickets = tickets.slice(0, LISTED);
 
   const kpis = [
     {
       label: 'Total contacts',
-      value: summary.leads,
+      value: summary?.leads,
       icon: Users,
       tint: 'bg-sky-500/15 text-sky-300',
     },
     {
       label: 'Messages',
-      value: summary.messages,
+      value: summary?.messages,
       icon: MessageSquare,
       tint: 'bg-emerald-500/15 text-emerald-300',
     },
     {
       label: 'Flow sends',
-      value: summary.flow_sends,
+      value: summary?.flow_sends,
       icon: Workflow,
       tint: 'bg-violet-500/15 text-violet-300',
     },
     {
       label: 'Link CTR',
-      value: summary.ctr_percent,
+      value: summary?.ctr_percent,
       percent: true,
       icon: MousePointerClick,
       tint: 'bg-amber-500/15 text-amber-300',
@@ -191,7 +203,7 @@ export function OverviewDashboard({
 
       {error && (
         <div className="rounded-xl border border-rose-500/20 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
-          Could not load live conversations or tickets. Showing cached summary only.
+          Some of this could not be loaded. Trying again every few seconds.
         </div>
       )}
 
@@ -207,13 +219,17 @@ export function OverviewDashboard({
               <div className="min-w-0">
                 <div className="text-xs text-zinc-400 whitespace-nowrap">{stat.label}</div>
                 <div className="text-[22px] md:text-3xl font-semibold tracking-[-0.035em] tabular-nums leading-none text-white mt-1.5 md:mt-2.5">
-                  <Rolling
-                    value={stat.value}
-                    instant={Boolean(was)}
-                    format={(v, to) =>
-                      stat.percent ? `${v === to ? to : v.toFixed(Number.isInteger(to) ? 0 : 1)}%` : String(Math.round(v))
-                    }
-                  />
+                  {stat.value === undefined ? (
+                    '—'
+                  ) : (
+                    <Rolling
+                      value={stat.value}
+                      instant={Boolean(was)}
+                      format={(v, to) =>
+                        stat.percent ? `${v === to ? to : v.toFixed(Number.isInteger(to) ? 0 : 1)}%` : Math.round(v).toLocaleString()
+                      }
+                    />
+                  )}
                 </div>
               </div>
               <span className={`max-md:hidden w-10 h-10 rounded-[12px] flex items-center justify-center shrink-0 shadow-[0_2px_8px_rgba(0,0,0,0.3),inset_0_1px_0_rgba(255,255,255,0.12)] ${stat.tint}`}>
@@ -281,11 +297,11 @@ export function OverviewDashboard({
                 <div className="text-xs text-zinc-400">Open tickets</div>
                 <div className="flex items-center gap-2">
                   <span className="text-lg font-semibold tracking-[-0.02em] tabular-nums text-white">
-                    {desk ? totalOpenTickets : '—'}
+                    {desk ? totalOpenTickets.toLocaleString() : '—'}
                   </span>
                   {overdueCount > 0 && (
                     <span className="px-1.5 py-0.5 rounded-full bg-rose-500/15 text-[10px] font-medium text-rose-300">
-                      {overdueCount} overdue
+                      {overdueCount.toLocaleString()} overdue
                     </span>
                   )}
                 </div>

@@ -18,14 +18,13 @@ from app.api.routes.inbox_teams import given_to_team, project_teams
 from app.core.config import get_settings
 from app.core.database import get_db, room_to_count
 from app.core.live import tell_after_commit
-from app.models.comment import CommentEvent
 from app.models.flow import Flow, FlowSend
 from app.models.lead import Lead, LeadTag
 from app.models.link import LinkClick, TrackedLink
 from app.models.message import Message
 from app.models.notification import Notification
 from app.models.project import Project
-from app.models.setting import AppSetting, ErrorLog
+from app.models.setting import AppSetting
 from app.models.team import ProjectMember, TeamUser
 from app.models.ticket import Ticket
 from app.services import custom_fields as cf
@@ -47,66 +46,54 @@ async def analytics_summary(
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
-    """Return key console KPIs for the selected project."""
+    """The four numbers at the top of the Dashboard."""
     pid = project.id
+    return await shared_result(f"instaflow:{pid}:summary", lambda: _count_summary(db, pid))
 
+
+async def _count_summary(db: AsyncSession, pid: int) -> dict[str, Any]:
     async def count(stmt: Any) -> int:
         return int(await db.scalar(stmt) or 0)
 
     total_leads = await count(
-        select(func.count()).select_from(Lead).where(Lead.project_id == pid, Lead.is_test.is_(False))
-    )
-    total_messages = await count(
         select(func.count())
-        .select_from(Message)
+        .select_from(Lead)
+        .where(Lead.project_id == pid, Lead.is_test.is_(False))
+    )
+    # Every message but the test chats': quicker than looking up the chat of each one.
+    all_messages = await count(
+        select(func.count()).select_from(Message).where(Message.project_id == pid)
+    )
+    test_messages = await count(
+        select(func.count())
+        .select_from(Lead)
         .join(
-            Lead,
+            Message,
             (Lead.project_id == Message.project_id) & (Lead.subscriber_id == Message.subscriber_id),
         )
-        .where(Message.project_id == pid, Lead.is_test.is_(False))
+        .where(Lead.project_id == pid, Lead.is_test.is_(True))
     )
-    total_flows = await count(select(func.count()).select_from(Flow).where(Flow.project_id == pid))
     total_sends = await count(
         select(func.count())
         .select_from(FlowSend)
         .join(Flow, Flow.id == FlowSend.flow_id)
-        .where(Flow.project_id == pid)
+        .where(Flow.project_id == pid, FlowSend.status == "sent")
     )
-    total_clicks = await count(
+    # Of the links given out (one per person and address), how many were opened. Someone who
+    # opens theirs five times counts once: counting clicks went past 100%.
+    links = await count(
+        select(func.count()).select_from(TrackedLink).where(TrackedLink.project_id == pid)
+    )
+    opened = await count(
         select(func.count())
-        .select_from(LinkClick)
-        .join(TrackedLink, TrackedLink.code == LinkClick.code)
-        .where(TrackedLink.project_id == pid)
+        .select_from(TrackedLink)
+        .where(TrackedLink.project_id == pid, TrackedLink.code.in_(select(LinkClick.code)))
     )
-    total_comments = await count(
-        select(func.count()).select_from(CommentEvent).where(CommentEvent.project_id == pid)
-    )
-
-    ctr = round((total_clicks / total_sends) * 100, 1) if total_sends > 0 else 0.0
-
-    recent_errors = list(
-        (
-            await db.scalars(
-                select(ErrorLog)
-                .where(or_(ErrorLog.project_id == pid, ErrorLog.project_id.is_(None)))
-                .order_by(desc(ErrorLog.id))
-                .limit(10)
-            )
-        ).all()
-    )
-
     return {
         "leads": total_leads,
-        "messages": total_messages,
-        "flows": total_flows,
+        "messages": all_messages - test_messages,
         "flow_sends": total_sends,
-        "link_clicks": total_clicks,
-        "comments_processed": total_comments,
-        "ctr_percent": ctr,
-        "recent_errors": [
-            {"id": e.id, "kind": e.kind, "ref": e.ref, "detail": e.detail}
-            for e in recent_errors
-        ],
+        "ctr_percent": round(opened / links * 100, 1) if links else 0.0,
     }
 
 

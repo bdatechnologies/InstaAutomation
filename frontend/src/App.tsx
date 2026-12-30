@@ -207,10 +207,7 @@ function parsePath(): {
 interface Summary {
   leads: number;
   messages: number;
-  flows: number;
   flow_sends: number;
-  link_clicks: number;
-  comments_processed: number;
   ctr_percent: number;
 }
 
@@ -659,6 +656,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     () =>
       quietly('/api/analytics/summary', (d) => {
         setSummary(d as Summary);
+        setSummaryOf(projectId);
         setSummaryError(false);
       }),
     { on: role === 'admin' && tab === 'dashboard' },
@@ -677,22 +675,28 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     if (projectId === null || role !== 'admin') return;
     if (tab !== 'dashboard') return;
     let live = true;
+    let retry = 0;
     // Only clear on project switch; returning to the same project keeps the rows mounted for zoom-back.
     if (summaryOf !== projectId) setSummary(null);
     setSummaryError(false);
-    api('/api/analytics/summary')
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('Summary failed'))))
-      .then((data) => {
-        if (live) {
+    const ask = () =>
+      api('/api/analytics/summary')
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error('Summary failed'))))
+        .then((data) => {
+          if (!live) return;
           setSummary(data);
           setSummaryOf(projectId);
-        }
-      })
-      .catch(() => {
-        if (live) setSummaryError(true);
-      });
+          setSummaryError(false);
+        })
+        .catch(() => {
+          if (!live) return;
+          setSummaryError(true);
+          retry = window.setTimeout(ask, 5000);
+        });
+    void ask();
     return () => {
       live = false;
+      window.clearTimeout(retry);
     };
   }, [role, tab, projectId]);
 
@@ -1934,18 +1938,11 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
       ) : (
         <main data-vt="page" data-zoom-scroll className="flex-1 min-w-0 min-h-0 bg-[#141416] border border-[#262629] rounded-xl p-4 md:p-6 overflow-y-auto overflow-x-hidden no-scrollbar relative">
           <div key={`${tab}-${projectId}`} className="apple-enter">
-            {role === 'admin' && tab === 'dashboard' && summaryError && (
-              <div className="py-16 text-center text-sm text-rose-300">
-                Could not load dashboard summary. Please refresh or try again.
-              </div>
-            )}
-            {role === 'admin' && tab === 'dashboard' && !summaryError && !summary && (
-              <BonePage label="Loading dashboard" />
-            )}
-            {role === 'admin' && tab === 'dashboard' && summary && (
+            {role === 'admin' && tab === 'dashboard' && projectId !== null && (
               <OverviewDashboard
                 projectId={projectId}
-                summary={summary}
+                summary={summaryOf === projectId ? summary : null}
+                summaryFailed={summaryError}
                 onOpenThread={(subId, row) =>
                   zoomIntoChat(subId, row, () => {
                     setOpenedContact(contacts.find((c) => c.subscriber_id === subId) ?? null);

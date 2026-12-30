@@ -718,15 +718,47 @@ async def inbox_overview(
             .where(*open_chats)
         )
     ).one()
-    latest = (
+    # In the Inbox's order: by the last message, whoever wrote it. That is one of the chats
+    # customers wrote in last, or one of those behind the newest messages.
+    asked = (
         await db.scalars(
             select(Lead.subscriber_id)
             .where(*open_chats)
             .order_by(desc(Lead.last_inbound_at).nulls_last(), desc(Lead.created_at))
-            .limit(OVERVIEW_THREADS)
+            .limit(50)
         )
     ).all()
-    threads = await _thread_rows(db, project, user, list(latest)) if latest else []
+    news = select(Message.project_id, Message.subscriber_id).order_by(desc(Message.id))
+    newest = news.limit(2000).subquery()
+    written = (
+        await db.scalars(
+            select(Lead.subscriber_id).where(
+                *open_chats,
+                Lead.subscriber_id.in_(
+                    select(newest.c.subscriber_id).where(newest.c.project_id == project.id)
+                ),
+            )
+        )
+    ).all()
+    found = dict.fromkeys([*asked, *written])
+    # Looked up per chat in the index: long chats aren't read through.
+    last = (
+        select(func.max(Message.id))
+        .where(Message.project_id == project.id, Message.subscriber_id == Lead.subscriber_id)
+        .correlate(Lead)
+        .scalar_subquery()
+    )
+    last_id = {
+        sid: message_id or 0
+        for sid, message_id in await db.execute(
+            select(Lead.subscriber_id, last).where(
+                Lead.project_id == project.id, Lead.subscriber_id.in_(found)
+            )
+        )
+    }
+    latest = sorted(found, key=lambda sid: last_id[sid], reverse=True)[:OVERVIEW_THREADS]
+    threads = await _thread_rows(db, project, user, latest) if latest else []
+    threads.sort(key=lambda t: latest.index(t["subscriber_id"]))
     return {"threads": threads, "needs_reply": needs_reply, "unassigned": unassigned}
 
 

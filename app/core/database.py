@@ -28,6 +28,10 @@ def create_engine_from_url(database_url: str) -> AsyncEngine:
         pool_size=20,
         max_overflow=10,
         pool_pre_ping=True,
+        # Helper processes for one big count share /dev/shm, and a database in Docker has 64 MB
+        # of it: a few people with big pages open filled it, and the rest got an error. Without
+        # them a count takes about as long, and leaves the processor for everyone else.
+        connect_args={"server_settings": {"max_parallel_workers_per_gather": "0"}},
     )
 
 

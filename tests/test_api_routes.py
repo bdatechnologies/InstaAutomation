@@ -57,7 +57,7 @@ async def test_admin_login_and_flow_lifecycle(api_client: AsyncClient, project: 
     assert contacts_resp.status_code == 200
     summary_resp = await api_client.get("/api/analytics/summary")
     assert summary_resp.status_code == 200
-    assert summary_resp.json()["flows"] == 1
+    assert summary_resp.json()["flow_sends"] == 0
 
 
 async def _login(api_client: AsyncClient) -> None:

@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { changedOnly } from '../changedOnly';
 import { EditorContent, useEditor, type Editor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Image from '@tiptap/extension-image';
@@ -553,25 +554,41 @@ function UpdateEditor({ initial, look, onClose, onSaved }: { initial: Post | nul
   const at = date ? new Date(date).getTime() : null;
   const later = at !== null && at > Date.now();
 
+  const fields = (html: string) => ({
+    title,
+    summary,
+    body_html: html,
+    image_url: image.trim(),
+    tag,
+    tag_color: tag.trim() ? tagColor : '',
+    button_label: buttonLabel,
+    button_url: buttonUrl,
+    published_at_ms: at,
+  });
+  /** As opened, or last saved. Only what was changed here is saved, so two people working on one
+   *  update don't undo each other's part. */
+  const before = useRef<ReturnType<typeof fields> | null>(null);
+  if (before.current === null && editor) before.current = fields(editor.getHTML());
+
+  const sending = useRef(false); // fast double clicks arrive before the button turns off
   const save = async (publish: boolean) => {
+    if (sending.current) return;
+    sending.current = true;
+    try {
+      await send(publish);
+    } finally {
+      sending.current = false;
+    }
+  };
+  const send = async (publish: boolean) => {
     if (!title.trim()) {
       setError('Give the update a title first.');
       return;
     }
     setBusy(publish ? 'publish' : 'draft');
     setError(null);
-    const body = {
-      title,
-      summary,
-      body_html: editor?.getHTML() ?? '',
-      image_url: image.trim(),
-      tag,
-      tag_color: tag.trim() ? tagColor : '',
-      button_label: buttonLabel,
-      button_url: buttonUrl,
-      published: publish,
-      published_at_ms: at,
-    };
+    const now = fields(editor?.getHTML() ?? '');
+    const body = { ...(id === null ? now : changedOnly(before.current ?? now, now)), published: publish };
     const res = await api(id === null ? '/api/updates' : `/api/updates/${id}`, {
       method: id === null ? 'POST' : 'PATCH',
       ...jsonBody(body),
@@ -582,6 +599,8 @@ function UpdateEditor({ initial, look, onClose, onSaved }: { initial: Post | nul
       return;
     }
     const saved: Post = await res.json();
+    const day = toLocalInput(saved.published_at_ms);
+    before.current = { ...now, button_url: saved.button_url, published_at_ms: day ? new Date(day).getTime() : null };
     setId(saved.id);
     setPublished(saved.published);
     setDate(toLocalInput(saved.published_at_ms));

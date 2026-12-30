@@ -24,6 +24,7 @@ from app.models.update import ProjectUpdate, UpdateReaction
 from app.services import updates as svc
 from app.services.audit import audited
 from app.services.help_center import clean_html
+from app.services.project_lock import lock_project
 
 router = APIRouter(tags=["updates"])
 
@@ -54,13 +55,15 @@ class ReactIn(BaseModel):
     on: bool = True
 
 
-def _row(post: ProjectUpdate, reactions: dict[str, int], now_ms: int) -> dict[str, Any]:
+def _row(
+    post: ProjectUpdate, reactions: dict[str, int], now_ms: int, story: str | None = None
+) -> dict[str, Any]:
     """What the list needs: everything but the story itself, which can be long."""
     return {
         "id": post.id,
         "title": post.title,
         "summary": post.summary,
-        "shown_summary": svc.summary_of(post),
+        "shown_summary": svc.summary_of(post, story),
         "image_url": post.image_url,
         "tag": post.tag,
         "tag_color": post.tag_color,
@@ -81,12 +84,14 @@ def _out(post: ProjectUpdate, reactions: dict[str, int], now_ms: int) -> dict[st
     return {**_row(post, reactions, now_ms), "body_html": post.body_html}
 
 
-async def _post(db: AsyncSession, project: Project, post_id: int) -> ProjectUpdate:
-    post = await db.scalar(
-        select(ProjectUpdate).where(
-            ProjectUpdate.id == post_id, ProjectUpdate.project_id == project.id
-        )
+async def _post(
+    db: AsyncSession, project: Project, post_id: int, *, to_change: bool = False
+) -> ProjectUpdate:
+    """With `to_change`, others who want to change or delete it wait until this is saved."""
+    find = select(ProjectUpdate).where(
+        ProjectUpdate.id == post_id, ProjectUpdate.project_id == project.id
     )
+    post = await db.scalar(find.with_for_update() if to_change else find)
     if post is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Update not found")
     return post
@@ -136,18 +141,19 @@ def _apply(post: ProjectUpdate, body: UpdateIn) -> None:
 async def list_updates(
     db: AsyncSession = Depends(get_db), project: Project = Depends(get_project)
 ) -> dict[str, Any]:
-    posts = (
-        await db.scalars(
-            select(ProjectUpdate)
-            .where(ProjectUpdate.project_id == project.id)
-            .order_by(ProjectUpdate.id.desc())
+    found = (
+        await db.execute(
+            svc.without_story(
+                select(ProjectUpdate.id).where(ProjectUpdate.project_id == project.id)
+            ).order_by(ProjectUpdate.id.desc())
         )
     ).all()
+    stories = {p.id: story for p, story in found}
     now = _now()
-    counts = await svc.reaction_counts(db, [p.id for p in posts])
+    counts = await svc.remembered_counts(db, list(stories))
     # As visitors see them; drafts and scheduled ones first, since they still need the team.
     order = sorted(
-        posts,
+        (p for p, _ in found),
         key=lambda p: (
             svc.status_of(p, now) == "live",
             not p.pinned if svc.status_of(p, now) == "live" else False,
@@ -157,7 +163,7 @@ async def list_updates(
     return {
         "settings": svc.settings_of(project),
         "emojis": list(svc.EMOJIS),
-        "updates": [_row(p, counts.get(p.id, {}), now) for p in order],
+        "updates": [_row(p, counts.get(p.id, {}), now, stories[p.id]) for p in order],
     }
 
 
@@ -181,6 +187,7 @@ async def create_update(
 ) -> dict[str, Any]:
     if body.title is None:
         raise _bad("Give the update a title.")
+    await lock_project(db, project)  # one at a time, so the limit holds
     count = await db.scalar(
         select(func.count())
         .select_from(ProjectUpdate)
@@ -229,7 +236,7 @@ async def change_update(
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
-    post = await _post(db, project, post_id)
+    post = await _post(db, project, post_id, to_change=True)
     _apply(post, body)
     await db.commit()
     counts = await svc.reaction_counts(db, [post.id])
@@ -243,7 +250,7 @@ async def change_update(
 async def delete_update(
     post_id: int, db: AsyncSession = Depends(get_db), project: Project = Depends(get_project)
 ) -> None:
-    post = await _post(db, project, post_id)
+    post = await _post(db, project, post_id, to_change=True)
     await db.execute(delete(UpdateReaction).where(UpdateReaction.update_id == post.id))
     await db.delete(post)
     await db.commit()
@@ -281,13 +288,13 @@ async def widget_updates(
 ) -> dict[str, Any]:
     project = await _site(db, key, request, 60)
     posts, more = await svc.feed(db, project.id, _now(), skip)
-    ids = [p.id for p in posts]
-    counts = await svc.reaction_counts(db, ids)
+    ids = [p.id for p, _ in posts]
+    counts = await svc.remembered_counts(db, ids)
     mine = await svc.my_reactions(db, ids, visitor)
     return {
         "updates": [
-            {**svc.card(p), "reactions": counts.get(p.id, {}), "mine": mine.get(p.id, [])}
-            for p in posts
+            {**svc.card(p, story), "reactions": counts.get(p.id, {}), "mine": mine.get(p.id, [])}
+            for p, story in posts
         ],
         "more": more,
     }
@@ -377,6 +384,7 @@ async def widget_update_react(
         await db.commit()
     except IntegrityError:
         await db.rollback()  # tapped twice: it already counts
+    await svc.recounted(post_id)
     counts = await svc.reaction_counts(db, [post_id])
     mine = await svc.my_reactions(db, [post_id], body.visitor)
     return {"reactions": counts.get(post_id, {}), "mine": mine.get(post_id, [])}

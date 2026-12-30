@@ -9,6 +9,8 @@ from typing import Any
 
 from arq import create_pool
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import DataError
@@ -130,6 +132,15 @@ def create_app() -> FastAPI:
         """A value no row can have, such as a 20-digit id in the address: not a crash."""
         logger.warning("%s %s: %s", request.method, request.url.path, exc.orig)
         return JSONResponse({"detail": "That isn't something we can look up."}, status_code=400)
+
+    @app.exception_handler(RequestValidationError)
+    async def wrong_value(request: Request, exc: RequestValidationError) -> Response:
+        """The usual answer repeats what was sent; "not a number" can't be written in JSON."""
+        try:
+            return await request_validation_exception_handler(request, exc)
+        except ValueError:
+            errors = [{k: e[k] for k in ("type", "loc", "msg")} for e in exc.errors()]
+            return JSONResponse({"detail": errors}, status_code=422)
 
     @app.exception_handler(ContactGone)
     async def contact_gone(request: Request, exc: ContactGone) -> Response:

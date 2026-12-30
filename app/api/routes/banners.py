@@ -12,10 +12,11 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_project
-from app.api.routes.exports import _cell
+from app.api.routes.exports import _ascii_slug, _cell, _csv_file
 from app.api.routes.widget import (
     EMAIL_RE,
     _check_origin,
@@ -32,6 +33,8 @@ from app.services.audit import audited
 from app.services.project_lock import lock_project
 
 router = APIRouter(tags=["banners"])
+
+CSV_PART = 2000
 
 
 def _now() -> int:
@@ -87,12 +90,14 @@ def _check_dates(starts: int | None, ends: int | None) -> None:
         )
 
 
-async def _banner(db: AsyncSession, project: Project, banner_id: int) -> WebsiteBanner:
-    banner = await db.scalar(
-        select(WebsiteBanner).where(
-            WebsiteBanner.id == banner_id, WebsiteBanner.project_id == project.id
-        )
+async def _banner(
+    db: AsyncSession, project: Project, banner_id: int, *, to_change: bool = False
+) -> WebsiteBanner:
+    """With `to_change`, others who want to change or delete it wait until this is saved."""
+    find = select(WebsiteBanner).where(
+        WebsiteBanner.id == banner_id, WebsiteBanner.project_id == project.id
     )
+    banner = await db.scalar(find.with_for_update() if to_change else find)
     if banner is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Banner not found")
     return banner
@@ -167,7 +172,7 @@ async def update_banner(
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
-    banner = await _banner(db, project, banner_id)
+    banner = await _banner(db, project, banner_id, to_change=True)
     sent = body.model_fields_set
     if body.name is not None:
         banner.name = " ".join(body.name.split()) or banner.name
@@ -197,6 +202,7 @@ async def reorder_banners(
 ) -> dict[str, str]:
     """The first live banner that fits a page is the one shown (one at the top, one at the
     bottom), so order decides which wins."""
+    await lock_project(db, project)  # two admins at once: one order, then the other
     for i, bid in enumerate(body.ids):
         await db.execute(
             update(WebsiteBanner)
@@ -214,7 +220,7 @@ async def reorder_banners(
 async def delete_banner(
     banner_id: int, db: AsyncSession = Depends(get_db), project: Project = Depends(get_project)
 ) -> Response:
-    banner = await _banner(db, project, banner_id)
+    banner = await _banner(db, project, banner_id, to_change=True)
     await db.execute(delete(BannerSignup).where(BannerSignup.banner_id == banner.id))
     await db.delete(banner)
     await db.commit()
@@ -225,7 +231,7 @@ async def delete_banner(
 async def reset_stats(
     banner_id: int, db: AsyncSession = Depends(get_db), project: Project = Depends(get_project)
 ) -> dict[str, Any]:
-    banner = await _banner(db, project, banner_id)
+    banner = await _banner(db, project, banner_id, to_change=True)
     banner.views = banner.clicks = banner.closes = 0
     await db.commit()
     counts = await _signup_counts(db, project.id)
@@ -258,25 +264,31 @@ async def signups_csv(
     banner_id: int, db: AsyncSession = Depends(get_db), project: Project = Depends(get_project)
 ) -> Response:
     banner = await _banner(db, project, banner_id)
-    rows = (
-        await db.scalars(
-            select(BannerSignup)
-            .where(BannerSignup.banner_id == banner.id)
-            .order_by(BannerSignup.id)
-        )
-    ).all()
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["Email", "Page", "Date (UTC)"])
-    for r in rows:
-        when = time.strftime("%Y-%m-%d %H:%M", time.gmtime(r.created_at_ms / 1000))
-        writer.writerow([_cell(r.email), _cell(r.page_url), when])
-    slug = "".join(c if c.isalnum() else "-" for c in banner.name.lower()).strip("-") or "banner"
-    return Response(
-        content="﻿" + buf.getvalue(),
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{slug}-emails.csv"'},
-    )
+    last = 0
+    while True:  # a part at a time, so everyone else's requests get in between
+        rows = (
+            await db.execute(
+                select(
+                    BannerSignup.id,
+                    BannerSignup.email,
+                    BannerSignup.page_url,
+                    BannerSignup.created_at_ms,
+                )
+                .where(BannerSignup.banner_id == banner.id, BannerSignup.id > last)
+                .order_by(BannerSignup.id)
+                .limit(CSV_PART)
+            )
+        ).all()
+        for r in rows:
+            when = time.strftime("%Y-%m-%d %H:%M", time.gmtime(r.created_at_ms / 1000))
+            writer.writerow([_cell(r.email), _cell(r.page_url), when])
+        if len(rows) < CSV_PART:
+            break
+        last = rows[-1].id
+    return _csv_file(buf.getvalue(), f"{_ascii_slug(banner.name.lower()) or 'banner'}-emails.csv")
 
 
 # --- Public: called by the chat script on the project's website ----------------------------
@@ -354,10 +366,13 @@ async def banner_email(
                 created_at_ms=_now(),
             )
         )
-        await db.execute(
-            update(WebsiteBanner)
-            .where(WebsiteBanner.id == banner.id)
-            .values(clicks=WebsiteBanner.clicks + 1)
-        )
-        await db.commit()
+        try:
+            await db.execute(
+                update(WebsiteBanner)
+                .where(WebsiteBanner.id == banner.id)
+                .values(clicks=WebsiteBanner.clicks + 1)
+            )
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()  # sent twice at the same moment: it is saved already
     return {"status": "ok"}

@@ -144,6 +144,8 @@ async def test_two_imports_do_not_start_together(fake_redis: Any) -> None:
 
 async def test_search_follows_every_change(api_client: AsyncClient, shop: Project) -> None:
     async def found(q: str) -> list[str]:
+        for index in help_search._indexes.values():
+            index.rest_until = 0  # on a slow computer it still rests from the last change
         r = await api_client.get(f"/api/help-site/acme/search?q={q}")
         return [x["title"] for x in r.json()]
 

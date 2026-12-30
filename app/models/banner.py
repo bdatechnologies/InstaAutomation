@@ -35,7 +35,10 @@ class BannerSignup(Base):
     """An email a visitor left in a banner."""
 
     __tablename__ = "banner_signups"
-    __table_args__ = (Index("idx_banner_signups_banner", "banner_id"),)
+    __table_args__ = (
+        Index("uq_banner_signups_email", "banner_id", "email", unique=True),
+        Index("idx_banner_signups_newest", "banner_id", "id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     project_id: Mapped[int] = mapped_column(

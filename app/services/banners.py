@@ -22,14 +22,14 @@ DEFAULT_DESIGN: dict[str, Any] = {
     "text_size": "medium",  # small | medium | large
     "bold": False,
     "bg_type": "solid",  # solid | gradient
-    "bg_color": "#111827",
+    "bg_color": "#262629",
     "bg_color_2": "#4f46e5",
     "gradient_angle": 90,
     "text_color": "#ffffff",
     "action": "none",  # none | link | chat | email
     "button_label": "Learn more",
     "button_color": "#ffffff",
-    "button_text_color": "#111827",
+    "button_text_color": "#1c1c1f",
     "link_url": "",
     "link_new_tab": False,
     "email_placeholder": "Your email",
@@ -71,7 +71,7 @@ def _text(raw: Any, limit: int, default: str = "") -> str:
 def _int(raw: Any, default: int, lo: int, hi: int) -> int:
     try:
         return max(lo, min(hi, int(raw)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { changedOnly } from '../changedOnly';
 import {
   ArrowDown,
   ArrowLeft,
@@ -161,14 +162,14 @@ const DEFAULT_DESIGN: Design = {
   text_size: 'medium',
   bold: false,
   bg_type: 'solid',
-  bg_color: '#111827',
+  bg_color: '#262629',
   bg_color_2: '#4f46e5',
   gradient_angle: 90,
   text_color: '#ffffff',
   action: 'none',
   button_label: 'Learn more',
   button_color: '#ffffff',
-  button_text_color: '#111827',
+  button_text_color: '#1c1c1f',
   link_url: '',
   link_new_tab: false,
   email_placeholder: 'Your email',
@@ -184,11 +185,11 @@ const DEFAULT_DESIGN: Design = {
 };
 
 const THEMES: { name: string; d: Partial<Design> }[] = [
-  { name: 'Midnight', d: { bg_type: 'solid', bg_color: '#111827', text_color: '#ffffff', button_color: '#ffffff', button_text_color: '#111827' } },
+  { name: 'Dark', d: { bg_type: 'solid', bg_color: '#262629', text_color: '#ffffff', button_color: '#ffffff', button_text_color: '#1c1c1f' } },
   { name: 'Ocean', d: { bg_type: 'gradient', bg_color: '#2563eb', bg_color_2: '#7c3aed', gradient_angle: 90, text_color: '#ffffff', button_color: '#ffffff', button_text_color: '#1e3a8a' } },
   { name: 'Sunset', d: { bg_type: 'gradient', bg_color: '#f97316', bg_color_2: '#db2777', gradient_angle: 90, text_color: '#ffffff', button_color: '#ffffff', button_text_color: '#9a3412' } },
   { name: 'Mint', d: { bg_type: 'solid', bg_color: '#d1fae5', text_color: '#064e3b', button_color: '#059669', button_text_color: '#ffffff' } },
-  { name: 'Paper', d: { bg_type: 'solid', bg_color: '#ffffff', text_color: '#111827', button_color: '#111827', button_text_color: '#ffffff' } },
+  { name: 'Paper', d: { bg_type: 'solid', bg_color: '#ffffff', text_color: '#1c1c1f', button_color: '#1c1c1f', button_text_color: '#ffffff' } },
   { name: 'Alert', d: { bg_type: 'solid', bg_color: '#fde68a', text_color: '#78350f', button_color: '#78350f', button_text_color: '#fffbeb' } },
 ];
 
@@ -461,7 +462,7 @@ function BannerEditor({
 }: {
   initial: Banner | null;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: () => Promise<void>;
 }) {
   const [draft, setDraft] = useState<Draft>(() => ({
     id: initial?.id ?? null,
@@ -486,29 +487,46 @@ function BannerEditor({
       .map((l) => l.trim())
       .filter(Boolean);
 
+  const now = {
+    name: draft.name.trim() || d.text.slice(0, 40) || 'Banner',
+    enabled: draft.enabled,
+    design: { ...d, pages_only: lines(pagesOnly), pages_hide: lines(pagesHide) },
+    starts_at_ms: draft.starts ? new Date(draft.starts).getTime() : null,
+    ends_at_ms: draft.ends ? new Date(draft.ends).getTime() : null,
+  };
+  /** As opened, or last saved. Only what was changed here is saved: an old form must not switch a
+   *  banner back on that someone else switched off, or show an unchanged one to everyone again. */
+  const before = useRef(now);
+
+  const sending = useRef(false); // fast double clicks arrive before the button turns off
   const save = async () => {
+    if (sending.current) return;
+    sending.current = true;
+    try {
+      await send();
+    } finally {
+      sending.current = false;
+    }
+  };
+  const send = async () => {
     setSaving(true);
     setError(null);
-    const body = {
-      name: draft.name.trim() || d.text.slice(0, 40) || 'Banner',
-      enabled: draft.enabled,
-      design: { ...d, pages_only: lines(pagesOnly), pages_hide: lines(pagesHide) },
-      starts_at_ms: draft.starts ? new Date(draft.starts).getTime() : null,
-      ends_at_ms: draft.ends ? new Date(draft.ends).getTime() : null,
-    };
+    const body = draft.id === null ? now : changedOnly(before.current, now);
     const res =
       draft.id === null
         ? await api('/api/banners', { method: 'POST', ...jsonBody(body) })
         : await api(`/api/banners/${draft.id}`, { method: 'PATCH', ...jsonBody(body) });
-    setSaving(false);
     if (!res.ok) {
+      setSaving(false);
       const data = await res.json().catch(() => null);
       setError(typeof data?.detail === 'string' ? data.detail : 'Couldn’t save the banner. Try again.');
       return;
     }
+    before.current = now;
     setSavedMsg(true);
     setTimeout(() => setSavedMsg(false), 2500);
-    onSaved();
+    await onSaved(); // a new banner's form closes now: Save can't be pressed again before that
+    setSaving(false);
   };
 
   return (
@@ -824,6 +842,7 @@ export function BannersPage({
   const [error, setError] = useState<string | null>(null);
   const [bannerSavedNotice, setBannerSavedNotice] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
+  const order = useRef<Promise<unknown>>(Promise.resolve());
   /** Phones: the banner whose menu is open. */
   const [menuFor, setMenuFor] = useState<number | null>(null);
   const menuIndex = (banners ?? []).findIndex((b) => b.id === menuFor);
@@ -865,7 +884,10 @@ export function BannersPage({
     const next = [...banners];
     [next[i], next[j]] = [next[j], next[i]];
     setBanners(next);
-    const res = await api('/api/banners/order', { method: 'PUT', ...jsonBody({ ids: next.map((b) => b.id) }) });
+    // Quick presses are saved one after the other, so the last one counts.
+    const turn = order.current.then(() => api('/api/banners/order', { method: 'PUT', ...jsonBody({ ids: next.map((b) => b.id) }) }));
+    order.current = turn;
+    const res = await turn;
     if (!res.ok) {
       setError('Couldn’t reorder banners. Try again.');
       await load();
@@ -904,7 +926,7 @@ export function BannersPage({
           onClose={() => setEditing(null)}
           onSaved={() => {
             const wasNew = editing === 'new';
-            void load().then(() => {
+            return load().then(() => {
               if (wasNew) {
                 setEditing(null);
                 setBannerSavedNotice(true);

@@ -37,7 +37,7 @@ def test_design_is_cleaned() -> None:
         "pages_only": ["/shop", "/shop", ""], "unknown": 1,
     })
     assert d["text"] == "Sale ends Sunday"
-    assert d["placement"] == "top" and d["bg_color"] == "#111827" and d["text_color"] == "#FFFFFF"
+    assert d["placement"] == "top" and d["bg_color"] == "#262629" and d["text_color"] == "#FFFFFF"
     assert d["link_url"] == "" and d["delay_seconds"] == 120 and d["pages_only"] == ["/shop"]
     # Links typed without https:// get it added; anything that isn't a web address is dropped.
     for typed, saved in [("example.com/sale", "https://example.com/sale"), ("/sale", "/sale"),

@@ -17,6 +17,7 @@ from app.core.database import get_db
 from app.models.project import Project
 from app.services import whatsapp as wa
 from app.services.audit import audited
+from app.services.bot.respond import person_owes_reply
 
 router = APIRouter(tags=["whatsapp"])
 
@@ -254,7 +255,9 @@ async def whatsapp_event(
     if body.type != "message":
         return {"status": "ignored"}
     result = await wa.import_message(db, project, event)
-    if result is not None and wa.bot_enabled(project):
+    if result is not None and not wa.bot_enabled(project):
+        await person_owes_reply(db, project, result[0])  # this channel's bot is off
+    elif result is not None:
         lead, text = result
         pool = getattr(request.app.state, "arq", None)
         if pool is not None:  # the worker holds the knowledge model

@@ -9,6 +9,7 @@ import { api } from '../api';
  * 2. On Done, only those words (never the recording) go to the server, where Gemini adds
  *    punctuation and capitals and drops "umm"/"uh". Strict: the server, and again this file,
  *    check that every other word is exactly what was heard; if not, the words stay as heard.
+ *    With AI switched off for the Inbox this step is left out: the words stay as heard.
  * Nothing is ever sent by itself: the words land in the reply box to check and edit first.
  */
 
@@ -90,7 +91,7 @@ const SILENT: Sound = { analyser: null, began: 0, talking: false, heardUntil: 0 
 /** Phones lend the microphone to one listener only, so there the wave follows the words instead. */
 const touchOnly = () => window.matchMedia('(hover: none) and (pointer: coarse)').matches;
 
-export function useDictation(text: string, setText: (t: string) => void) {
+export function useDictation(text: string, setText: (t: string) => void, cleanUp: boolean) {
   const [supported] = useState(() => typeof window !== 'undefined' && speechCtor() !== null);
   const [listening, setListening] = useState(false);
   const [polishing, setPolishing] = useState(false);
@@ -103,6 +104,8 @@ export function useDictation(text: string, setText: (t: string) => void) {
   textRef.current = text;
   const setTextRef = useRef(setText);
   setTextRef.current = setText;
+  const cleanUpRef = useRef(cleanUp);
+  cleanUpRef.current = cleanUp;
 
   const activeRef = useRef(false);
   const recRef = useRef<SpeechRecognitionLike | null>(null);
@@ -170,7 +173,7 @@ export function useDictation(text: string, setText: (t: string) => void) {
     if (FALLBACK_NOTICE[reason]) setNotice(FALLBACK_NOTICE[reason]);
   };
 
-  /** Listening is over: keep the words, then let Gemini clean them up. */
+  /** Listening is over: keep the words, then let Gemini clean them up (if AI is on). */
   const finish = async () => {
     if (finishingRef.current) return;
     finishingRef.current = true;
@@ -184,7 +187,7 @@ export function useDictation(text: string, setText: (t: string) => void) {
     sessionRef.current = null;
     releaseAudio();
     finishingRef.current = false;
-    if (cancelledRef.current || !session || !session.raw) return;
+    if (cancelledRef.current || !session || !session.raw || !cleanUpRef.current) return;
     await polish(session);
   };
 

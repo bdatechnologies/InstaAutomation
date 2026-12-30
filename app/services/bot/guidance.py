@@ -66,6 +66,30 @@ def clean_rules(
     return out
 
 
+_TEAM_FIELDS = ("text", "enabled", "use_anyway")
+
+
+def merge_rules(
+    stored: list[dict[str, Any]], before: list[dict[str, Any]], after: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """`after` applied to the rules saved now. `before` is what that person's page showed, so
+    only what they changed is changed, and a rule a teammate just saved is kept."""
+    seen = {r["id"]: r for r in before if r.get("id")}
+    mine = {r["id"]: r for r in after if r.get("id")}
+    out: list[dict[str, Any]] = []
+    for rule in stored:
+        rid = rule.get("id")
+        if rid in mine:
+            old, new = seen.get(rid, {}), mine[rid]
+            changed = {k: new.get(k) for k in _TEAM_FIELDS if new.get(k) != old.get(k)}
+            out.append({**rule, **changed})
+        elif rid not in seen:
+            out.append(rule)  # a teammate's, added meanwhile
+    have = {r.get("id") for r in stored}
+    out += [r for r in after if not r.get("id") or (r["id"] not in have and r["id"] not in seen)]
+    return out
+
+
 _CHECK_FIELDS = ("conflict", "conflict_source", "use_anyway")
 
 

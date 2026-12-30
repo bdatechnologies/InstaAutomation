@@ -2097,20 +2097,33 @@ async def set_conversation_status(
     return {"conversation_status": lead.conversation_status, "snoozed_until": lead.snoozed_until}
 
 
+class PauseRequest(BaseModel):
+    paused: bool
+
+
 @router.post("/api/inbox/threads/{subscriber_id}/toggle-pause")
 async def toggle_pause(
     subscriber_id: str,
+    body: PauseRequest | None = None,
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_inbox_project),
 ) -> dict[str, str]:
-    """Pause or resume automated flows on a lead thread."""
+    """Pause or resume the bot in one chat.
+
+    The Inbox says which of the two it wants. Without that (a tab opened before an update) it
+    flips, so two teammates pausing the same chat would switch the bot back on.
+    """
     lead = await _get_lead(db, project, subscriber_id)
+    await lock_lead(db, lead)
     if lead.status == BLOCKED:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Unblock this contact first"
         )
-    lead.status = "paused" if lead.status == "active" else "active"
+    pause = body.paused if body is not None else lead.status == "active"
+    lead.status = "paused" if pause else "active"
     await db.commit()
+    # Everyone else with this chat open sees the button change too.
+    await publish_inbox_event(project.id, subscriber_id, "lead.updated", {"status": lead.status})
     return {"status": lead.status}
 
 

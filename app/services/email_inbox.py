@@ -231,7 +231,7 @@ async def _import_website_reply(
         )
     )
     answerable = bool(mail_in.text) and not mail_in.automated
-    if not answerable or not bot_on:
+    if not answerable or not bot_on or lead.status == "paused":
         lead.needs_human = True
     await db.commit()
     await publish_inbox_event(
@@ -379,8 +379,13 @@ async def import_email(
             created_at_ms=now_ms,
         )
     )
-    if mail_in.automated or mail_in.unverified or (attachments and not mail_in.text):
-        lead.needs_human = True  # an auto-reply or a photo-only email: a person should look
+    if (
+        mail_in.automated
+        or mail_in.unverified
+        or (attachments and not mail_in.text)
+        or lead.status == "paused"
+    ):
+        lead.needs_human = True  # an auto-reply, only a photo, or the bot is paused here
     await db.commit()
     await publish_inbox_event(
         project.id,
@@ -409,16 +414,13 @@ async def import_email(
             new_topic=new_topic,
         )
         skip_ai = skip_ai or bool(r_kw.get("skip_ai"))
-    if (
-        bot_on
-        and lead.status == "active"
-        and mail_in.text
-        and not skip_ai
-        and await bot_reply_allowed(project.id, mail_in.from_email)
-    ):
-        from app.services.bot.respond import run_bot
+    if lead.status == "active" and mail_in.text and not skip_ai:
+        from app.services.bot.respond import person_owes_reply, run_bot
 
-        await run_bot(db, project, lead, mail_in.text, now_ms)
+        if bot_on and await bot_reply_allowed(project.id, mail_in.from_email):
+            await run_bot(db, project, lead, mail_in.text, now_ms)
+        else:  # the mailbox's bot is off, or it wrote to them enough for now
+            await person_owes_reply(db, project, lead)
     return True
 
 

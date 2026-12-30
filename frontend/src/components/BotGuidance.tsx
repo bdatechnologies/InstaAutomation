@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAi } from '../aiSwitches';
-import { api, jsonBody } from '../api';
+import { tryApi as api, jsonBody, problemText as errorText } from '../api';
 import { FormattedText } from './FormattedText';
 import { InfoTip, Switch } from './SettingsUi';
 
@@ -74,11 +74,6 @@ const EXAMPLES = [
 
 const MAX_RULE = 300;
 
-async function errorText(res: Response): Promise<string> {
-  const data = await res.json().catch(() => null);
-  return typeof data?.detail === 'string' ? data.detail : 'Something went wrong';
-}
-
 /* ------------------------------------------------------------------------------------------- */
 
 export function BotRulesCard() {
@@ -91,21 +86,28 @@ export function BotRulesCard() {
   const [checks, setChecks] = useState<Record<string, RuleCheck>>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** The list as last shown, with switches moved but not saved yet. */
+  const latest = useRef<Rule[] | null>(null);
+  latest.current = rules;
+  const switching = useRef(Promise.resolve());
 
-  useEffect(() => {
-    void (async () => {
-      const res = await api('/api/knowledge/guidance');
-      if (!res.ok) return;
-      const data = await res.json();
-      setRules(data.rules);
-      setMaxRules(data.max_rules ?? 30);
-    })();
+  const load = useCallback(async () => {
+    const res = await api('/api/knowledge/guidance');
+    if (!res.ok) return;
+    const data = await res.json();
+    setRules(data.rules);
+    setMaxRules(data.max_rules ?? 30);
   }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   const save = async (next: Rule[]): Promise<Rule[] | null> => {
+    const before = rules ?? [];
     setSaving(true);
     setError(null);
-    const res = await api('/api/knowledge/guidance', { method: 'PUT', ...jsonBody({ rules: next }) });
+    await switching.current; // a switch still being saved goes first
+    const res = await api('/api/knowledge/guidance', { method: 'PUT', ...jsonBody({ rules: next, before }) });
     setSaving(false);
     if (!res.ok) {
       setError(await errorText(res));
@@ -161,9 +163,25 @@ export function BotRulesCard() {
     if (await save(rules.filter((r) => r.id !== id))) setChecks((c) => omit(c, id));
   };
 
-  const toggle = async (id: string, enabled: boolean) => {
-    if (!rules) return;
-    await save(rules.map((r) => (r.id === id ? { ...r, enabled } : r)));
+  /** Moves at once and saves behind it, so the other switches never wait for this one. */
+  const toggle = (id: string, enabled: boolean) => {
+    const before = latest.current;
+    if (!before) return;
+    const next = before.map((r) => (r.id === id ? { ...r, enabled } : r));
+    latest.current = next;
+    setRules(next);
+    setError(null);
+    switching.current = switching.current.then(async () => {
+      try {
+        const res = await api('/api/knowledge/guidance', { method: 'PUT', ...jsonBody({ rules: next, before }) });
+        if (res.ok) return;
+        setError(await errorText(res));
+      } catch {
+        setError("Couldn't reach the server, so this wasn't saved. Try again.");
+      }
+      setRules(before);
+      await load(); // back to what is saved
+    });
   };
 
   const useAnyway = async (id: string, value: boolean) => {
@@ -294,7 +312,7 @@ export function BotRulesCard() {
                           <div className="ml-1">
                             <Switch
                               checked={r.enabled}
-                              onChange={(v) => void toggle(r.id, v)}
+                              onChange={(v) => toggle(r.id, v)}
                               label={r.enabled ? 'Turn this rule off' : 'Turn this rule on'}
                               disabled={saving}
                             />
@@ -484,7 +502,10 @@ export function BatchTestCard() {
 
   const poll = useCallback(async () => {
     const res = await api('/api/knowledge/batch-test');
-    if (!res.ok) return;
+    if (!res.ok) {
+      timer.current = window.setTimeout(() => void poll(), 5000); // a short break: keep following
+      return;
+    }
     const data: { run: BatchRun | null } = await res.json();
     setRun(data.run);
     data.run?.results.forEach((r) => tested.current.add(r.question.toLowerCase()));
@@ -527,6 +548,10 @@ export function BatchTestCard() {
     if (timer.current) window.clearTimeout(timer.current);
     const res = await api('/api/knowledge/batch-test/stop', { method: 'POST' });
     if (res.ok) setRun((await res.json()).run);
+    else {
+      setError(await errorText(res));
+      void poll();
+    }
   };
 
   /** Fill in the questions the bot couldn't answer recently, as many as one test can take. */
@@ -536,7 +561,10 @@ export function BatchTestCard() {
     setNote(null);
     const res = await api('/api/knowledge/misses/groups');
     setAddingMisses(false);
-    if (!res.ok) return;
+    if (!res.ok) {
+      setError(await errorText(res));
+      return;
+    }
     const groups: { question: string }[] = await res.json();
     const have = new Set(unique.map((q) => q.toLowerCase()));
     const extra = groups

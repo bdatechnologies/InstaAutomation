@@ -49,7 +49,6 @@ def fake_embedder() -> Any:
 async def test_bot_turns_are_logged_with_the_knowledge_used(
     db_session: AsyncSession, project: Project, fake_redis: fakeredis.aioredis.FakeRedis
 ) -> None:
-    project.ai_enabled = True
     project.bot_threshold = 0.5
     question, reply = "what are your opening hours", "We're open 9am to 6pm."
     vectors = np.vstack(

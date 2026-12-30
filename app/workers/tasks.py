@@ -3,10 +3,14 @@
 import asyncio
 import logging
 import time
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from arq import ArqRedis
-from sqlalchemy import or_, select, update
+from redis.exceptions import RedisError
+from sqlalchemy import case, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -14,7 +18,7 @@ from app.core.database import AsyncSessionLocal
 from app.core.redis import acquire_dm_rate_slot, get_redis, publish_inbox_event
 from app.models.comment import CommentEvent
 from app.models.flow import Flow, FlowRun
-from app.models.knowledge import KnowledgeDoc
+from app.models.knowledge import KnowledgeDoc, KnowledgeItem
 from app.models.lead import Lead
 from app.models.message import Message
 from app.models.project import Project
@@ -27,6 +31,7 @@ from app.services.bot.citations import strip_citations
 from app.services.bot.crawler import sync_source
 from app.services.bot.engine import answer
 from app.services.bot.ingest import (
+    NOT_UPDATED,
     embed_pending_items,
     embed_recent_items,
     give_up_on_file,
@@ -237,6 +242,8 @@ async def _process_entry(
                 created_at_ms=ev.at_ms,
             )
         )
+        if ev.kind == "inbound" and lead.status == "paused":
+            lead.needs_human = True  # the bot is paused in this chat: a person's turn
         await db.commit()
         await publish_inbox_event(
             project.id,
@@ -616,7 +623,11 @@ async def _fail_unfinished_docs(doc_id: int, message: str) -> None:
                 or_(KnowledgeDoc.id == doc_id, KnowledgeDoc.site_id == doc_id),
                 KnowledgeDoc.status == "processing",
             )
-            .values(status="failed", error=message, content=None)
+            .values(
+                status=case((KnowledgeDoc.chunk_count > 0, "ready"), else_="failed"),
+                error=case((KnowledgeDoc.chunk_count > 0, NOT_UPDATED + message), else_=message),
+                content=None,
+            )
         )
         await db.commit()
 
@@ -629,18 +640,81 @@ async def _file_failed(doc_id: int, message: str) -> None:
             await db.commit()
 
 
+# Files and links are read a few at a time. The rest wait in the queue, not in one of the
+# worker's places: 60 files at once would leave none for the bot's answers to customers.
+READ_AT_ONCE = 2
+FILE_SECONDS = 600
+LINK_SECONDS = 1800
+BEAT_SECONDS = 20
+READING_KEY = "knowledge:reading"  # what is being read now, and until when that is believed
+_reading_files: set[str] = set()
+_reading_links: set[str] = set()
+
+
+async def _come_back(ctx: dict[str, Any], job: str, *args: Any) -> None:
+    await ctx["redis"].enqueue_job(job, *args, _defer_by=2)
+
+
+@asynccontextmanager
+async def _being_read(places: set[str], what: str, doc_id: int) -> AsyncIterator[None]:
+    """Take a place, and keep saying it's being read: if the server dies halfway, that stops,
+    and `look_after_knowledge` tells the team instead of showing "Syncing" forever."""
+    name = f"{what}:{doc_id}:{uuid.uuid4().hex[:8]}"
+    places.add(name)
+
+    async def beat() -> None:
+        while True:
+            try:
+                await get_redis().zadd(READING_KEY, {name: time.time() + 3 * BEAT_SECONDS})
+            except RedisError:
+                logger.warning("could not note that %s is being read", name)
+            await asyncio.sleep(BEAT_SECONDS)
+
+    beating = asyncio.create_task(beat())
+    try:
+        yield
+    finally:
+        places.discard(name)
+        beating.cancel()
+        try:
+            await asyncio.shield(get_redis().zrem(READING_KEY, name))
+        except RedisError:
+            pass
+
+
+async def look_after_knowledge(ctx: dict[str, Any]) -> None:
+    """Cron: what a restart or a lost connection left half done on the Knowledge page."""
+    for raw in await get_redis().zrangebyscore(READING_KEY, 0, time.time()):
+        what, doc_id, _ = str(raw).split(":")
+        message = f"The server restarted while reading this {what}. "
+        if what == "file":
+            await _file_failed(int(doc_id), message + "Upload it again.")
+        else:
+            await _fail_unfinished_docs(int(doc_id), message + "Press Sync now.")
+        await get_redis().zrem(READING_KEY, raw)
+    async with AsyncSessionLocal() as db:
+        waiting = select(KnowledgeItem.project_id).where(
+            KnowledgeItem.kind == "qa", KnowledgeItem.embedding.is_(None)
+        )
+        projects = (await db.scalars(waiting.distinct())).all()
+    for project_id in projects:
+        async with AsyncSessionLocal() as db:
+            await embed_pending_items(db, project_id)
+
+
 async def ingest_document_job(
     ctx: dict[str, Any], doc_id: int, new_name: str | None = None
 ) -> None:
     """Extract, chunk and embed an uploaded knowledge document."""
+    if len(_reading_files) >= READ_AT_ONCE:
+        await _come_back(ctx, "ingest_document_job", doc_id, new_name)
+        return
     try:
-        async with AsyncSessionLocal() as db:
-            await ingest_document(db, doc_id, new_name)
-    except asyncio.CancelledError:  # ran past its time limit
-        await asyncio.shield(
-            _file_failed(doc_id, "Reading this file took too long. Try a smaller file.")
-        )
-        raise
+        async with _being_read(_reading_files, "file", doc_id), asyncio.timeout(FILE_SECONDS):
+            async with AsyncSessionLocal() as db:
+                await ingest_document(db, doc_id, new_name)
+    except TimeoutError:
+        await _file_failed(doc_id, "Reading this file took too long. Try a smaller file.")
     except Exception:
         logger.exception("reading knowledge document %s failed", doc_id)
         await _file_failed(
@@ -650,14 +724,15 @@ async def ingest_document_job(
 
 async def sync_url_doc_job(ctx: dict[str, Any], doc_id: int) -> None:
     """Fetch, diff-check, chunk and embed a URL source (for a whole site: all its pages)."""
+    if len(_reading_links) >= READ_AT_ONCE:
+        await _come_back(ctx, "sync_url_doc_job", doc_id)
+        return
     try:
-        async with AsyncSessionLocal() as db:
-            await sync_source(db, doc_id)
-    except asyncio.CancelledError:
-        await asyncio.shield(
-            _fail_unfinished_docs(doc_id, "Reading this site took too long. Try a smaller link.")
-        )
-        raise
+        async with _being_read(_reading_links, "link", doc_id), asyncio.timeout(LINK_SECONDS):
+            async with AsyncSessionLocal() as db:
+                await sync_source(db, doc_id)
+    except TimeoutError:
+        await _fail_unfinished_docs(doc_id, "Reading this site took too long. Try a smaller link.")
     except Exception:
         logger.exception("syncing knowledge link %s failed", doc_id)
         await _fail_unfinished_docs(doc_id, "Something went wrong reading this link. Try Sync.")

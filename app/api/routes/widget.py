@@ -1494,8 +1494,8 @@ async def widget_message(
             created_at_ms=now_ms,
         )
     )
-    if attachment is not None and not text:
-        lead.needs_human = True  # the bot can't read photos or files: a person should look
+    if (attachment is not None and not text) or lead.status == "paused":
+        lead.needs_human = True  # a photo or file, or the bot is paused here: a person's turn
     await db.commit()
     if body.client_id:
         await get_redis().set(
@@ -1532,8 +1532,8 @@ async def widget_message(
     pool = getattr(request.app.state, "arq", None)
     if pool is not None and lead.status == "active" and text and not skip_ai:
         await pool.enqueue_job("widget_bot_reply", project.id, subscriber_id, text, now_ms)
-    # With the bot switched off nobody is typing an answer yet: the chat shows no dots.
-    return {"status": "sent"} if project.ai_enabled else {"status": "sent", "bot": "off"}
+    # With the bot paused in this chat nobody is typing an answer yet: it shows no dots.
+    return {"status": "sent"} if lead.status == "active" else {"status": "sent", "bot": "off"}
 
 
 def _visitor_attachment(item: AttachmentIn | None) -> dict[str, Any] | None:

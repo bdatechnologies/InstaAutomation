@@ -332,7 +332,7 @@ async def _emailed_chats(
         return [f"own-{len(sent)}@mail.example.com", f"{SES_ID}-{len(sent)}"]
 
     monkeypatch.setattr(reply_email, "send_email", fake_send)
-    p = Project(name="Shop", widget_key="k7", ai_enabled=True,
+    p = Project(name="Shop", widget_key="k7",
                 email_address="help@shop.example.com",
                 email_settings={"password_enc": "x", "status": "connected"})
     db.add(p)

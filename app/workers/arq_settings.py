@@ -21,6 +21,7 @@ from app.workers.tasks import (
     embed_knowledge_job,
     import_help_job,
     ingest_document_job,
+    look_after_knowledge,
     process_webhook_payload,
     prune_flow_history,
     refresh_gravatar_photos,
@@ -67,8 +68,9 @@ class WorkerSettings:
         email_missed_replies_job,
         func(delete_media_job, timeout=300),
         # Embedding a long document on CPU can take minutes.
-        func(ingest_document_job, timeout=600),
-        func(sync_url_doc_job, timeout=1800),  # a whole help site: up to 100 pages
+        # (They stop themselves in time, and say so on the page.)
+        func(ingest_document_job, timeout=660),
+        func(sync_url_doc_job, timeout=1860),  # a whole help site: up to 100 pages
         func(sync_help_article_job, timeout=300),
         func(import_help_job, timeout=3600),  # up to 100 pages, each fetched and saved
     ]
@@ -83,6 +85,7 @@ class WorkerSettings:
         cron(send_scheduled_replies, minute=set(range(60)), timeout=240),
         cron(check_mailboxes, minute=set(range(60)), timeout=240),
         cron(refresh_gravatar_photos, minute=set(range(60)), timeout=240),
+        cron(look_after_knowledge, minute=set(range(60)), timeout=1800),
         cron(close_resolved_tickets, minute={0, 15, 30, 45}),
         cron(analyze_tickets, minute=set(range(60)), timeout=300),
     ]

@@ -61,7 +61,7 @@ def no_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 async def shop(db_session: AsyncSession) -> Project:
-    project = Project(name="Shop", widget_key="key123", ai_enabled=True, bot_threshold=0.5)
+    project = Project(name="Shop", widget_key="key123", bot_threshold=0.5)
     db_session.add(project)
     await db_session.commit()
     return project

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -157,8 +157,12 @@ export function ProjectSettings({
   onSectionChange: (s: SettingsSection) => void;
   onProjectChanged: () => void;
 }) {
-  const [project, setProject] = useState<ProjectDetail | null>(null);
-  const [flipping, setFlipping] = useState<AiKey | null>(null);
+  const [stored, setProject] = useState<ProjectDetail | null>(null);
+  /** Bot and AI switches just moved and not saved yet: shown as moved straight away. */
+  const [flips, setFlips] = useState<Partial<Record<AiKey, boolean>>>({});
+  const flipOf = useRef<Partial<Record<AiKey, number>>>({});
+  const flipQueue = useRef(Promise.resolve());
+  const project = useMemo(() => stored && { ...stored, ...flips }, [stored, flips]);
   const [aiSystemPrompt, setAiSystemPrompt] = useState('');
   const [handoffMessage, setHandoffMessage] = useState('');
   const [saved, setSaved] = useState<string | null>(null);
@@ -222,14 +226,22 @@ export function ProjectSettings({
   const isGeneral = role === 'admin' && section === 'general';
   const isChatEditor = role === 'agent' || section === 'chat-editor';
   const teamChatEditor = Boolean(project.widget_settings?.team_chat_editor);
-  // The bot and AI switches are saved as soon as they are moved.
-  const flip = async (key: AiKey, value: boolean) => {
-    const before = project;
-    setFlipping(key);
-    setProject({ ...project, [key]: value });
-    const ok = await save({ [key]: value }, key);
-    if (!ok) setProject(before);
-    setFlipping(null);
+  // The bot and AI switches are saved as soon as they are moved, one after the other. None waits
+  // for another; one that can't be saved moves back.
+  const flip = (key: AiKey, value: boolean) => {
+    const turn = (flipOf.current[key] ?? 0) + 1;
+    flipOf.current[key] = turn;
+    setFlips((cur) => ({ ...cur, [key]: value }));
+    flipQueue.current = flipQueue.current.then(async () => {
+      if (flipOf.current[key] !== turn) return; // moved again since: only the last one counts
+      await save({ [key]: value }, key).catch(() => setError('Could not save'));
+      if (flipOf.current[key] !== turn) return;
+      setFlips((cur) => {
+        const rest = { ...cur };
+        delete rest[key];
+        return rest;
+      });
+    });
   };
   const aiDirty =
     aiSystemPrompt !== project.ai_system_prompt ||
@@ -246,7 +258,7 @@ export function ProjectSettings({
     {
       title: 'Chatbot',
       rows: [
-        { id: 'ai', title: 'Bot and AI', detail: project.ai_enabled ? 'On' : 'Off', unsaved: aiDirty, icon: Sparkles, tint: 'bg-violet-500/15 text-violet-300' },
+        { id: 'ai', title: 'Bot and AI', detail: project.ai_chatbot === false ? 'AI off' : 'AI on', unsaved: aiDirty, icon: Sparkles, tint: 'bg-violet-500/15 text-violet-300' },
         {
           id: 'website',
           title: 'Website chatbot',
@@ -435,9 +447,9 @@ export function ProjectSettings({
                   icon={<Sparkles className="w-4 h-4 text-violet-300" />}
                   tint="bg-violet-500/15"
                   title="Bot and AI"
-                  info="Choose if the bot answers your customers, and where AI may be used in this project. Changes to the switches are saved at once."
+                  info="The bot always answers from your Knowledge. Here you choose where AI may help in this project. Changes to the switches are saved at once."
                 />
-                <AiSettings project={project} card={card} busy={flipping} savedKey={saved} onFlip={(key, value) => void flip(key, value)} />
+                <AiSettings project={project} card={card} savedKey={saved} onFlip={flip} />
                 <div className={card}>
                   <h4 className="text-sm font-semibold text-white">What the bot says</h4>
                   <div>

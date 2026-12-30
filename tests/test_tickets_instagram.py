@@ -59,7 +59,7 @@ def sent(monkeypatch: pytest.MonkeyPatch, db_session: AsyncSession) -> Sent:
 
 @pytest.fixture
 async def shop(db_session: AsyncSession) -> Project:
-    project = Project(name="Shop", ig_token="tok", ig_user_id=ACCOUNT, ai_enabled=True)
+    project = Project(name="Shop", ig_token="tok", ig_user_id=ACCOUNT)
     db_session.add(project)
     await db_session.commit()
     return project

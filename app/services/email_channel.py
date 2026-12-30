@@ -25,6 +25,7 @@ from email.utils import formataddr, getaddresses, make_msgid, parseaddr
 from typing import Any
 
 from app.core.crypto import decrypt, encrypt
+from app.core.text import storable
 
 logger = logging.getLogger(__name__)
 
@@ -467,7 +468,7 @@ def parse_email(raw: bytes) -> InboundEmail | None:
             is_logo = part.get_content_maintype() == "image" and len(data) < 20_000
             if part.get("Content-ID") and is_logo:
                 continue
-            attachments.append((filename, part.get_content_type(), data))
+            attachments.append((storable(filename), part.get_content_type(), data))
     else:
         too_large = True
     message_id = (_ids(msg.get("Message-ID")) or [""])[0]
@@ -481,9 +482,9 @@ def parse_email(raw: bytes) -> InboundEmail | None:
     return InboundEmail(
         message_id=message_id,
         from_email=addr,
-        from_name=" ".join(str(name or "").split())[:120],
-        subject=" ".join(str(msg.get("Subject") or "").split())[:300],
-        text=body_text[:MAX_TEXT],
+        from_name=storable(" ".join(str(name or "").split()))[:120],
+        subject=storable(" ".join(str(msg.get("Subject") or "").split()))[:300],
+        text=storable(body_text)[:MAX_TEXT],
         in_reply_to=(_ids(msg.get("In-Reply-To")) or [""])[0],
         references=_ids(msg.get("References"))[-20:],
         attachments=attachments,

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { ArrowLeft, Download, Loader2, Sparkles, X } from 'lucide-react';
-import { api, jsonBody } from '../api';
+import { tryApi as api, jsonBody, problemText } from '../api';
 import {
   KNOWLEDGE_TEMPLATES,
   buildKnowledgePrompt,
@@ -83,11 +83,10 @@ export function KnowledgeTemplates({
     const res = await api('/api/knowledge/qa/bulk', { method: 'POST', ...jsonBody({ items }) });
     setSaving(false);
     if (!res.ok) {
-      const data = await res.json().catch(() => null);
-      setError(typeof data?.detail === 'string' ? data.detail : 'Could not add the Q&As');
+      setError(await problemText(res));
       return;
     }
-    setAdded(items.length);
+    setAdded((await res.json()).created);
     setAnswers({});
     await onAdded();
   };

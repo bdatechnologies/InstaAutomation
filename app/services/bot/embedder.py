@@ -16,8 +16,27 @@ from app.core.config import get_settings
 DIM = 384
 MAX_TOKENS = 512
 BATCH = 32
+# Memory grows with texts x words: 32 long parts at once took 1.9 GB and the server killed the
+# worker. Four full-length ones take 0.7 GB, and no longer.
+BATCH_TOKENS = 4 * MAX_TOKENS
+
+PAD_ID = 1  # multilingual-e5's <pad>
 
 Kind = Literal["query", "passage"]
+
+
+def batches(lengths: list[int]) -> list[tuple[int, int]]:
+    """Which texts to run together: many short ones, few long ones."""
+    out: list[tuple[int, int]] = []
+    start = longest = 0
+    for i, length in enumerate(lengths):
+        longest = max(longest, length)
+        if i > start and (i - start >= BATCH or longest * (i - start + 1) > BATCH_TOKENS):
+            out.append((start, i))
+            start, longest = i, length
+    if lengths:
+        out.append((start, len(lengths)))
+    return out
 
 
 class Embedder(Protocol):
@@ -33,7 +52,7 @@ class OnnxE5Embedder:
 
         self._tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
         self._tokenizer.enable_truncation(max_length=MAX_TOKENS)
-        self._tokenizer.enable_padding()
+        self._tokenizer.no_padding()  # padded per batch below
         options = ort.SessionOptions()
         options.intra_op_num_threads = 2
         self._session = ort.InferenceSession(
@@ -45,13 +64,16 @@ class OnnxE5Embedder:
         if not texts:
             return np.zeros((0, DIM), dtype=np.float32)
         rows: list[np.ndarray] = []
-        for start in range(0, len(texts), BATCH):
-            # e5 expects "query: " / "passage: " prefixes.
-            encoded = self._tokenizer.encode_batch(
-                [f"{kind}: {t}" for t in texts[start : start + BATCH]]
-            )
-            ids = np.array([e.ids for e in encoded], dtype=np.int64)
-            mask = np.array([e.attention_mask for e in encoded], dtype=np.int64)
+        # e5 expects "query: " / "passage: " prefixes.
+        tokens = [e.ids for e in self._tokenizer.encode_batch([f"{kind}: {t}" for t in texts])]
+        for start, end in batches([len(t) for t in tokens]):
+            batch = tokens[start:end]
+            shape = (len(batch), max(map(len, batch)))
+            ids = np.full(shape, PAD_ID, dtype=np.int64)
+            mask = np.zeros(shape, dtype=np.int64)
+            for i, found in enumerate(batch):
+                ids[i, : len(found)] = found
+                mask[i, : len(found)] = 1
             feeds = {"input_ids": ids, "attention_mask": mask}
             if "token_type_ids" in self._input_names:
                 feeds["token_type_ids"] = np.zeros_like(ids)

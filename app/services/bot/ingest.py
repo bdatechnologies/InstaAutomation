@@ -15,7 +15,7 @@ from app.models.project import Project
 from app.services.bot.embedder import get_embedder, to_bytes
 from app.services.bot.file_text import SECTION, SECTION_WORDS, IngestError, extract_text
 from app.services.bot.misses import clear_answered
-from app.services.bot.version import bump_knowledge_version
+from app.services.bot.version import bump_knowledge_version, lock_knowledge
 
 __all__ = ["IngestError"]  # also used from here by the link and Help Center readers
 
@@ -94,10 +94,11 @@ def _chunk_paragraphs(text: str, words: int, overlap: int) -> list[str]:
     current: list[str] = []
     for paragraph in filter(None, paragraphs):
         tokens = paragraph.split(" ")
-        while tokens:
+        at = 0  # moving along, not cutting the list: that took 40 s for one 10 MB paragraph
+        while at < len(tokens):
             room = words - len(current)
-            current.extend(tokens[:room])
-            tokens = tokens[room:]
+            current.extend(tokens[at : at + room])
+            at += room
             if len(current) >= words:
                 chunks.append(" ".join(current))
                 current = current[-overlap:] if overlap else []
@@ -135,9 +136,27 @@ def _chunk_sections(text: str, words: int, overlap: int, least: int) -> list[str
     return chunks
 
 
+MAX_CHUNK_CHARS = 8_000  # about three times a normal part
+UNSPACED_CHARS = 1_000
+
+
+def _split_unspaced(chunk: str) -> list[str]:
+    """Counting words finds no place to cut text without spaces: Japanese, or 10 MB of pasted
+    code, which the bot would then carry whole into every answer. Cut that by its letters."""
+    if len(chunk) <= UNSPACED_CHARS:
+        return [chunk]
+    if len(chunk) <= MAX_CHUNK_CHARS and len(chunk) < 40 * len(chunk.split()):
+        return [chunk]
+    return [chunk[i : i + UNSPACED_CHARS] for i in range(0, len(chunk), UNSPACED_CHARS)]
+
+
 def chunk_text(text: str, words: int = CHUNK_WORDS, overlap: int = OVERLAP_WORDS) -> list[str]:
     """Split YAML `topics:` knowledge bases by topic, a file with marked sections by section,
     and anything else by ~`words` words."""
+    return [part for c in _chunk(text, words, overlap) for part in _split_unspaced(c)]
+
+
+def _chunk(text: str, words: int, overlap: int) -> list[str]:
     yaml_chunks = _chunk_yaml_topics(text, words=words, overlap=overlap)
     if yaml_chunks is not None:
         return yaml_chunks
@@ -160,6 +179,38 @@ async def _item_count(db: AsyncSession, project_id: int, but_not_doc: int | None
     return int(await db.scalar(query) or 0)
 
 
+_TOO_MANY = (
+    f"This project would exceed {MAX_ITEMS_PER_PROJECT} knowledge entries. "
+    "Delete some documents first."
+)
+
+
+async def still_there(db: AsyncSession, doc_id: int) -> KnowledgeDoc | None:
+    """The document as it is now: reading one takes a while, and people keep working."""
+    return await db.scalar(
+        select(KnowledgeDoc)
+        .where(KnowledgeDoc.id == doc_id)
+        .execution_options(populate_existing=True)
+    )
+
+
+LEARN_AT_ONCE = 40
+NOT_UPDATED = "Not updated, the bot still uses the older version. "
+
+
+async def learn_parts(db: AsyncSession, doc_id: int, chunks: list[str]) -> np.ndarray | None:
+    """One vector per part, or None if the document was deleted meanwhile: a long one takes
+    minutes, and others are waiting for their turn."""
+    found: list[np.ndarray] = []
+    for start in range(0, len(chunks), LEARN_AT_ONCE):
+        here = select(KnowledgeDoc.id).where(KnowledgeDoc.id == doc_id)
+        if start and await db.scalar(here) is None:
+            return None
+        part = chunks[start : start + LEARN_AT_ONCE]
+        found.append(await asyncio.to_thread(get_embedder().embed, part, "passage"))
+    return np.vstack(found)
+
+
 async def give_up_on_file(db: AsyncSession, doc: KnowledgeDoc, message: str) -> None:
     """The file couldn't be used (caller commits). If it was a newer version of one the bot
     already knows, the bot keeps the older version and the page says so."""
@@ -169,7 +220,7 @@ async def give_up_on_file(db: AsyncSession, doc: KnowledgeDoc, message: str) -> 
     doc.content = None
     if kept:
         doc.status, doc.chunk_count = "ready", int(kept)
-        doc.error = f"Not updated, the bot still uses the older version. {message}"
+        doc.error = NOT_UPDATED + message
     else:
         doc.status, doc.error = "failed", message
 
@@ -183,10 +234,13 @@ async def ingest_document(db: AsyncSession, doc_id: int, new_name: str | None = 
     project = await db.scalar(select(Project).where(Project.id == doc.project_id))
     if project is None:
         return
+    content = doc.content
+    problem = ""
     try:
         filename = new_name or doc.filename
-        text = await asyncio.to_thread(extract_text, filename, doc.content)
-        chunks = chunk_text(text)
+        # Both in a thread: a long file must not hold up the bot's answers to customers.
+        text = await asyncio.to_thread(extract_text, filename, content)
+        chunks = await asyncio.to_thread(chunk_text, text)
         if not chunks:
             raise IngestError("No text found in this file. Pictures and scans can't be read.")
         if len(chunks) > MAX_CHUNKS_PER_DOC:
@@ -194,27 +248,38 @@ async def ingest_document(db: AsyncSession, doc_id: int, new_name: str | None = 
                 f"Document is too long ({len(chunks)} sections; the limit is "
                 f"{MAX_CHUNKS_PER_DOC}). Split it into smaller files."
             )
-        others = await _item_count(db, project.id, but_not_doc=doc.id)
-        if others + len(chunks) > MAX_ITEMS_PER_PROJECT:
-            raise IngestError(
-                f"This project would exceed {MAX_ITEMS_PER_PROJECT} knowledge entries. "
-                "Delete some documents first."
-            )
-        embedder = get_embedder()
-        vectors = await asyncio.to_thread(embedder.embed, chunks, "passage")
+        if await _item_count(db, project.id, doc.id) + len(chunks) > MAX_ITEMS_PER_PROJECT:
+            raise IngestError(_TOO_MANY)
+        learned = await learn_parts(db, doc_id, chunks)
+        if learned is None:
+            return
+        vectors = learned
         phrasings = [topic_phrasings(c) for c in chunks]
         flat = [q for qs in phrasings for q in qs]
         phrase_vectors = (
-            await asyncio.to_thread(embedder.embed, flat, "query") if flat else None
+            await asyncio.to_thread(get_embedder().embed, flat, "query") if flat else None
         )
     except IngestError as exc:
-        await give_up_on_file(db, doc, str(exc))
+        problem = str(exc)
+
+    await lock_knowledge(db, project)
+    now = await still_there(db, doc_id)
+    if now is None or now.status != "processing" or now.content != content:
+        await db.commit()  # deleted, or a newer file came meanwhile: that one's own job reads it
+        return
+    # Counted again: other files may have finished while this one was being learned.
+    if not problem and (
+        await _item_count(db, project.id, doc_id) + len(chunks) > MAX_ITEMS_PER_PROJECT
+    ):
+        problem = _TOO_MANY
+    if problem:
+        await give_up_on_file(db, now, problem)
         await db.commit()
         return
 
     await db.execute(delete(KnowledgeItem).where(KnowledgeItem.doc_id == doc.id))
     doc.filename = filename
-    doc.content_hash = hashlib.sha256(doc.content).hexdigest()  # the same file again is noticed
+    doc.content_hash = hashlib.sha256(content).hexdigest()  # the same file again is noticed
     now_ms = int(time.time() * 1000)
     start = 0
     for chunk, vector, qs in zip(chunks, vectors, phrasings, strict=True):
@@ -308,6 +373,10 @@ async def _embed_batch(db: AsyncSession, project_id: int, limit: int) -> int:
     answer_vectors = await asyncio.to_thread(
         embedder.embed, [f"{r.question}\n{r.answer}" for r in rows], "passage"
     )
+    project = await db.scalar(select(Project).where(Project.id == project_id))
+    if project is None:
+        return 0
+    await lock_knowledge(db, project)
     saved = 0
     start = 0
     for row, ps, answer_vector in zip(rows, phrasings, answer_vectors, strict=True):
@@ -329,8 +398,6 @@ async def _embed_batch(db: AsyncSession, project_id: int, limit: int) -> int:
         project_id,
         [ps for r, ps in zip(rows, phrasings, strict=True) if r.audience == "everyone"],
     )
-    project = await db.scalar(select(Project).where(Project.id == project_id))
-    if project is not None:
-        await bump_knowledge_version(db, project)
+    await bump_knowledge_version(db, project)
     await db.commit()
     return saved

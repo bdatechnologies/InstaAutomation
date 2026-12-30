@@ -46,13 +46,13 @@ def bot_paused_until(lead: Lead, now_ms: int) -> int | None:
 async def waiting_since(db: AsyncSession, project: Project, lead: Lead, now_ms: int) -> int | None:
     """When the customer started waiting for a person, or None if nobody owes them a reply.
 
-    While the chatbot is handling a chat nobody is waiting. Once it hands over (or is paused
-    or switched off), the clock starts at the customer's first message after the team's
+    While the chatbot is handling a chat nobody is waiting. Once it hands over (or is
+    paused), the clock starts at the customer's first message after the team's
     last reply.
     """
     if lead.conversation_status != OPEN or lead.status == BLOCKED:
         return None
-    bot_handling = project.ai_enabled and bot_paused_until(lead, now_ms) is None
+    bot_handling = bot_paused_until(lead, now_ms) is None
     if bot_handling and not lead.needs_human:
         return None
     rows = (
@@ -83,7 +83,7 @@ async def waiting_since_many(
     for lead in leads:
         if lead.conversation_status != OPEN or lead.status == BLOCKED:
             continue
-        bot_handling = project.ai_enabled and bot_paused_until(lead, now_ms) is None
+        bot_handling = bot_paused_until(lead, now_ms) is None
         if bot_handling and not lead.needs_human:
             continue
         candidates.append(lead.subscriber_id)

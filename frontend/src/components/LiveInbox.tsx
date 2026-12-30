@@ -1230,7 +1230,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const [replyText, setReplyText] = useState('');
   // Voice typing: spoken words are added to the reply box, never sent by themselves.
   const ai = useAi(); // AI buttons are only here if the project uses AI in the Inbox
-  const dictation = useDictation(replyText, setReplyText);
+  const dictation = useDictation(replyText, setReplyText, ai.inbox);
   const stopDictation = dictation.cancel;
   const finishDictation = dictation.stop;
   const discardDictation = dictation.discard;
@@ -7438,7 +7438,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                             : 'Window closed'}
                         </span>
                       )}
-                      {ai.inbox && dictation.supported && (
+                      {dictation.supported && (
                         <MicButton
                           onStart={() => {
                             dictation.start();
@@ -7468,6 +7468,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                               }
                               const res = await api(`/api/inbox/threads/${activeSubId}/toggle-pause`, {
                                 method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ paused: !botPaused }),
                               });
                               if (res.ok && activeSubId) await openThread(activeSubId);
                             }}

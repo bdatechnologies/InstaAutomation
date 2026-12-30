@@ -2,6 +2,8 @@ export interface ParsedQA {
   question: string;
   alt_questions: string[];
   answer: string;
+  /** The question or answer was too long, so its end was cut off. */
+  shortened?: boolean;
 }
 
 const MAX_QUESTION = 500;
@@ -33,7 +35,8 @@ function finalize(question: string, alts: string[], answer: string): ParsedQA | 
       if (cleanAlts.length >= MAX_ALTS) break;
     }
   }
-  return { question: q, alt_questions: cleanAlts, answer: a };
+  const shortened = question.trim().length > MAX_QUESTION || answer.trim().length > MAX_ANSWER;
+  return { question: q, alt_questions: cleanAlts, answer: a, ...(shortened && { shortened }) };
 }
 
 function parseJsonBulk(raw: string): ParsedQA[] {

@@ -169,9 +169,9 @@ async def deliver_bot_message(
     return True
 
 
-async def _person_owes_reply(db: AsyncSession, project: Project, lead: Lead) -> None:
-    """The bot won't answer this message (switched off, or a teammate took the chat over), so
-    mark the chat "Needs reply": otherwise the customer waits with nothing flagging it."""
+async def person_owes_reply(db: AsyncSession, project: Project, lead: Lead) -> None:
+    """The bot won't answer this message (a channel's bot is off, or a teammate took over), so mark
+    the chat "Needs reply": otherwise the customer waits with nothing flagging it."""
     if lead.needs_human:
         return
     lead.needs_human = True
@@ -180,14 +180,20 @@ async def _person_owes_reply(db: AsyncSession, project: Project, lead: Lead) -> 
 
 
 async def run_bot(db: AsyncSession, project: Project, lead: Lead, text: str, now_ms: int) -> None:
-    """Answer an inbound message that no keyword flow handled, if the project's bot is on."""
-    if not project.ai_enabled:
-        await _person_owes_reply(db, project, lead)
+    """Answer an inbound message that no keyword flow handled.
+
+    `project.ai_chatbot` only decides whether AI helps: what the Knowledge holds is always
+    answered. A chat is silenced in the Inbox.
+    """
+    # Checked here too: someone may pause the bot while the question is on its way.
+    if lead.status != "active":
+        if lead.status == "paused":
+            await person_owes_reply(db, project, lead)
         return
     # A human replied recently: stay out of their conversation for 24h.
     if lead.bot_paused_at:
         if now_ms - lead.bot_paused_at < BOT_PAUSE_MS:
-            await _person_owes_reply(db, project, lead)
+            await person_owes_reply(db, project, lead)
             return
         lead.bot_paused_at = None
         await db.commit()
@@ -196,18 +202,19 @@ async def run_bot(db: AsyncSession, project: Project, lead: Lead, text: str, now
     ):
         return
     if lead.channel == "email" and not (project.email_settings or {}).get("bot_enabled"):
+        await person_owes_reply(db, project, lead)
         return
     if lead.channel == "whatsapp":
         from app.services import whatsapp as wa
 
         if not wa.bot_enabled(project):
-            await _person_owes_reply(db, project, lead)
+            await person_owes_reply(db, project, lead)
             return
     if lead.channel == "telegram":
         from app.services import telegram as tg
 
         if not tg.bot_enabled(project):
-            await _person_owes_reply(db, project, lead)
+            await person_owes_reply(db, project, lead)
             return
 
     from app.services.bot.ticket_flow import ticket_status_reply
@@ -227,7 +234,7 @@ async def run_bot(db: AsyncSession, project: Project, lead: Lead, text: str, now
         # Nothing to answer from: no knowledge yet, and Gemini is off, down or out of its free
         # limit. A person has to, or the customer would wait with nobody knowing.
         if lead.channel != "web":
-            await _person_owes_reply(db, project, lead)
+            await person_owes_reply(db, project, lead)
             return
         reply = BotReply("handoff", project.handoff_message, 0.0, "handoff")
     if reply.kind != "greeting":

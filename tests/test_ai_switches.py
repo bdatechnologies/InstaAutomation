@@ -6,9 +6,12 @@ from unittest.mock import AsyncMock, patch
 import fakeredis.aioredis
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.models.lead import Lead
+from app.models.message import Message
 from app.models.project import Project
 from app.services import ticket_ai
 from app.services.ai import setter, voice
@@ -74,7 +77,7 @@ async def test_all_switches_start_on_and_are_saved(
     listed = (await api_client.get("/api/projects")).json()[0]
     assert [listed[k] for k in OFF] == [True, False, True]
 
-    same = await api_client.patch(url, json={"ai_inbox": None, "ai_enabled": None})
+    same = await api_client.patch(url, json={"ai_inbox": None, "ai_chatbot": None})
     assert same.status_code == 200 and same.json()["ai_inbox"] is False
 
 
@@ -269,19 +272,51 @@ async def test_only_a_page_that_opens_is_shown_as_the_source(
     assert [s["url"] for s in sources] == ([page] if page else [])
 
 
-@pytest.mark.parametrize("bot_on", [True, False])
-async def test_chat_shows_no_typing_dots_when_the_bot_is_off(
-    api_client: AsyncClient, db_session: AsyncSession, bot_on: bool
+async def test_paused_chat_shows_no_dots_and_waits_for_a_person(
+    api_client: AsyncClient, db_session: AsyncSession
 ) -> None:
     site = {"Origin": "https://shop.in"}
-    await _project(
-        db_session, widget_key="k1", widget_origins=["https://shop.in"], ai_enabled=bot_on
-    )
+    await _project(db_session, widget_key="k1", widget_origins=["https://shop.in"])
     token = (await api_client.post("/api/widget/k1/session", json={}, headers=site)).json()["token"]
-    sent = await api_client.post(
-        "/api/widget/messages", json={"token": token, "text": "hello"}, headers=site
-    )
-    assert sent.status_code == 200 and sent.json().get("bot") == (None if bot_on else "off")
+
+    async def say(text: str) -> dict[str, str]:
+        body = {"token": token, "text": text}
+        sent = await api_client.post("/api/widget/messages", json=body, headers=site)
+        assert sent.status_code == 200
+        return sent.json()
+
+    assert "bot" not in await say("hello")
+    lead = await db_session.scalar(select(Lead))
+    assert lead is not None and lead.needs_human is False
+    lead.status = "paused"  # the robot button in the Inbox
+    await db_session.commit()
+    assert (await say("anyone there?"))["bot"] == "off"
+    await db_session.refresh(lead)
+    assert lead.needs_human is True
+
+
+async def test_with_ai_off_customers_still_get_answers_from_the_knowledge(
+    db_session: AsyncSession, fake_redis: Any, asked_google: list[str]
+) -> None:
+    from app.services.bot.respond import run_bot
+
+    project = await _project(db_session, ai_chatbot=False)
+    await _qa(db_session, project, "do you deliver", "Yes, we deliver.")
+    lead = Lead(project_id=project.id, subscriber_id="web:v", channel="web")
+    db_session.add(lead)
+    await db_session.commit()
+    await run_bot(db_session, project, lead, "do you deliver", 1_000)
+    said = list(await db_session.scalars(select(Message.text).where(Message.role == "bot")))
+    assert len(said) == 1 and said[0].startswith("Yes, we deliver.")
+    assert lead.needs_human is False and asked_google == []
+
+
+async def test_a_new_project_starts_with_chatbot_ai_off(
+    api_client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await _login(api_client, await _project(db_session))
+    made = (await api_client.post("/api/projects", json={"name": "New shop"})).json()
+    assert (made["ai_chatbot"], made["ai_inbox"], made["ai_writing"]) == (False, True, True)
 
 
 @pytest.mark.parametrize("bot_said", ["We deliver in 2 days.", "Shall I tell you more?"])

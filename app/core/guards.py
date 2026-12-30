@@ -1,11 +1,14 @@
 """Checks made before a request reaches any page: its size, and which website sent it."""
 
+import json
+import re
 from urllib.parse import urlsplit
 
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.config import get_settings
+from app.core.text import storable_json
 
 KB, MB = 1024, 1024 * 1024
 # The first match counts. Uploads get their own limit plus room for the form around the file.
@@ -71,6 +74,93 @@ class LimitBody:
         except TooBig:
             if not started and not refused:
                 await refuse(scope, receive, send)
+
+
+# A zero byte or half an emoji, as JSON writes them. (Whole emoji match too; they stay whole.)
+_UNSTORABLE = re.compile(rb"\\u(?:0000|d[89a-f])", re.IGNORECASE)
+
+
+class StorableText:
+    """Take out the characters the database refuses, whatever page the text was sent to.
+
+    They come with text pasted from some PDFs, or from someone trying things: the page then failed
+    with a server error instead of saving the rest.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        if b"%00" in scope.get("raw_path", b"") or b"%00" in scope.get("query_string", b""):
+            refuse = JSONResponse({"detail": "That address isn't valid."}, status_code=400)
+            await refuse(scope, receive, send)
+            return
+        headers = dict(scope["headers"])
+        # Meta signs its messages letter by letter: those must stay exactly as they came.
+        if b"json" not in headers.get(b"content-type", b"") or b"x-hub-signature-256" in headers:
+            await self.app(scope, receive, send)
+            return
+        pieces: list[bytes] = []
+        given = False
+
+        async def cleaned() -> Message:
+            nonlocal given
+            if given:
+                return await receive()
+            while True:
+                message = await receive()
+                if message["type"] != "http.request":
+                    return message
+                pieces.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    break
+            given = True
+            body = b"".join(pieces)
+            if _UNSTORABLE.search(body):
+                try:
+                    body = json.dumps(storable_json(json.loads(body))).encode()
+                except (ValueError, RecursionError):
+                    pass  # not JSON after all: the page says so
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        await self.app(scope, cleaned, send)
+
+
+class EndOnTime:
+    """End an answer together with its last byte, not in a separate empty piece afterwards.
+
+    The proxy sees a full answer and may already give the line to a visitor's live chat. The late
+    empty piece then started the web server's idle timer, which cut that chat off 5 seconds later.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        left: int | None = None  # bytes still to come; unknown for answers sent as a stream
+        ended = False
+
+        async def on_time(message: Message) -> None:
+            nonlocal left, ended
+            if message["type"] == "http.response.start":
+                size = dict(message.get("headers", [])).get(b"content-length", b"")
+                left = int(size) if size.isdigit() else None
+            elif message["type"] == "http.response.body" and left is not None:
+                if ended:
+                    return
+                left -= len(message.get("body", b""))
+                if left <= 0:
+                    ended = True
+                    message = {**message, "more_body": False}
+            await send(message)
+
+        await self.app(scope, receive, on_time)
 
 
 _LOCAL = {"localhost", "127.0.0.1"}

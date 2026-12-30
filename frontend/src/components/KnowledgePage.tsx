@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useKeptState } from '../reloadMemory';
 import { BoneRows } from './Skeleton';
 import { ListBlocks } from './ListBlocks';
-import { Check, ChevronDown, ClipboardPaste, Clock, FileText, Globe, LayoutTemplate, Loader2, Lock, MessageCircleQuestion, Pencil, Plus, RefreshCw, ThumbsDown, ThumbsUp, Trash2, Upload, Users, X } from 'lucide-react';
+import { Check, ChevronDown, ClipboardPaste, Clock, FileText, Globe, LayoutTemplate, Loader2, Lock, MessageCircleQuestion, Pencil, Plus, RefreshCw, Search, ThumbsDown, ThumbsUp, Trash2, Upload, Users, X } from 'lucide-react';
 import { useAi } from '../aiSwitches';
-import { api, jsonBody, type ProjectDetail } from '../api';
+import { jsonBody, problemText as errorText, tryApi as api, type ProjectDetail } from '../api';
 import { parseQaBulk, type ParsedQA } from '../utils/parseQaBulk';
 import { EmptyState } from './EmptyState';
 import { KnowledgeTemplates } from './KnowledgeTemplates';
@@ -16,6 +16,8 @@ import { PageTour, TourButton, useTour, type TourStep } from './PageTour';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Unfold } from './Unfold';
 import OverlayScrollbar from './OverlayScrollbar';
+import { SearchHints } from './SearchHints';
+import { searchQas } from '../utils/searchQas';
 
 interface QA {
   id: number;
@@ -24,6 +26,7 @@ interface QA {
   answer: string;
   audience: Audience;
   indexed: boolean;
+  updated_at_ms: number;
   uses?: number;
   solved?: number;
   not_solved?: number;
@@ -142,10 +145,9 @@ const SOURCE_LABEL: Record<string, string> = {
   none: 'Your knowledge is empty, so this would go to your team.',
 };
 
-async function errorText(res: Response): Promise<string> {
-  const data = await res.json().catch(() => null);
-  return typeof data?.detail === 'string' ? data.detail : 'Something went wrong';
-}
+const SEARCH_HINTS = ['Questions', 'Other wordings', 'Answers'];
+/** A shorter list is seen at a glance. */
+const SEARCH_FROM = 6;
 
 const qaId = (qa: { id: number }) => qa.id;
 
@@ -172,8 +174,19 @@ export function KnowledgePage({
   const [answer, setAnswer] = useState('');
   const [audience, setAudience] = useState<Audience>('everyone');
   const [qaFilter, setQaFilter] = useKeptState<'all' | 'unhelpful' | 'stale'>('knowledge.filter', 'all');
+  const [qaSearch, setQaSearch] = useState('');
+  const qaListRef = useRef<HTMLDivElement>(null);
+  const searchFor = (typed: string) => {
+    setQaSearch(typed);
+    if (typed.trim()) setQasExpanded(true); // a closed list would hide what was found
+    qaListRef.current?.scrollTo({ top: 0 }); // the best matches are at the top
+  };
   const [confirmDel, setConfirmDel] = useState<{ kind: 'qa'; qa: QA } | { kind: 'doc'; doc: Doc } | null>(null);
   const [pageBusy, setPageBusy] = useState<string | null>(null);
+
+  /** When the Q&A being edited was last saved, as this screen knew it. */
+  const [seenMs, setSeenMs] = useState<number | null>(null);
+  const [saving, setSaving] = useState(false);
 
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkText, setBulkText] = useState('');
@@ -241,6 +254,7 @@ export function KnowledgePage({
     setAlts(qa?.alt_questions.join('\n') ?? '');
     setAnswer(qa?.answer ?? '');
     setAudience(qa?.audience ?? 'everyone');
+    setSeenMs(qa?.updated_at_ms ?? null);
   };
 
   const openBulk = (initialText = '') => {
@@ -293,7 +307,8 @@ export function KnowledgePage({
       created += done.created;
       skipped.push(...(done.skipped ?? []));
     }
-    if (skipped.length) {
+    if (!skipped.length) setNotice(`Added ${created.toLocaleString()} ${created === 1 ? 'Q&A' : 'Q&As'}.`);
+    else {
       const differ = skipped.filter((s) => !s.same_answer);
       setNotice(
         `Added ${created}. Skipped ${skipped.length} already saved${
@@ -315,21 +330,27 @@ export function KnowledgePage({
 
   const saveQa = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     setError(null);
+    setSaving(true);
     const body = jsonBody({
       question,
       alt_questions: alts.split('\n').map((s) => s.trim()).filter(Boolean),
       answer,
       audience,
+      seen_ms: seenMs,
     });
     const res =
       editingId === 'new'
         ? await api('/api/knowledge/qa', { method: 'POST', ...body })
         : await api(`/api/knowledge/qa/${editingId}`, { method: 'PATCH', ...body });
+    setSaving(false);
     if (!res.ok) {
       setError(await errorText(res));
+      void load(); // the list shows what a teammate changed; the form keeps this text
       return;
     }
+    if (editingId === 'new') setQaSearch(''); // the new one is there to see
     setEditingId(null);
     await load();
   };
@@ -454,7 +475,7 @@ export function KnowledgePage({
     const earlier = turns
       .flatMap((t) => [
         { role: 'lead', text: t.question },
-        { role: 'bot', text: t.result.text },
+        { role: 'bot', text: t.result.text.slice(0, 4000) }, // the most the server takes
       ])
       .slice(-10);
     setTesting(true);
@@ -552,6 +573,23 @@ export function KnowledgePage({
     </form>
   );
 
+  const isOpen = qasExpanded || typeof editingId === 'number';
+  const unhelpfulCount = qas.filter(isUnhelpful).length;
+  const staleCount = qas.filter((q) => q.stale).length;
+  const filter = (qaFilter === 'unhelpful' && unhelpfulCount === 0) || (qaFilter === 'stale' && staleCount === 0) ? 'all' : qaFilter;
+  const searching = qaSearch.trim() !== '';
+  const hasSearch = qas.length >= SEARCH_FROM || searching;
+  // In a narrow card the buttons keep only their icons, so the search fits beside them.
+  const buttonWords = hasSearch ? 'hidden @min-[40rem]:inline' : 'hidden sm:inline';
+  const shownQas = searchQas(
+    filter === 'unhelpful'
+      ? qas.filter(isUnhelpful).sort((a, b) => unhappyShare(b) - unhappyShare(a))
+      : filter === 'stale'
+        ? qas.filter((q) => q.stale)
+        : qas,
+    qaSearch,
+  );
+
   return (
     <div className="space-y-4">
       <PageTour steps={KNOWLEDGE_TOUR} open={tour.open} onClose={tour.close} />
@@ -562,11 +600,6 @@ export function KnowledgePage({
         <TourButton onClick={tour.start} />
       </div>
 
-      {project && !project.ai_enabled && (
-        <div className="text-xs text-amber-300 bg-amber-950/30 border border-amber-900/50 p-2.5 rounded-lg">
-          The bot is off for this project. Turn on “Bot replies to customers” in Settings → Bot and AI to let it reply.
-        </div>
-      )}
       {loadFailed && (
         <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 p-2.5 rounded-lg flex justify-between gap-3">
           <span>Couldn't load your knowledge. What you see may be out of date.</span>
@@ -608,8 +641,8 @@ export function KnowledgePage({
           }}
         />
       )}
-      <section className={card} data-tour="qa">
-        <div className="flex items-center justify-between gap-2">
+      <section className={`${card} @container`} data-tour="qa">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2.5">
           {qas.length > 0 ? (
             <button
               type="button"
@@ -617,7 +650,9 @@ export function KnowledgePage({
               aria-expanded={qasExpanded}
               className="flex items-center gap-1.5 text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 text-left group"
             >
-              <span className="truncate"><span className="xl:hidden">Q&amp;A</span><span className="hidden xl:inline">Questions &amp; answers</span> ({qas.length})</span>
+              <span className="truncate" aria-live="polite">
+                Q&amp;A ({searching ? `${shownQas.length.toLocaleString()} of ${qas.length.toLocaleString()}` : qas.length.toLocaleString()})
+              </span>
               <span className="w-6 h-6 rounded-full bg-white/[0.06] group-hover:bg-white/[0.12] flex items-center justify-center shrink-0 transition-colors">
                 <ChevronDown
                   className={`w-3.5 h-3.5 text-zinc-300 transition-transform duration-200 ${qasExpanded ? 'rotate-180' : ''}`}
@@ -625,7 +660,32 @@ export function KnowledgePage({
               </span>
             </button>
           ) : (
-            <div className="text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 truncate"><span className="xl:hidden">Q&amp;A</span><span className="hidden xl:inline">Questions &amp; answers</span> ({qas.length})</div>
+            <div className="text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 truncate">Q&amp;A ({qas.length})</div>
+          )}
+          {hasSearch && (
+            /* Beside the buttons; only on a phone on a line of its own. */
+            <div className="relative order-last w-full @sm:order-none @sm:w-auto @sm:min-w-0 @sm:flex-1 @sm:max-w-64 @sm:ml-auto">
+              <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
+              <input
+                value={qaSearch}
+                onChange={(e) => searchFor(e.target.value)}
+                onKeyDown={(e) => e.key === 'Escape' && searchFor('')}
+                spellCheck={false}
+                aria-label="Search questions and answers"
+                className="w-full min-h-[36px] bg-black/20 border border-white/[0.08] rounded-full pl-8 pr-9 py-1.5 text-base md:text-sm text-white focus:outline-none focus:border-white/[0.2]"
+              />
+              {!qaSearch && <SearchHints words={SEARCH_HINTS} className="left-[33px] text-base md:text-sm" />}
+              {qaSearch && (
+                <button
+                  type="button"
+                  onClick={() => searchFor('')}
+                  aria-label="Clear search"
+                  className="absolute right-1 top-1/2 -translate-y-1/2 p-1.5 rounded-full text-zinc-400 hover:text-white"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
           )}
           {editingId === null && !bulkOpen && (
             <div className="flex items-center gap-1.5 shrink-0">
@@ -637,7 +697,7 @@ export function KnowledgePage({
                 className="inline-flex items-center justify-center gap-1.5 text-xs min-w-[36px] min-h-[36px] px-2.5 sm:px-3 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100"
               >
                 <LayoutTemplate className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Templates</span>
+                <span className={buttonWords}>Templates</span>
               </button>
               <button
                 type="button"
@@ -647,7 +707,7 @@ export function KnowledgePage({
                 className="inline-flex items-center justify-center gap-1.5 text-xs min-w-[36px] min-h-[36px] px-2.5 sm:px-3 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100"
               >
                 <ClipboardPaste className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Bulk paste</span>
+                <span className={buttonWords}>Bulk paste</span>
               </button>
               <button
                 type="button"
@@ -657,7 +717,7 @@ export function KnowledgePage({
                 className="inline-flex items-center justify-center gap-1.5 text-xs min-w-[36px] min-h-[36px] px-2.5 sm:px-3 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Add Q&amp;A</span>
+                <span className={buttonWords}>Add Q&amp;A</span>
               </button>
             </div>
           )}
@@ -689,6 +749,17 @@ export function KnowledgePage({
                     ? `Ready to import ${bulkItems.length} Q&A${bulkItems.length === 1 ? '' : 's'}`
                     : 'No Q&As detected yet—check the format above.'}
                 </div>
+                {bulkItems.some((i) => i.shortened) && (
+                  <div role="status" className="text-xs text-amber-400">
+                    Too long, so the end will be cut off:{' '}
+                    {bulkItems
+                      .filter((i) => i.shortened)
+                      .slice(0, 3)
+                      .map((i) => `“${i.question.slice(0, 80)}”`)
+                      .join(', ')}
+                    . An answer can have 4,000 characters, a question 500.
+                  </div>
+                )}
                 {bulkItems.length > 0 && (
                   <div className="max-h-56 overflow-y-auto no-scrollbar relative divide-y divide-[#262629] border border-[#262629] rounded-lg bg-[#141416]">
                     {bulkItems.map((item, idx) => (
@@ -773,8 +844,8 @@ export function KnowledgePage({
               <div className="text-[11px] text-zinc-500">{AUDIENCES.find((a) => a.value === audience)?.hint}</div>
             </div>
             <div className="flex gap-2">
-              <button className={primaryBtn}>Save</button>
-              <button type="button" onClick={() => setEditingId(null)} className="text-xs px-3 py-2 rounded-full text-zinc-300 hover:bg-white/[0.07]">
+              <button disabled={saving} className={primaryBtn}>{saving ? 'Saving…' : 'Save'}</button>
+              <button type="button" onClick={() => { setEditingId(null); setError(null); }} className="text-xs px-3 py-2 rounded-full text-zinc-300 hover:bg-white/[0.07]">
                 Cancel
               </button>
             </div>
@@ -782,22 +853,12 @@ export function KnowledgePage({
         </Unfold>
 
         {qas.length > 0 && (() => {
-          const isOpen = qasExpanded || typeof editingId === 'number';
-          const unhelpfulCount = qas.filter(isUnhelpful).length;
-          const staleCount = qas.filter((q) => q.stale).length;
-          const filter = (qaFilter === 'unhelpful' && unhelpfulCount === 0) || (qaFilter === 'stale' && staleCount === 0) ? 'all' : qaFilter;
-          const shownQas =
-            filter === 'unhelpful'
-              ? qas.filter(isUnhelpful).sort((a, b) => unhappyShare(b) - unhappyShare(a))
-              : filter === 'stale'
-                ? qas.filter((q) => q.stale)
-                : qas;
           return (
             <div
               aria-hidden={!isOpen}
               style={{ transitionTimingFunction: 'var(--fold)' }}
-              className={`!mt-0 grid transition-[grid-template-rows,opacity,padding-top] duration-300 motion-reduce:transition-none ${
-                isOpen ? 'grid-rows-[1fr] opacity-100 pt-3' : 'grid-rows-[0fr] opacity-0 pt-0 pointer-events-none'
+              className={`grid transition-[grid-template-rows,opacity,margin-top] duration-300 motion-reduce:transition-none ${
+                isOpen ? 'grid-rows-[1fr] opacity-100 mt-0' : 'grid-rows-[0fr] opacity-0 -mt-4 pointer-events-none' /* takes back the gap above it */
               }`}
             >
               <div className="overflow-hidden min-h-0">
@@ -826,11 +887,13 @@ export function KnowledgePage({
                     ))}
                   </div>
                 )}
-                <div data-zoom-scroll className="qa-list lined max-h-[420px] overflow-y-auto no-scrollbar relative pr-1">
+                <div ref={qaListRef} data-zoom-scroll className="qa-list lined max-h-[420px] overflow-y-auto no-scrollbar relative pr-1">
                   {shownQas.length === 0 && (
-                    <div className="py-4 text-xs text-zinc-500">Nothing here right now.</div>
+                    <div className="py-4 text-xs text-zinc-500 break-words">
+                      {searching ? `No Q&A has “${qaSearch.trim()}”. Try fewer words.` : 'Nothing here right now.'}
+                    </div>
                   )}
-                  <ListBlocks name="questions" items={shownQas} idOf={qaId} list={filter} row={(qa) => (
+                  <ListBlocks name="questions" items={shownQas} idOf={qaId} list={`${filter} ${qaSearch.trim().toLowerCase()}`} row={(qa) => (
                     <div key={qa.id} className="py-2.5 flex gap-3 justify-between border-t border-[#262629]">
                       <div className="min-w-0">
                         <div className="text-sm text-white">{qa.question}</div>
@@ -961,7 +1024,7 @@ export function KnowledgePage({
                         {d.last_synced_at_ms ? ` · synced ${new Date(d.last_synced_at_ms).toLocaleDateString()}` : ''}
                       </span>
                     )}
-                    {d.status === 'ready' && d.error && !d.source_url && (
+                    {d.status === 'ready' && d.error && (
                       <span className="block text-amber-400">{d.error}</span>
                     )}
                     {d.status === 'failed' && <span className="text-rose-400">Failed: {d.error}</span>}
@@ -1072,13 +1135,16 @@ function SiteStatus({ doc, open, onToggle }: { doc: Doc; open: boolean; onToggle
         <span className="text-amber-400">
           {pages.length === 0 && doc.status === 'processing' ? 'Finding pages…' : `Reading pages… ${total - reading} of ${total}`}
         </span>
+      ) : doc.status === 'failed' && !doc.chunk_count ? (
+        <span className="text-rose-400">Failed: {doc.error}</span>
       ) : (
         <span className="text-emerald-400">
           Whole site · {total} {total === 1 ? 'page' : 'pages'} · {doc.chunk_count} sections
           {doc.last_synced_at_ms ? ` · synced ${new Date(doc.last_synced_at_ms).toLocaleDateString()}` : ''}
         </span>
       )}
-      {failed > 0 && <span className="text-rose-400">· {failed} couldn’t be read</span>}
+      {doc.status === 'ready' && doc.error && <span className="basis-full text-amber-400">{doc.error}</span>}
+      {failed > 0 && doc.chunk_count > 0 && <span className="text-rose-400">· {failed} couldn’t be read</span>}
       {(doc.skipped_pages?.length ?? 0) > 0 && <span className="text-zinc-500">· {doc.skipped_pages?.length} left out</span>}
       {(pages.length > 0 || (doc.skipped_pages?.length ?? 0) > 0) && (
         <button type="button" onClick={onToggle} className="inline-flex items-center gap-0.5 text-sky-400 hover:text-sky-300">
@@ -1189,7 +1255,11 @@ function SitePages({
             </a>
             <span className="text-[10.5px] shrink-0">
               {p.status === 'processing' && <span className="text-amber-400">Reading…</span>}
-              {p.status === 'ready' && <span className="text-zinc-400">{p.chunk_count} sections</span>}
+              {p.status === 'ready' && (
+                <span className={p.error ? 'text-amber-400' : 'text-zinc-400'} title={p.error ?? ''}>
+                  {p.error ? 'Older version' : `${p.chunk_count} ${p.chunk_count === 1 ? 'section' : 'sections'}`}
+                </span>
+              )}
               {p.status === 'failed' && (
                 <span className="text-rose-400" title={p.error ?? ''}>
                   Couldn’t read

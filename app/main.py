@@ -11,6 +11,7 @@ from arq import create_pool
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import DataError
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -57,7 +58,8 @@ from app.api.routes import (
 )
 from app.core.config import get_settings
 from app.core.database import engine
-from app.core.guards import LimitBody, app_csp, page_csp, same_site
+from app.core.guards import EndOnTime, LimitBody, StorableText, app_csp, page_csp, same_site
+from app.core.realtime import close_hub
 from app.core.redis import close_redis
 from app.core.telemetry import start_telemetry, stop_telemetry
 from app.services.flow.engine import set_default_schedule
@@ -103,6 +105,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     finally:
         if getattr(app.state, "arq", None) is not None:
             await app.state.arq.aclose()
+        await close_hub()
         await close_redis()
         await engine.dispose()
         await asyncio.to_thread(stop_telemetry)
@@ -120,6 +123,12 @@ def create_app() -> FastAPI:
         redoc_url=None if settings.is_public else "/redoc",
         openapi_url=None if settings.is_public else "/openapi.json",
     )
+
+    @app.exception_handler(DataError)
+    async def impossible_value(request: Request, exc: DataError) -> Response:
+        """A value no row can have, such as a 20-digit id in the address: not a crash."""
+        logger.warning("%s %s: %s", request.method, request.url.path, exc.orig)
+        return JSONResponse({"detail": "That isn't something we can look up."}, status_code=400)
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next: Any) -> Response:
@@ -183,7 +192,9 @@ def create_app() -> FastAPI:
         return answer
 
     app.add_middleware(CompressBigAnswers)
-    app.add_middleware(LimitBody)  # added last: it looks at every request first
+    app.add_middleware(StorableText)
+    app.add_middleware(LimitBody)  # it looks at every request before the ones above
+    app.add_middleware(EndOnTime)  # added last: it sees each answer as it leaves
 
     # Register routers
     app.include_router(health.router)

@@ -24,7 +24,7 @@ NOW = 1_800_000_000_000
 
 @pytest.fixture
 async def shop(db_session: AsyncSession) -> Project:
-    project = Project(name="Shop", widget_key="key123", widget_origins=[SITE], ai_enabled=True)
+    project = Project(name="Shop", widget_key="key123", widget_origins=[SITE])
     db_session.add(project)
     await db_session.commit()
     return project

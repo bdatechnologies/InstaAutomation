@@ -12,7 +12,7 @@ from app.models.project import Project
 async def test_waiting_since_only_counts_chats_owed_a_human_reply(
     api_client: AsyncClient, db_session: AsyncSession
 ) -> None:
-    shop = Project(name="Shop", ai_enabled=True, ticket_settings={"reply_target_min": 10})
+    shop = Project(name="Shop", ticket_settings={"reply_target_min": 10})
     db_session.add(shop)
     await db_session.commit()
     db_session.add_all(

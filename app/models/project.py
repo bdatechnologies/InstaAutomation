@@ -40,9 +40,8 @@ class Project(Base):
     ig_token: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     comments_watermark: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
 
-    ai_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    # Where Gemini may be used (Settings, "Where to use AI"). `ai_enabled` above is something
-    # else: whether the bot answers customers at all, with or without AI.
+    # Where Gemini may be used (Settings, "Where to use AI"). The bot answers from the Knowledge
+    # either way; one chat is paused in the Inbox. (The old `ai_enabled` column is unused.)
     ai_chatbot: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     ai_inbox: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     ai_writing: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)

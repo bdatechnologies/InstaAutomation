@@ -12,7 +12,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.models.project import Project
 from app.models.push import PushSubscription
-from app.models.team import ProjectMember, TeamUser
 from app.services.push import deliver_to_subs, project_recipients
 
 

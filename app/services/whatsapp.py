@@ -535,8 +535,8 @@ async def import_message(
         )
     )
     is_media_only = text.startswith("(Sent ") and text.endswith("to see it.)")
-    if is_media_only:
-        lead.needs_human = True  # the bot can't see photos or voice notes
+    if is_media_only or lead.status == "paused":
+        lead.needs_human = True  # a photo or voice note, or the bot is paused here
     await db.commit()
     await publish_inbox_event(
         project.id,

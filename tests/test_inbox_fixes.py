@@ -34,7 +34,7 @@ async def _admin(client: AsyncClient) -> None:
 
 
 async def _setup(client: AsyncClient, db: AsyncSession) -> tuple[Project, int]:
-    project = Project(name="Brand", ai_enabled=False)
+    project = Project(name="Brand")
     db.add(project)
     await db.commit()
     client.headers["X-Project-Id"] = str(project.id)
@@ -64,6 +64,10 @@ async def test_open_chats_never_drop_off_the_list(
     for i in range(3):
         _chat(db_session, project, f"web:old-open{i}", 100 + i)  # older than every closed one
     await db_session.commit()
+    oldest = await db_session.get(Lead, (project.id, "web:old-open0"))
+    assert oldest is not None
+    oldest.needs_human = True
+    await db_session.commit()
 
     threads = (await api_client.get("/api/inbox/threads")).json()
     subs = [t["subscriber_id"] for t in threads]
@@ -72,7 +76,7 @@ async def test_open_chats_never_drop_off_the_list(
     assert subs[:2] == ["web:closed4", "web:closed3"]  # newest activity first
     first = next(t for t in threads if t["subscriber_id"] == "web:old-open0")
     assert first["last_message"] == "hi web:old-open0"
-    assert first["waiting_since_ms"] == 100  # bot off: the customer waits for a person
+    assert first["waiting_since_ms"] == 100  # the bot handed it over: the customer waits
 
 
 async def test_older_chats_load_on_request_and_urgent_ones_always(
@@ -153,7 +157,7 @@ async def test_only_the_changed_chats_can_be_asked_for(
 
 
 async def test_batched_wait_times_match_the_single_check(db_session: AsyncSession) -> None:
-    project = Project(name="Brand", ai_enabled=False)
+    project = Project(name="Brand")
     db_session.add(project)
     await db_session.commit()
     _chat(db_session, project, "web:a", 10)  # waiting since 10
@@ -171,6 +175,8 @@ async def test_batched_wait_times_match_the_single_check(db_session: AsyncSessio
     await db_session.commit()
 
     leads = list((await db_session.scalars(select(Lead))).all())
+    for lead in leads:
+        lead.needs_human = True  # the bot handed these over
     many = await waiting_since_many(db_session, project, leads, 1000)
     assert many == {"web:a": 10, "web:c": 60}
     for lead in leads:
@@ -183,7 +189,7 @@ async def test_customer_writing_while_the_bot_stands_back_needs_a_reply(
     from app.services.bot.respond import run_bot
 
     now = int(time.time() * 1000)
-    project = Project(name="Brand", ai_enabled=True)
+    project = Project(name="Brand")
     db_session.add(project)
     await db_session.commit()
     lead = Lead(project_id=project.id, subscriber_id="web:x", channel="web",
@@ -193,12 +199,6 @@ async def test_customer_writing_while_the_bot_stands_back_needs_a_reply(
     await run_bot(db_session, project, lead, "any update?", now)
     assert lead.needs_human is True
 
-    project.ai_enabled = False  # bot switched off: every message needs a person
-    lead.needs_human = False
-    lead.bot_paused_at = None
-    await db_session.commit()
-    await run_bot(db_session, project, lead, "hello?", now)
-    assert lead.needs_human is True
 
 
 async def test_only_an_admin_deletes_a_conversation(

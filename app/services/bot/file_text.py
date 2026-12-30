@@ -14,6 +14,8 @@ from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timedelta
 from typing import Any
 
+from app.core.text import storable
+
 logger = logging.getLogger(__name__)
 
 SUPPORTED_EXTENSIONS = (
@@ -64,13 +66,8 @@ def extract_text(filename: str, content: bytes) -> str:
                 raise IngestError(
                     f"This {kind} looks damaged. Open it, save it again, then upload the new copy."
                 ) from exc
-            return _storable(text)
+            return storable(text)
     raise IngestError(unsupported_message(filename))
-
-
-def _storable(text: str) -> str:
-    """Without the characters the database refuses (zero bytes, halves of a broken emoji)."""
-    return text.replace("\x00", "").encode("utf-8", "ignore").decode("utf-8")
 
 
 # --- plain text ---------------------------------------------------------------------------------
@@ -165,6 +162,7 @@ def _read_csv(content: bytes) -> str:
         delimiter = dialect.delimiter
     except csv.Error:
         delimiter = ","
+    csv.field_size_limit(len(text) + 1)  # one long cell is no reason to refuse the file
     return _table(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter))
 
 

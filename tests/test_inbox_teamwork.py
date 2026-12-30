@@ -36,7 +36,7 @@ async def _admin(client: AsyncClient) -> None:
 
 
 async def _setup(client: AsyncClient, db: AsyncSession) -> Project:
-    project = Project(name="Brand", ai_enabled=False)
+    project = Project(name="Brand")
     db.add(project)
     await db.commit()
     client.headers["X-Project-Id"] = str(project.id)
@@ -80,7 +80,7 @@ async def test_away_switch_is_shown_and_leaves_you_offline(
 async def test_chats_skip_away_teammates_and_move_off_them(
     db_session: AsyncSession, fake_redis: fakeredis.aioredis.FakeRedis
 ) -> None:
-    shop = Project(name="Shop", ai_enabled=False, ticket_settings={"auto_assign": True})
+    shop = Project(name="Shop", ticket_settings={"auto_assign": True})
     db_session.add(shop)
     await db_session.commit()
     for name in ("alice", "bob"):
@@ -89,9 +89,10 @@ async def test_chats_skip_away_teammates_and_move_off_them(
         await db_session.flush()
         db_session.add(ProjectMember(user_id=user.id, project_id=shop.id))
         await mark_online(shop.id, f"{name}|conn")
-    db_session.add(Lead(project_id=shop.id, subscriber_id="web:new", channel="web"))
+    db_session.add(Lead(project_id=shop.id, subscriber_id="web:new", channel="web",
+                        needs_human=True))
     db_session.add(Lead(project_id=shop.id, subscriber_id="web:hers", channel="web",
-                        metadata_json={"assigned_to": "alice"}))
+                        needs_human=True, metadata_json={"assigned_to": "alice"}))
     _msg(db_session, shop, "web:new", NOW - MIN)
     _msg(db_session, shop, "web:hers", NOW - MIN)
     await db_session.commit()

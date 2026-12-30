@@ -7,6 +7,14 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.models.project import Project
 
 
+async def lock_knowledge(db: AsyncSession, project: Project) -> None:
+    """One change to a project's knowledge at a time, until the caller commits. Without it, two
+    teammates saving at once both find nothing there yet and both save. Take it before touching
+    any document or Q&A row, always in that order, so two changes never wait for each other.
+    `project` is read again too: its rules may have changed since the request began."""
+    await db.refresh(project, with_for_update={"key_share": True})
+
+
 async def bump_knowledge_version(db: AsyncSession, project: Project) -> None:
     """Add one to the project's knowledge version in the database itself (caller commits).
 

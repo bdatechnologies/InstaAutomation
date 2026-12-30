@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BookOpen, EyeOff, Loader2, MoreHorizontal, Pencil, Search, Sparkles, X } from 'lucide-react';
 import { useAi } from '../aiSwitches';
-import { api, jsonBody } from '../api';
+import { tryApi as api, jsonBody, problemText } from '../api';
 import { useLiveReload } from '../live';
 import { MobileBottomSheet, SheetGroup, SheetRow } from './MobileBottomSheet';
 import OverlayScrollbar from './OverlayScrollbar';
@@ -139,7 +139,11 @@ export function UnansweredQuestions({
   useLiveReload(load, { gap: 5000, on: draft === null }); // the question being answered stays put
 
   const groupAction = async (g: MissGroup, action: 'dismiss' | 'ignore') => {
-    await api(`/api/knowledge/misses/groups/${action}`, { method: 'POST', ...jsonBody({ key: g.key, keys: g.keys ?? [] }) });
+    const res = await api(`/api/knowledge/misses/groups/${action}`, { method: 'POST', ...jsonBody({ key: g.key, keys: g.keys ?? [] }) });
+    if (!res.ok) {
+      setError(await problemText(res));
+      return;
+    }
     if (draft?.key === g.key) setDraft(null);
     setGroups((prev) => prev.filter((x) => x.key !== g.key));
   };
@@ -216,7 +220,7 @@ export function UnansweredQuestions({
 
   const saveDraft = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!draft) return;
+    if (!draft || saving) return;
     setSaving(true);
     setError(null);
     const res = await api('/api/knowledge/qa', {
@@ -229,8 +233,7 @@ export function UnansweredQuestions({
     });
     setSaving(false);
     if (!res.ok) {
-      const data = await res.json().catch(() => null);
-      setError(typeof data?.detail === 'string' ? data.detail : 'Could not add the Q&A');
+      setError(await problemText(res));
       return;
     }
     const group = groups.find((g) => g.key === draft.key);

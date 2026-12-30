@@ -43,7 +43,6 @@ def _raw(
 async def _project(db: AsyncSession, bot: bool = False) -> Project:
     p = Project(
         name="Shop",
-        ai_enabled=True,
         email_address=SUPPORT,
         email_settings={
             "provider": "gmail",

@@ -13,21 +13,28 @@ import httpx
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.text import storable
 from app.models.knowledge import KnowledgeDoc, KnowledgeItem
 from app.models.project import Project
-from app.services.bot.embedder import get_embedder, to_bytes
+from app.services.bot.embedder import to_bytes
 from app.services.bot.ingest import (
     MAX_CHUNKS_PER_DOC,
     MAX_ITEMS_PER_PROJECT,
     IngestError,
     chunk_text,
+    give_up_on_file,
+    learn_parts,
+    still_there,
 )
-from app.services.bot.version import bump_knowledge_version
+from app.services.bot.version import bump_knowledge_version, lock_knowledge
 
 logger = logging.getLogger(__name__)
 
 MAX_FETCH_BYTES = 2 * 1024 * 1024  # 2 MB per page/file
 MIN_TEXT_CHARS = 60
+FETCH_SECONDS = 30  # for a whole page: a site that sends a letter now and then never ends
+_TEXT_TYPES = ("text/", "html", "xml", "json", "markdown", "yaml")
+_CHARSET = re.compile(rb"""charset\s*=\s*["']?\s*([\w-]+)""", re.I)
 _SKIP_TAGS = {"script", "style", "noscript", "svg", "nav", "footer", "header", "aside"}
 _BLOCK_TAGS = {
     "p", "div", "section", "article", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "br"
@@ -78,6 +85,7 @@ class _TextExtractor(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._in_title:
             self.title += data
+            return  # `extract_url_text` adds it, unless the page's own heading says the same
         if self._in_h1:
             self.h1 += data
         if self._skip_depth == 0:
@@ -99,7 +107,13 @@ def _blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 def validate_public_url(raw: str) -> str:
     """Validate an http(s) URL and block localhost / private-network SSRF targets."""
     url = raw.strip()
-    parts = urlsplit(url)
+    if re.match(r"[\w-]+(\.[\w-]+)*\.[a-z]{2,}(:\d+)?([/?#]|$)", url, re.I):
+        url = f"https://{url}"  # typed the way people say it: yoursite.com/help
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError as exc:
+        raise ValueError("Enter a valid http:// or https:// URL.") from exc
     if parts.scheme not in ("http", "https") or not parts.netloc or not parts.hostname:
         raise ValueError("Enter a valid http:// or https:// URL.")
     host = parts.hostname.lower()
@@ -121,8 +135,8 @@ async def _check_resolves_public(url: str) -> None:
     port = parts.port or (443 if parts.scheme == "https" else 80)
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(host, port)
-    except OSError as exc:
-        raise IngestError(f"Could not reach URL: {exc}") from exc
+    except (OSError, UnicodeError) as exc:
+        raise IngestError(f"There is no website at {host[:80]}. Check the link.") from exc
     for info in infos:
         if _blocked_ip(ipaddress.ip_address(info[4][0])):
             raise IngestError("This URL points to an internal address and can't be crawled.")
@@ -131,20 +145,53 @@ async def _check_resolves_public(url: str) -> None:
 MAX_REDIRECTS = 5
 
 
+def _decode(content_type: str, raw: bytes) -> str:
+    """The page as text, also when it's an older one that isn't in UTF-8."""
+    raw = raw[:MAX_FETCH_BYTES]
+    named = _CHARSET.search(content_type.encode()) or _CHARSET.search(raw[:2048])
+    for charset in (named.group(1).decode() if named else "", "utf-8"):
+        try:
+            if charset:
+                return raw.decode(charset)
+        except (LookupError, UnicodeDecodeError):
+            pass
+    # The end may have been cut inside a letter; a few wrong bytes are still UTF-8.
+    text = raw.decode("utf-8", errors="replace")
+    return text if text.count("\ufffd") < 5 + len(text) // 1000 else raw.decode("cp1252", "replace")
+
+
 def extract_url_text(content_type: str, raw: bytes) -> str:
     """Turn fetched HTTP bytes (plain text, markdown, or HTML) into clean text."""
-    decoded = raw[:MAX_FETCH_BYTES].decode("utf-8", errors="replace")
+    decoded = _decode(content_type, raw)
     ct = content_type.lower()
     if "html" in ct or decoded.lstrip().lower().startswith(("<!doctype", "<html")):
         parser = _TextExtractor()
         parser.feed(decoded)
         parser.close()
-        return parser.text()
+        title, heading = _clean_title(parser.title), _clean_title(parser.h1)
+        said = title in parser.text()[:500] or (heading and heading in title)
+        return parser.text() if said else f"{title}\n\n{parser.text()}".strip()
     return decoded.strip()
 
 
 async def _fetch(url: str) -> tuple[str, str, bytes]:
     """GET a public URL (each redirect re-checked). Returns (final url, content type, body)."""
+    try:
+        async with asyncio.timeout(FETCH_SECONDS):
+            return await _get(url)
+    except TimeoutError as exc:
+        raise IngestError("This website took too long to answer.") from exc
+
+
+def _refused(status: int) -> str:
+    if status in (401, 403):
+        return f"This page needs a sign-in, or doesn't let bots read it (HTTP {status})."
+    if status in (404, 410):
+        return f"There is no page at this link (HTTP {status})."
+    return f"The website answered with an error (HTTP {status}). Try again later."
+
+
+async def _get(url: str) -> tuple[str, str, bytes]:
     body = b""
     content_type = ""
     try:
@@ -164,7 +211,7 @@ async def _fetch(url: str) -> tuple[str, str, bytes]:
                         url = str(resp.url.join(resp.headers["location"]))
                         continue
                     if resp.status_code >= 400:
-                        raise IngestError(f"URL returned HTTP {resp.status_code}.")
+                        raise IngestError(_refused(resp.status_code))
                     content_type = resp.headers.get("content-type", "")
                     chunks: list[bytes] = []
                     size = 0
@@ -177,19 +224,27 @@ async def _fetch(url: str) -> tuple[str, str, bytes]:
                     break
             else:
                 raise IngestError("Too many redirects.")
-    except httpx.HTTPError as exc:
-        raise IngestError(f"Could not reach URL: {exc}") from exc
+    except httpx.TimeoutException as exc:
+        raise IngestError("This website took too long to answer.") from exc
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        logger.info("could not reach %s: %r", url, exc)
+        raise IngestError("Couldn't reach this website. Check the link, or try later.") from exc
     return url, content_type, body
 
 
 def _clean_title(raw: str) -> str:
-    return re.sub(r"\s+", " ", raw).strip()[:200]
+    return re.sub(r"\s+", " ", storable(raw)).strip()[:200]
 
 
 async def fetch_page(url: str) -> tuple[str, str]:
     """Fetch `url` and return (clean readable text, page title), or raise IngestError."""
     _final, content_type, body = await _fetch(url)
-    text = extract_url_text(content_type, body)
+    kind = content_type.split(";")[0].strip().lower()
+    if not any(t in kind for t in _TEXT_TYPES) if kind else b"\x00" in body[:1024]:
+        raise IngestError(
+            "This link is a file, not a web page. Download it, then upload it here instead."
+        )
+    text = storable(extract_url_text(content_type, body))
     if len(text.strip()) < MIN_TEXT_CHARS:
         raise IngestError(
             "Couldn't read text from this page (may require login or client-side JS) "
@@ -199,7 +254,7 @@ async def fetch_page(url: str) -> tuple[str, str]:
     head = body[:200].decode("utf-8", errors="replace").lstrip().lower()
     if "html" in content_type.lower() or head.startswith(("<!doctype", "<html")):
         parser = _TextExtractor()
-        parser.feed(body[:MAX_FETCH_BYTES].decode("utf-8", errors="replace"))
+        parser.feed(_decode(content_type, body))
         parser.close()
         title = _clean_title(parser.h1) or _clean_title(parser.title)
     return text, title
@@ -301,16 +356,20 @@ async def sync_url_doc(db: AsyncSession, doc_id: int) -> bool:
     try:
         validate_public_url(doc.source_url)
         text, title = await fetch_page(doc.source_url)
-        if title and doc.filename != title:
-            doc.filename = title[:256]  # the page's own title names the source in answers
         new_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
         if doc.status == "ready" and doc.content_hash == new_hash:
+            await lock_knowledge(db, project)
+            if await still_there(db, doc_id) is None:
+                await db.commit()
+                return False
+            if title:
+                doc.filename = title[:256]
             doc.last_synced_at_ms = now_ms
             doc.error = None
             await db.commit()
             return False
 
-        chunks = chunk_text(text)
+        chunks = await asyncio.to_thread(chunk_text, text)
         if not chunks:
             raise IngestError("No readable text sections found at this URL.")
         if len(chunks) > MAX_CHUNKS_PER_DOC:
@@ -332,14 +391,25 @@ async def sync_url_doc(db: AsyncSession, doc_id: int) -> bool:
             raise IngestError(
                 f"This project would exceed {MAX_ITEMS_PER_PROJECT} knowledge entries."
             )
-        vectors = await asyncio.to_thread(get_embedder().embed, chunks, "passage")
+        vectors = await learn_parts(db, doc_id, chunks)
+        if vectors is None:
+            return False
     except (IngestError, ValueError) as exc:
-        doc.status = "failed"
-        doc.error = str(exc)
+        await lock_knowledge(db, project)
+        if await still_there(db, doc_id) is None:  # deleted while it was being read
+            await db.commit()
+            return False
+        await give_up_on_file(db, doc, str(exc))
         doc.last_synced_at_ms = now_ms
         await db.commit()
         return False
 
+    await lock_knowledge(db, project)
+    if await still_there(db, doc_id) is None:  # deleted while it was being read
+        await db.commit()
+        return False
+    if title:
+        doc.filename = title[:256]  # the page's own title names the source in answers
     await db.execute(delete(KnowledgeItem).where(KnowledgeItem.doc_id == doc.id))
     for chunk, vector in zip(chunks, vectors, strict=True):
         db.add(
@@ -379,11 +449,16 @@ async def sync_source(db: AsyncSession, doc_id: int) -> None:
     except (IngestError, ValueError) as exc:
         logger.info("could not list pages of %s: %s", doc.source_url, exc)
         pages = None  # keep the pages we already have
+    project = await db.scalar(select(Project).where(Project.id == doc.project_id))
+    if project is None:
+        return
+    await lock_knowledge(db, project)
+    if await still_there(db, doc_id) is None:  # deleted while its pages were being found
+        await db.commit()
+        return
     if pages is not None:
-        skipped = set(doc.skipped_urls or [])
+        skipped = set(doc.skipped_urls or [])  # as it is now: one may just have been unticked
         pages = [p for p in pages if p not in skipped]
-
-    if pages is not None:
         children = (
             await db.scalars(select(KnowledgeDoc).where(KnowledgeDoc.site_id == doc.id))
         ).all()
@@ -408,10 +483,8 @@ async def sync_source(db: AsyncSession, doc_id: int) -> None:
                     )
                 )
         if removed:
-            project = await db.scalar(select(Project).where(Project.id == doc.project_id))
-            if project is not None:
-                await bump_knowledge_version(db, project)
-        await db.commit()
+            await bump_knowledge_version(db, project)
+    await db.commit()
 
     child_ids = (
         await db.scalars(

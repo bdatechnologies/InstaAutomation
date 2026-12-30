@@ -51,4 +51,6 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -f http://localhost:8000/health || exit 1
 
-CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2 --ws-max-size 65536 --no-server-header"]
+# Idle lines stay open longer than the proxy keeps them (90 s), so it never sends a message down
+# a line the server is just closing.
+CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2 --ws-max-size 65536 --timeout-keep-alive 100 --no-server-header"]

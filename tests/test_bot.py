@@ -63,7 +63,6 @@ async def _project(db: AsyncSession, **kw: Any) -> Project:
         "name": "Default",
         "ig_token": "tok",
         "ig_user_id": "me",
-        "ai_enabled": True,
         "ai_system_prompt": "Be helpful.",
         "bot_threshold": 0.5,
     }
@@ -136,7 +135,6 @@ async def test_no_knowledge_uses_plain_gemini_reply(
 @pytest.mark.parametrize(
     ("project_kw", "lead_kw"),
     [
-        ({"ai_enabled": False}, {}),
         ({}, {"last_inbound_at": NOW_MS - 25 * 60 * 60 * 1000}),  # Instagram window closed
         ({}, {"bot_paused_at": NOW_MS - 60_000}),  # a human replied a minute ago
     ],
@@ -496,11 +494,11 @@ async def test_knowledge_is_isolated_per_project(
 async def test_project_api_saves_bot_settings(admin: AsyncClient, project: Project) -> None:
     resp = await admin.patch(
         f"/api/projects/{project.id}",
-        json={"ai_enabled": True, "ai_system_prompt": "Be concise.", "bot_threshold": 0.8},
+        json={"ai_chatbot": True, "ai_system_prompt": "Be concise.", "bot_threshold": 0.8},
     )
     assert resp.status_code == 200
     data = (await admin.get(f"/api/projects/{project.id}")).json()
-    assert (data["ai_enabled"], data["ai_system_prompt"], data["bot_threshold"]) == (
+    assert (data["ai_chatbot"], data["ai_system_prompt"], data["bot_threshold"]) == (
         True,
         "Be concise.",
         0.8,

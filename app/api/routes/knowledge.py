@@ -1,6 +1,7 @@
 """Knowledge-base management for the selected project's chatbot."""
 
 import hashlib
+import logging
 import time
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -17,12 +18,14 @@ from fastapi import (
     UploadFile,
     status,
 )
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
 from sqlalchemy import delete, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_project, require_ai
 from app.core.database import get_db
+from app.core.text import storable
 from app.models.help import HelpArticle
 from app.models.knowledge import BotMiss, BotReplyLog, KnowledgeDoc, KnowledgeItem
 from app.models.project import Project
@@ -31,9 +34,11 @@ from app.services.bot import guidance
 from app.services.bot.crawler import validate_public_url
 from app.services.bot.file_text import SUPPORTED_EXTENSIONS, unsupported_message
 from app.services.bot.health import bot_health
-from app.services.bot.ingest import MAX_ITEMS_PER_PROJECT
+from app.services.bot.ingest import MAX_ITEMS_PER_PROJECT, give_up_on_file
 from app.services.bot.misses import group_misses, question_key
-from app.services.bot.version import bump_knowledge_version
+from app.services.bot.version import bump_knowledge_version, lock_knowledge
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
 
@@ -47,13 +52,10 @@ class QAIn(BaseModel):
     answer: str = Field(min_length=1, max_length=4000)
     audience: Literal["everyone", "signed_in", "team"] = "everyone"
 
-    @field_validator("question", "answer", "alt_questions", mode="before")
-    @classmethod
-    def _storable(cls, value: Any) -> Any:
-        """Without zero bytes (pasted from some PDFs), which the database refuses."""
-        if isinstance(value, list):
-            return [v.replace("\x00", "") if isinstance(v, str) else v for v in value]
-        return value.replace("\x00", "") if isinstance(value, str) else value
+
+class QAEdit(QAIn):
+    # `updated_at_ms` of the version being edited, so a teammate's newer one isn't overwritten.
+    seen_ms: int | None = None
 
 
 class SitePageIn(BaseModel):
@@ -92,13 +94,38 @@ class URLIn(BaseModel):
 
 async def _enqueue(request: Request, function: str, *args: Any) -> Job:
     pool = getattr(request.app.state, "arq", None)
-    job: Job | None = await pool.enqueue_job(function, *args) if pool is not None else None
+    try:
+        job: Job | None = await pool.enqueue_job(function, *args) if pool is not None else None
+    except (RedisError, OSError):
+        job = None
     if job is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Background worker is unavailable; try again shortly.",
         )
     return job
+
+
+async def _learn(request: Request, project: Project) -> None:
+    """Have the worker learn the Q&As just saved. They are saved either way: if the worker can't
+    be told now, `look_after_knowledge` finds them within a minute."""
+    try:
+        await _enqueue(request, "embed_knowledge_job", project.id)
+    except HTTPException:
+        logger.warning("could not start learning Q&As of project %s", project.id)
+
+
+async def _read(
+    request: Request, db: AsyncSession, doc: KnowledgeDoc, function: str, *args: Any
+) -> None:
+    """Have the worker read this file or link. If it can't be told, the page says so instead of
+    showing "Syncing" forever."""
+    try:
+        await _enqueue(request, function, doc.id, *args)
+    except HTTPException:
+        await give_up_on_file(db, doc, "It couldn't be read right now. Try again in a minute.")
+        await db.commit()
+        raise
 
 
 DAY_MS = 86_400_000
@@ -254,6 +281,7 @@ async def create_qa(
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
+    await lock_knowledge(db, project)
     await _check_qa(db, project, body)
     count = await db.scalar(
         select(func.count()).select_from(KnowledgeItem).where(
@@ -276,7 +304,7 @@ async def create_qa(
     )
     db.add(item)
     await db.commit()
-    await _enqueue(request, "embed_knowledge_job", project.id)
+    await _learn(request, project)
     return _qa_out(item)
 
 
@@ -287,16 +315,7 @@ async def create_qa_bulk(
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
-    count = await db.scalar(
-        select(func.count()).select_from(KnowledgeItem).where(
-            KnowledgeItem.project_id == project.id
-        )
-    )
-    if int(count or 0) + len(body.items) > MAX_ITEMS_PER_PROJECT:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"This project would exceed {MAX_ITEMS_PER_PROJECT} knowledge entries.",
-        )
+    await lock_knowledge(db, project)
     now_ms = int(time.time() * 1000)
     created: list[KnowledgeItem] = []
     skipped: list[dict[str, Any]] = []  # asked already, here or in the project
@@ -329,9 +348,19 @@ async def create_qa_bulk(
             )
         )
     if created:
+        count = await db.scalar(
+            select(func.count()).select_from(KnowledgeItem).where(
+                KnowledgeItem.project_id == project.id
+            )
+        )
+        if int(count or 0) + len(created) > MAX_ITEMS_PER_PROJECT:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"This project would exceed {MAX_ITEMS_PER_PROJECT} knowledge entries.",
+            )
         db.add_all(created)
         await db.commit()
-        await _enqueue(request, "embed_knowledge_job", project.id)
+        await _learn(request, project)
     return {
         "created": len(created),
         "items": [_qa_out(i) for i in created],
@@ -342,22 +371,29 @@ async def create_qa_bulk(
 @router.patch("/qa/{item_id}")
 async def update_qa(
     item_id: int,
-    body: QAIn,
+    body: QAEdit,
     request: Request,
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
+    await lock_knowledge(db, project)
     item = await _get_qa(db, project, item_id)
+    if body.seen_ms is not None and body.seen_ms != item.updated_at_ms:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Someone else changed this answer while you were editing it. It now says "
+            f"“{_brief(item.answer or '').rstrip('.')}”. Copy your text, press Cancel, and open it again.",
+        )
     await _check_qa(db, project, body, item)
     item.question = body.question.strip()
     item.alt_questions = _clean_alts(body.alt_questions, body.question)
     item.answer = body.answer.strip()
     item.audience = body.audience
     item.embedding = None
-    item.updated_at_ms = int(time.time() * 1000)
+    item.updated_at_ms = max(int(time.time() * 1000), item.updated_at_ms + 1)
     await bump_knowledge_version(db, project)
     await db.commit()
-    await _enqueue(request, "embed_knowledge_job", project.id)
+    await _learn(request, project)
     return _qa_out(item)
 
 
@@ -370,6 +406,7 @@ async def delete_qa(
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> Response:
+    await lock_knowledge(db, project)
     await db.delete(await _get_qa(db, project, item_id))
     await bump_knowledge_version(db, project)
     await db.commit()
@@ -431,7 +468,7 @@ async def list_docs(
 
 def _short_name(path: str) -> str:
     """The file's own name, cut to fit but still with its ending (.pdf)."""
-    name = path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    name = storable(path).rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
     stem, dot, ending = name.rpartition(".")
     return f"{stem[: 255 - len(ending)]}.{ending}" if dot and len(ending) < 10 else name[:256]
 
@@ -457,6 +494,7 @@ async def upload_doc(
     if not content:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File is empty")
     digest = hashlib.sha256(content).hexdigest()
+    await lock_knowledge(db, project)
     twin = await db.scalar(
         select(KnowledgeDoc)
         .where(
@@ -487,7 +525,7 @@ async def upload_doc(
     )
     db.add(doc)
     await db.commit()
-    await _enqueue(request, "ingest_document_job", doc.id)
+    await _read(request, db, doc, "ingest_document_job")
     return _doc_out(doc)
 
 
@@ -503,6 +541,7 @@ async def add_url(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+    await lock_knowledge(db, project)
     existing = await db.scalar(
         select(KnowledgeDoc).where(
             KnowledgeDoc.project_id == project.id,
@@ -516,7 +555,7 @@ async def add_url(
         if existing.site_id is None and body.whole_site:
             existing.whole_site = True
         await db.commit()
-        await _enqueue(request, "sync_url_doc_job", existing.id)
+        await _read(request, db, existing, "sync_url_doc_job")
         return _doc_out(existing)
 
     parts = urlsplit(clean_url)
@@ -531,7 +570,7 @@ async def add_url(
     )
     db.add(doc)
     await db.commit()
-    await _enqueue(request, "sync_url_doc_job", doc.id)
+    await _read(request, db, doc, "sync_url_doc_job")
     return _doc_out(doc)
 
 
@@ -542,6 +581,7 @@ async def sync_doc_now(
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
+    await lock_knowledge(db, project)
     doc = await db.scalar(
         select(KnowledgeDoc).where(
             KnowledgeDoc.id == doc_id,
@@ -556,7 +596,7 @@ async def sync_doc_now(
     doc.status = "processing"
     doc.error = None
     await db.commit()
-    await _enqueue(request, "sync_url_doc_job", doc.id)
+    await _read(request, db, doc, "sync_url_doc_job")
     return _doc_out(doc)
 
 
@@ -568,6 +608,7 @@ async def replace_doc(
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
+    await lock_knowledge(db, project)
     doc = await db.scalar(
         select(KnowledgeDoc).where(
             KnowledgeDoc.id == doc_id,
@@ -600,7 +641,7 @@ async def replace_doc(
     doc.status = "processing"
     doc.error = None
     await db.commit()
-    await _enqueue(request, "ingest_document_job", doc.id, filename)
+    await _read(request, db, doc, "ingest_document_job", filename)
     return _doc_out(doc)
 
 
@@ -614,6 +655,7 @@ async def set_site_page(
 ) -> dict[str, Any]:
     """Untick a page of a whole-site link (drop it, and keep it out of future syncs), or tick a
     page that was unticked before (read it again)."""
+    await lock_knowledge(db, project)
     site = await db.scalar(
         select(KnowledgeDoc).where(
             KnowledgeDoc.id == doc_id,
@@ -656,7 +698,7 @@ async def set_site_page(
             )
             db.add(page)
         await db.commit()
-        await _enqueue(request, "sync_url_doc_job", page.id)
+        await _read(request, db, page, "sync_url_doc_job")
     pages = (
         await db.scalars(
             select(KnowledgeDoc).where(KnowledgeDoc.site_id == site.id).order_by(KnowledgeDoc.id)
@@ -674,6 +716,7 @@ async def delete_doc(
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> Response:
+    await lock_knowledge(db, project)
     doc = await db.scalar(
         select(KnowledgeDoc).where(
             KnowledgeDoc.id == doc_id,
@@ -844,6 +887,8 @@ class RuleIn(BaseModel):
 
 class GuidanceIn(BaseModel):
     rules: list[RuleIn] = Field(max_length=guidance.MAX_RULES)
+    # The rules as this page last saw them, so a rule a teammate just saved isn't lost.
+    before: list[RuleIn] | None = Field(default=None, max_length=guidance.MAX_RULES)
 
 
 class RuleCheckIn(BaseModel):
@@ -871,9 +916,19 @@ async def save_guidance(
     project: Project = Depends(get_project),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    project.bot_guidance = guidance.clean_rules(
-        [r.model_dump() for r in body.rules], stored=list(project.bot_guidance or [])
-    )
+    await lock_knowledge(db, project)
+    stored = list(project.bot_guidance or [])
+    rules = [r.model_dump() for r in body.rules]
+    if body.before is not None:
+        rules = guidance.merge_rules(
+            guidance.clean_rules(stored), [r.model_dump() for r in body.before], rules
+        )
+    if len(rules) > guidance.MAX_RULES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"There are {guidance.MAX_RULES} rules already. Delete one first.",
+        )
+    project.bot_guidance = guidance.clean_rules(rules, stored=stored)
     await db.commit()
     return {"rules": project.bot_guidance}
 
@@ -899,11 +954,11 @@ async def check_guidance(
     except TimeoutError:
         result = {"status": "error", "message": "", "source": ""}
     if body.id:
-        await db.refresh(project)  # a save may have landed while the check ran
+        await lock_knowledge(db, project)  # a save may have landed while the check ran
         rules = guidance.record_check(list(project.bot_guidance or []), body.id, text, result)
         if rules is not None:
             project.bot_guidance = rules
-            await db.commit()
+        await db.commit()
     return {**result, "rules": guidance.clean_rules(list(project.bot_guidance or []))}
 
 
@@ -924,14 +979,15 @@ async def start_batch_test(
     if not questions:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail="Add at least one question.")
+    await lock_knowledge(db, project)
     current = await guidance.get_batch(project.id)
     if current and current.get("state") == "running":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
                             detail="A test is already running. Stop it or wait for it to finish.")
     project.bot_test_questions = questions
-    await db.commit()
     run = guidance.new_batch(questions)
-    await guidance.set_batch(project.id, run)
+    await guidance.set_batch(project.id, run)  # before the lock is given back
+    await db.commit()
     try:
         await _enqueue(request, "batch_test_job", project.id, run["id"])
     except HTTPException:

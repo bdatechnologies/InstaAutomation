@@ -18,7 +18,7 @@ MIN = 60_000
 
 
 async def _setup(db: AsyncSession, settings: dict[str, object]) -> Project:
-    shop = Project(name="Shop", ai_enabled=False, ticket_settings=settings)
+    shop = Project(name="Shop", ticket_settings=settings)
     db.add(shop)
     await db.commit()
     for name in ("alice", "bob"):
@@ -28,7 +28,8 @@ async def _setup(db: AsyncSession, settings: dict[str, object]) -> Project:
         db.add(ProjectMember(user_id=user.id, project_id=shop.id))
         await mark_online(shop.id, f"{name}|conn")
     for i, sid in enumerate(("web:1", "web:2", "web:3")):
-        db.add(Lead(project_id=shop.id, subscriber_id=sid, channel="web", last_inbound_at=i))
+        db.add(Lead(project_id=shop.id, subscriber_id=sid, channel="web", last_inbound_at=i,
+                    needs_human=True))
         db.add(
             Message(
                 project_id=shop.id, subscriber_id=sid, role="lead", text="hi",

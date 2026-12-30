@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.lead import Lead
 from app.models.message import Message
 from app.models.project import Project
-from app.services.chatbot_rules import matches_keywords, apply_chatbot_rules
+from app.services.chatbot_rules import apply_chatbot_rules, matches_keywords
 from app.services.conversations import CLOSED, OPEN, apply_status
 
 NOW = 1_700_000_000_000

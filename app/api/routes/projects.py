@@ -264,7 +264,6 @@ class ProjectUpdate(BaseModel):
     ig_token: str | None = None
     ig_user_id: str | None = None
     ig_handle: str | None = None
-    ai_enabled: bool | None = None
     ai_chatbot: bool | None = None
     ai_inbox: bool | None = None
     ai_writing: bool | None = None
@@ -317,7 +316,6 @@ def _detail(p: Project) -> dict[str, Any]:
     return {
         **_summary(p),
         "ig_user_id": p.ig_user_id or "",
-        "ai_enabled": p.ai_enabled,
         "ai_system_prompt": p.ai_system_prompt,
         "bot_threshold": p.bot_threshold,
         "handoff_message": p.handoff_message,
@@ -472,7 +470,8 @@ async def create_project(
     db: AsyncSession = Depends(get_db),
     _admin: dict[str, str] = Depends(get_current_admin),
 ) -> dict[str, Any]:
-    project = Project(name=body.name.strip())
+    # AI starts off in the chatbot: the bot answers from the Knowledge until someone wants more.
+    project = Project(name=body.name.strip(), ai_chatbot=False)
     db.add(project)
     tell_after_commit(db, "projects")
     await db.commit()
@@ -626,7 +625,7 @@ async def update_project(
 ) -> dict[str, Any]:
     project = await load_project(db, project_id)
     data = body.model_dump(exclude_unset=True)
-    for key in ("ai_enabled", "ai_chatbot", "ai_inbox", "ai_writing"):
+    for key in ("ai_chatbot", "ai_inbox", "ai_writing"):
         if key in data and data[key] is None:
             del data[key]
 

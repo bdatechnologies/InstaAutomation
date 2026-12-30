@@ -90,7 +90,6 @@ export interface ProactiveRule {
 
 export interface ProjectDetail extends ProjectSummary {
   ig_user_id: string;
-  ai_enabled: boolean;
   ai_system_prompt: string;
   bot_threshold: number;
   handoff_message: string;
@@ -249,6 +248,27 @@ export async function api(path: string, init: RequestInit = {}, ahead = false): 
   const res = await fetch(path, { ...init, headers });
   await stillness(ahead);
   return res;
+}
+
+/** `api`, but a lost connection comes back as a normal "not ok" answer that says so: a button
+ *  waiting for it stops spinning and shows the problem like any other. */
+export const tryApi: typeof api = (path, init, ahead) =>
+  api(path, init, ahead).catch(
+    () =>
+      new Response(JSON.stringify({ detail: "Couldn't reach the server. Check your connection and try again." }), {
+        status: 503,
+      }),
+  );
+
+/** What the server said was wrong, in words a person can act on. */
+export async function problemText(res: Response, otherwise = 'Something went wrong. Try again.'): Promise<string> {
+  const detail = (await res.json().catch(() => null))?.detail;
+  if (typeof detail === 'string') return detail;
+  const first = Array.isArray(detail) ? detail[0] : null; // a field that is too long, or missing
+  if (!first?.msg) return otherwise;
+  if (first.loc?.includes('alt_questions')) return 'Write at most 20 other ways people ask it.';
+  const field = [...(first.loc ?? [])].reverse().find((p: unknown) => typeof p === 'string' && p !== 'body');
+  return field ? `Check the ${String(field).replace(/_/g, ' ')}: ${first.msg}.` : `${first.msg}.`;
 }
 
 /** The browser's minutes ahead of UTC (India = 330), for times in exported files. */

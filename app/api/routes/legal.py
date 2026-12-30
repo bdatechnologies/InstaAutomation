@@ -170,7 +170,7 @@ models.</p>
 <p>To write automatic and suggested answers, {app} sends the customer's question, recent
 messages in that conversation and matching parts of the brand's help content to
 <strong>Google Gemini</strong> (Google's AI service). Search over the brand's help content
-runs on our own servers. AI answers can be wrong; the brand can turn the bot off and a person
+runs on our own servers. AI answers can be wrong; the brand can turn AI off, and a person
 can take over any conversation.</p>
 
 <h2>6. Who we share it with</h2>

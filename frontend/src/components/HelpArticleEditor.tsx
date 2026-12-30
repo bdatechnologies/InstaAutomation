@@ -52,7 +52,7 @@ import { createPortal } from 'react-dom';
 import { SWIPE_ROW } from './swipeRow';
 import { SlidingPill } from './SlidingPill';
 import { useAi } from '../aiSwitches';
-import { api, jsonBody } from '../api';
+import { jsonBody, problemText as errorText, tryApi as api } from '../api';
 import { ConfirmDialog } from './ConfirmDialog';
 import { MobileBottomSheet } from './MobileBottomSheet';
 import { useSlideAway } from './PopUp';
@@ -89,6 +89,8 @@ export interface HelpArticle {
   updated_at_ms: number;
   url: string | null;
   body_html?: string;
+  /** Changes with the words: tells whether a teammate changed them meanwhile. */
+  rev?: string;
 }
 
 export interface HelpSection {
@@ -118,11 +120,7 @@ interface Version {
 }
 
 type SaveState = 'saved' | 'saving' | 'error';
-
-async function errorText(res: Response): Promise<string> {
-  const data = await res.json().catch(() => null);
-  return typeof data?.detail === 'string' ? data.detail : 'Something went wrong';
-}
+const NOT_SAVED = 'Not saved yet.';
 
 interface Feedback {
   id: number;
@@ -404,7 +402,7 @@ export function UrlPrompt({
             <p className="text-[11px] font-medium uppercase tracking-wide text-zinc-500">
               {typed ? 'Matching articles' : 'Or link to an article'}
             </p>
-            <div className="max-h-48 overflow-y-auto no-scrollbar relative rounded-xl border border-white/[0.06] divide-y divide-white/[0.04]">
+            <div className="max-h-48 overflow-y-auto no-scrollbar relative rounded-xl border border-white/[0.06] divide-y divide-white/[0.04] inset-lines [--line:12px] [--line-end:12px]">
               {picks.map((a) => (
                 <button
                   key={a.url}
@@ -487,7 +485,9 @@ export function HelpArticleEditor({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [versions, setVersions] = useState<Version[] | null>(null);
   const [preview, setPreview] = useState<Version | null>(null);
-  const [confirm, setConfirm] = useState<'delete' | 'unpublish' | 'discard' | null>(null);
+  const [confirm, setConfirm] = useState<'delete' | 'unpublish' | 'discard' | 'leave' | null>(null);
+  const [clash, setClash] = useState(false); // a teammate changed the text meanwhile
+  const [reload, setReload] = useState(0); // opened again, to see theirs
   // Below the lg breakpoint the details panel opens as a drawer from this button.
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [slugDraft, setSlugDraft] = useState('');
@@ -498,29 +498,60 @@ export function HelpArticleEditor({
   const pending = useRef<Record<string, unknown>>({});
   const timer = useRef<number | null>(null);
   const loaded = useRef(false);
+  const rev = useRef<string | undefined>(undefined); // the text this screen started from
+  const clashing = useRef(false);
+  const queue = useRef<Promise<unknown>>(Promise.resolve()); // one save after the other
 
-  const flush = useCallback(async (): Promise<boolean> => {
-    if (timer.current) {
-      window.clearTimeout(timer.current);
-      timer.current = null;
-    }
-    const body = pending.current;
-    if (!Object.keys(body).length) return true;
-    pending.current = {};
-    setSaveState('saving');
-    const res = await api(`/api/help/articles/${articleId}`, { method: 'PATCH', ...jsonBody(body) });
-    if (!res.ok) {
-      pending.current = { ...body, ...pending.current };
-      setSaveState('error');
-      setError(await errorText(res));
-      return false;
-    }
-    const data: HelpArticle = await res.json();
-    setArticle((prev) => (prev ? { ...data, body_html: prev.body_html } : data));
-    setSlugDraft(data.slug);
-    if (!Object.keys(pending.current).length) setSaveState('saved');
-    return true;
-  }, [articleId]);
+  /** Save what was typed. `overTheirs`: also when a teammate changed it meanwhile. True once saved. */
+  const flush = useCallback(
+    (overTheirs = false): Promise<boolean> => {
+      if (timer.current) {
+        window.clearTimeout(timer.current);
+        timer.current = null;
+      }
+      const run = async (): Promise<boolean> => {
+        const body = pending.current;
+        if (!Object.keys(body).length) return true;
+        if (clashing.current && !overTheirs) return false;
+        pending.current = {};
+        setSaveState('saving');
+        const res = await api(`/api/help/articles/${articleId}`, {
+          method: 'PATCH',
+          ...jsonBody({ ...body, seen_rev: overTheirs ? undefined : rev.current }),
+        });
+        if (!res.ok) {
+          pending.current = { ...body, ...pending.current };
+          setSaveState('error');
+          if (res.status === 409) {
+            clashing.current = true;
+            setClash(true);
+            return false;
+          }
+          setError(`${NOT_SAVED} ${await errorText(res)}`);
+          // No connection: it tries again by itself.
+          if (res.status >= 500 && !timer.current) timer.current = window.setTimeout(() => void flushRef.current(), 10_000);
+          return false;
+        }
+        const data: HelpArticle = await res.json();
+        rev.current = data.rev;
+        clashing.current = false;
+        setClash(false);
+        setError((was) => (was?.startsWith(NOT_SAVED) ? null : was));
+        setArticle((prev) => (prev ? { ...data, body_html: prev.body_html } : data));
+        setSlugDraft(data.slug);
+        if (!Object.keys(pending.current).length) setSaveState('saved');
+        return true;
+      };
+      const mine = queue.current.then(run, run);
+      queue.current = mine;
+      return mine;
+    },
+    [articleId],
+  );
+  const flushRef = useRef(flush);
+  flushRef.current = flush;
+  // Going to another page of the app: what was typed a moment ago is saved too.
+  useEffect(() => () => void (Object.keys(pending.current).length && flushRef.current()), []);
 
   const queueSave = useCallback(
     (patch: Record<string, unknown>) => {
@@ -583,6 +614,11 @@ export function HelpArticleEditor({
         return;
       }
       const data: HelpArticle = await res.json();
+      rev.current = data.rev;
+      pending.current = {};
+      clashing.current = false;
+      setClash(false);
+      setSaveState('saved');
       setArticle(data);
       setTitle(data.title);
       setDescription(data.description);
@@ -596,7 +632,7 @@ export function HelpArticleEditor({
     return () => {
       alive = false;
     };
-  }, [articleId, editor]);
+  }, [articleId, editor, reload]);
 
   // Why readers said the article didn't help.
   useEffect(() => {
@@ -628,8 +664,12 @@ export function HelpArticleEditor({
     return () => window.removeEventListener('beforeunload', beforeUnload);
   }, [flush]);
 
-  const close = async () => {
-    await flush();
+  const close = async (anyway = false) => {
+    if (!anyway && !(await flush())) {
+      if (!clashing.current) setConfirm('leave'); // else the notice asks what to do
+      return;
+    }
+    if (anyway) pending.current = {};
     onChanged();
     onClose();
   };
@@ -641,13 +681,20 @@ export function HelpArticleEditor({
       setBusy(null);
       return;
     }
-    const res = await api(`/api/help/articles/${articleId}/${name}`, { method: 'POST' });
+    const seen = name === 'publish' && rev.current ? `?seen_rev=${rev.current}` : '';
+    const res = await api(`/api/help/articles/${articleId}/${name}${seen}`, { method: 'POST' });
     setBusy(null);
+    if (res.status === 409) {
+      clashing.current = true;
+      setClash(true);
+      return;
+    }
     if (!res.ok) {
       setError(await errorText(res));
       return;
     }
     const data: HelpArticle = await res.json();
+    rev.current = data.rev;
     setArticle(data);
     if (name === 'discard') {
       setTitle(data.title);
@@ -677,16 +724,24 @@ export function HelpArticleEditor({
     setHistoryOpen(true);
     const res = await api(`/api/help/articles/${articleId}/versions`);
     if (res.ok) setVersions(await res.json());
+    else {
+      setHistoryOpen(false);
+      setError(await errorText(res));
+    }
   };
 
   const restore = async (v: Version) => {
-    await flush();
+    if (!(await flush())) {
+      setHistoryOpen(false); // what is wrong shows above the text
+      return;
+    }
     const res = await api(`/api/help/articles/${articleId}/versions/${v.id}/restore`, { method: 'POST' });
     if (!res.ok) {
       setError(await errorText(res));
       return;
     }
     const data: HelpArticle = await res.json();
+    rev.current = data.rev;
     setArticle(data);
     setTitle(data.title);
     setDescription(data.description);
@@ -907,8 +962,29 @@ export function HelpArticleEditor({
         </div>
       </div>
 
+      {clash && (
+        <div role="alert" className="shrink-0 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl bg-amber-950/40 border border-amber-900/50 px-4 py-2.5 text-[13px] text-amber-200">
+          <span className="min-w-0 flex-1 basis-60">A teammate changed this article while you were editing it. Yours is not saved yet.</span>
+          <span className="flex gap-2">
+            <button type="button" onClick={() => setReload((n) => n + 1)} className="apple-press px-3 py-1.5 rounded-full bg-white/[0.1] text-white">
+              Open theirs
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                // All of mine, not only what was typed last.
+                pending.current = { title, description, body_html: editor.getHTML() };
+                void flush(true);
+              }}
+              className="apple-press px-3 py-1.5 rounded-full bg-white/[0.1] text-white"
+            >
+              Keep mine
+            </button>
+          </span>
+        </div>
+      )}
       {error && (
-        <div className="shrink-0 flex items-center gap-2 rounded-xl bg-rose-500/10 border border-rose-500/20 px-3 py-2 text-sm text-rose-200">
+        <div role="alert" className="shrink-0 flex items-center gap-2 rounded-xl bg-rose-500/10 border border-rose-500/20 px-3 py-2 text-sm text-rose-200">
           <span className="flex-1">{error}</span>
           <button type="button" onClick={() => setError(null)}><X size={14} /></button>
         </div>
@@ -1243,7 +1319,7 @@ export function HelpArticleEditor({
                       className={`w-full text-left rounded-xl px-3 py-2 ${preview?.id === v.id ? 'bg-white/[0.08]' : 'hover:bg-white/[0.04]'}`}
                     >
                       <p className="text-sm text-white">{when(v.created_at_ms)}</p>
-                      <p className="text-[11px] text-zinc-500">{i === 0 ? 'Live version' : 'Published'}{v.author ? ` by ${v.author}` : ''}</p>
+                      <p className="text-[11px] text-zinc-500">{i === 0 && published ? 'Live version' : 'Published'}{v.author ? ` by ${v.author}` : ''}</p>
                     </button>
                   ))
                 )}
@@ -1272,6 +1348,14 @@ export function HelpArticleEditor({
         document.body,
       )}
 
+      <ConfirmDialog
+        open={confirm === 'leave'}
+        title="Leave without saving?"
+        message="Your last changes couldn't be saved. If you leave now, they are lost."
+        confirmLabel="Leave"
+        onConfirm={() => { setConfirm(null); void close(true); }}
+        onCancel={() => setConfirm(null)}
+      />
       <ConfirmDialog
         open={confirm === 'delete'}
         title="Delete this article?"

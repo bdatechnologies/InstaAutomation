@@ -761,7 +761,7 @@ export function KnowledgePage({
                   </div>
                 )}
                 {bulkItems.length > 0 && (
-                  <div className="max-h-56 overflow-y-auto no-scrollbar relative divide-y divide-[#262629] border border-[#262629] rounded-lg bg-[#141416]">
+                  <div className="max-h-56 overflow-y-auto no-scrollbar relative divide-y divide-[#262629] inset-lines [--line:10px] [--line-end:10px] border border-[#262629] rounded-lg bg-[#141416]">
                     {bulkItems.map((item, idx) => (
                       <div key={idx} className="p-2.5 flex items-start justify-between gap-2">
                         <div className="min-w-0">
@@ -857,11 +857,12 @@ export function KnowledgePage({
             <div
               aria-hidden={!isOpen}
               style={{ transitionTimingFunction: 'var(--fold)' }}
-              className={`grid transition-[grid-template-rows,opacity,margin-top] duration-300 motion-reduce:transition-none ${
-                isOpen ? 'grid-rows-[1fr] opacity-100 mt-0' : 'grid-rows-[0fr] opacity-0 -mt-4 pointer-events-none' /* takes back the gap above it */
+              className={`grid -mt-4 transition-[grid-template-rows,opacity] duration-300 motion-reduce:transition-none ${
+                isOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
               }`}
             >
               <div className="overflow-hidden min-h-0">
+                <div className="pt-4">
                 {(unhelpfulCount > 0 || staleCount > 0) && (
                   <div className="flex flex-wrap items-center gap-1.5 pb-2">
                     {(
@@ -915,6 +916,7 @@ export function KnowledgePage({
                     </div>
                   )} />
                 <OverlayScrollbar keep="knowledge.qa" />
+                </div>
                 </div>
               </div>
             </div>
@@ -996,7 +998,7 @@ export function KnowledgePage({
             <InfoTip text="Works on public HTML pages or .txt/.md files. Pages behind a login or 100% client-side JS can’t be read—upload a file or paste Q&As for those." />
           </div>
         </form>
-        <div className="divide-y divide-[#262629]">
+        <div className="divide-y divide-[#262629] inset-lines [--line:26px] [--line-end:0px]">
           {docs.map((d) => (
             <div key={d.id} className="py-2.5">
             <div className="flex items-center gap-3 justify-between">
@@ -1245,7 +1247,7 @@ function SitePages({
       <div className="px-3 pt-2 pb-1 text-[10.5px] text-zinc-500">
         Untick a page to leave it out. The bot forgets it, and syncing won’t add it back.
       </div>
-      <div className="max-h-72 overflow-y-auto no-scrollbar relative divide-y divide-white/[0.04]">
+      <div className="max-h-72 overflow-y-auto no-scrollbar relative divide-y divide-white/[0.04] inset-lines [--line:38px] [--line-end:12px]">
         {pages.map((p) => (
           <div key={p.id} className="flex items-center gap-2.5 px-3 py-2 hover:bg-white/[0.04]">
             {p.url !== ownUrl && box(true, p.url, `Include ${p.title}`)}

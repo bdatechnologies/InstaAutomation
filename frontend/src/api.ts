@@ -205,13 +205,21 @@ export function getProjectId(): number | null {
   return currentProjectId;
 }
 
+const onSwitch = new Set<() => void>();
+/** Called when another project is opened (for what is kept outside the pages). */
+export function onProjectSwitch(run: () => void): void {
+  onSwitch.add(run);
+}
+
 export function setProjectId(id: number): void {
+  const other = id !== currentProjectId;
   currentProjectId = id;
   try {
     window.localStorage.setItem(STORAGE_KEY, String(id));
   } catch {
     // Private mode or blocked storage: the choice just won't survive a reload.
   }
+  if (other) onSwitch.forEach((run) => run());
 }
 
 let motion: Promise<void> | null = null;

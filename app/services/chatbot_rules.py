@@ -80,6 +80,20 @@ def clean_chatbot_rules(raw: Any) -> list[dict[str, Any]]:
     return cleaned
 
 
+def merge_rules(
+    stored: list[dict[str, Any]], seen: list[dict[str, Any]], mine: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """`mine` saved over what is stored now. `seen` is what that person's page started from."""
+    before, now = {r["id"]: r for r in seen}, {r["id"]: r for r in stored}
+    out = [
+        now[r["id"]] if r["id"] in now and r == before.get(r["id"]) else r
+        for r in mine
+        if r["id"] in now or r != before.get(r["id"])  # else a teammate deleted it
+    ]
+    have = {r["id"] for r in mine}
+    return out + [r for r in stored if r["id"] not in have and r["id"] not in before]
+
+
 def _has_word(text: str, term: str) -> bool:
     """Whole words only (plurals count): "refund" matches "refunds", "price" not "priceless"."""
     return re.search(rf"(?<!\w){re.escape(term)}(?:s|es)?(?!\w)", text) is not None

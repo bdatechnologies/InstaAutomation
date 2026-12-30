@@ -4,10 +4,12 @@ Every channel calls `run_chat_flows` for a new customer message or ticket. It co
 automation that asked them to choose something, or starts the first one that matches."""
 
 import logging
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.models.flow import Flow, FlowStart
 from app.models.lead import Lead
@@ -22,7 +24,7 @@ from app.services.flow.engine import (
     find_choice_target,
     trigger_data,
 )
-from app.services.flow.history import Trail, node_of
+from app.services.flow.history import PAUSED, Trail, node_of
 from app.services.flow.matcher import matches_keyword
 
 logger = logging.getLogger(__name__)
@@ -102,7 +104,10 @@ async def continue_flow(
     flow = await db.scalar(
         select(Flow).where(Flow.id == waiting.get("flow_id"), Flow.project_id == project.id)
     )
-    if flow is None or not flow.enabled or flow.status != "published":
+    if flow is None or not flow.running:
+        if flow is not None:
+            node = node_of(flow, str(waiting.get("node_id")))
+            (await Trail.open(db, flow, lead)).add(node, PAUSED, "stop")
         await talk.set_waiting(db, lead, None)
         return False
 
@@ -111,6 +116,8 @@ async def continue_flow(
     trail, node = await Trail.open(db, flow, lead), node_of(flow, node_id)
     if kind == "ask":
         result = await talk.take_answer(db, project, lead, flow, waiting, text)
+        if result == "twice":
+            return True
         trail.add(
             node,
             {
@@ -126,6 +133,8 @@ async def continue_flow(
         target = _find_next_node_id(edges, node_id, result)
         if target is None:
             return result == "next"  # never got an answer: let the bot take the message
+    elif not await talk.still_waiting(db, lead, waiting):
+        return True  # tapped twice: the first one is being answered
     elif kind == "suggest":
         await talk.set_waiting(db, lead, None)
         outcome = await talk.send_suggestion(db, project, lead, flow, waiting, picked or "")
@@ -163,12 +172,34 @@ async def continue_flow(
     return True  # it was an answer to the automation, not a question for the bot
 
 
-def flow_channels(flow: Flow) -> list[str]:
+def flow_channels(trigger_type: str, status: str, picked: Any) -> list[str]:
     """The channels this automation runs on. A draft without a channel runs on none yet."""
-    if flow.trigger_type not in CHAT_TRIGGERS:
+    if trigger_type not in CHAT_TRIGGERS:
         return ["instagram"]  # comments, stories and Instagram DMs
-    picked = trigger_data(flow).get("channels")
-    return list(picked or (() if flow.status == "draft" else DEFAULT_CHANNELS))
+    return list(picked or (() if status == "draft" else DEFAULT_CHANNELS))
+
+
+_picked: dict[int, tuple[datetime, Any]] = {}
+MAX_REMEMBERED = 10_000
+
+
+async def picked_channels(db: AsyncSession, changed: dict[int, datetime]) -> dict[int, Any]:
+    """The channels on the Trigger cards of these automations (id: when it last changed). They
+    are in the cards, so they are remembered: reading every card of every automation for each
+    message made 300 automations unusable."""
+    unknown = [i for i, at in changed.items() if _picked.get(i, (None,))[0] != at]
+    for start in range(0, len(unknown), 50):
+        flows = await db.scalars(
+            select(Flow)
+            .where(Flow.id.in_(unknown[start : start + 50]))
+            .options(load_only(Flow.id, Flow.updated_at, Flow.draft_graph, Flow.published_graph))
+            .execution_options(populate_existing=True)
+        )
+        for flow in flows:
+            if len(_picked) >= MAX_REMEMBERED:
+                _picked.clear()
+            _picked[flow.id] = (flow.updated_at, trigger_data(flow).get("channels"))
+    return {i: _picked[i][1] for i in changed if i in _picked}
 
 
 async def _start_matching(
@@ -180,9 +211,9 @@ async def _start_matching(
     now_ms: int,
     schedule_delay: ScheduleDelayFn | None,
 ) -> bool:
-    flows = (
-        await db.scalars(
-            select(Flow)
+    rows = (
+        await db.execute(
+            select(Flow.id, Flow.keyword, Flow.updated_at)
             .where(
                 Flow.project_id == project.id,
                 Flow.trigger_type == trigger,
@@ -192,18 +223,23 @@ async def _start_matching(
             .order_by(Flow.id)
         )
     ).all()
-    if not flows:
+    # "Any message" (*) comes after the ones that look for certain words, or those would never run.
+    wanted = [
+        r
+        for r in sorted(rows, key=lambda r: (r.keyword or "").strip() == "*")
+        if trigger != "message_contains" or matches_keyword(text, r.keyword, plurals=True)
+    ]
+    if not wanted:
         return False
     # A first message is checked twice (first message, then its words): one automation at most.
     if await _started_by(db, project, lead, now_ms):
         return False
-    # "Any message" (*) comes after the ones that look for certain words, or those would never run.
-    for flow in sorted(flows, key=lambda f: (f.keyword or "").strip() == "*"):
-        if lead.channel not in flow_channels(flow):
+    picked = await picked_channels(db, {r.id: r.updated_at for r in wanted})
+    for row in wanted:
+        if lead.channel not in flow_channels(trigger, "published", picked.get(row.id)):
             continue
-        if trigger == "message_contains" and not matches_keyword(
-            text, flow.keyword, plurals=True
-        ):
+        flow = await db.scalar(select(Flow).where(Flow.id == row.id))
+        if flow is None:
             continue
         answered = await begin_flow(
             db, flow, lead, project.ig_token, project.ig_user_id,

@@ -112,8 +112,9 @@ async def test_message_starts_once_and_silences_the_bot(
 
 
 async def test_repeat_lets_them_through_again_but_not_during_a_wait(
-    db_session: AsyncSession, fake_redis: Any
+    db_session: AsyncSession, fake_redis: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("app.services.flow.engine.TOO_SOON_MS", 0)
     wait = {"id": "w", "type": "delay", "data": {"seconds": 3600}}
     p, lead, _ = await _setup(
         db_session,
@@ -439,6 +440,6 @@ async def test_publishing_needs_a_channel(api_client: AsyncClient, project: Proj
     )
     api_client.headers["X-Project-Id"] = str(project.id)
     for channels, code in (([], 400), (["whatsapp"], 200)):
-        body = {"name": "A", "trigger_type": "message_contains", "channels": channels}
+        body = {"name": "A", "trigger_type": "message_contains", "channels": channels, "keyword": "hi"}
         flow = (await api_client.post("/api/flows", json=body)).json()
         assert (await api_client.post(f"/api/flows/{flow['id']}/publish")).status_code == code

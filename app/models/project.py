@@ -48,6 +48,11 @@ class Project(Base):
     ai_system_prompt: Mapped[str] = mapped_column(Text, default="", nullable=False)
     bot_threshold: Mapped[float] = mapped_column(Float, default=0.8, nullable=False)
     knowledge_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # Goes up with every change readers of the help site can see, so they reuse the list of
+    # articles until then instead of reading it again for every page.
+    help_version: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     handoff_message: Mapped[str] = mapped_column(
         Text, default=DEFAULT_HANDOFF_MESSAGE, nullable=False
     )

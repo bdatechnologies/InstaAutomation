@@ -42,7 +42,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { createPortal } from 'react-dom';
-import { api, jsonBody } from '../api';
+import { jsonBody, problemText as errorText, tryApi as api } from '../api';
 import { ConfirmDialog } from './ConfirmDialog';
 import { DarkSelect } from './DarkSelect';
 import {
@@ -94,11 +94,6 @@ interface Overview {
 }
 
 type Filter = 'all' | 'none' | number;
-
-async function errorText(res: Response): Promise<string> {
-  const data = await res.json().catch(() => null);
-  return typeof data?.detail === 'string' ? data.detail : 'Something went wrong';
-}
 
 function ago(ms: number): string {
   const d = Date.now() - ms;
@@ -339,6 +334,13 @@ export function HelpCenterPage({
     }
     setData(await res.json());
   }, []);
+  // A teammate may have written or moved something while this page was in the background.
+  useEffect(() => {
+    if (editingId !== null) return;
+    const back = () => document.visibilityState === 'visible' && void load();
+    document.addEventListener('visibilitychange', back);
+    return () => document.removeEventListener('visibilitychange', back);
+  }, [editingId, load]);
 
   const firstProject = useRef(projectId);
   useEffect(() => {
@@ -384,7 +386,11 @@ export function HelpCenterPage({
     ids.splice(ids.indexOf(fromId), 1);
     ids.splice(ids.indexOf(toId), 0, fromId);
     setData({ ...data, collections: ids.map((id) => data.collections.find((c) => c.id === id)!) });
-    await api('/api/help/collections/order', { method: 'PUT', ...jsonBody({ ids }) });
+    const res = await api('/api/help/collections/order', { method: 'PUT', ...jsonBody({ ids }) });
+    if (!res.ok) {
+      setError(await errorText(res));
+      void load();
+    }
   };
 
   /** Drop an article onto a collection or section (moves it to the end), or onto another
@@ -526,7 +532,9 @@ export function HelpCenterPage({
 
   const colName = (id: number | null) =>
     id == null ? 'No collection' : (data?.collections.find((c) => c.id === id)?.title ?? '');
-  const published = data?.articles.filter((a) => a.status === 'published').length ?? 0;
+  // Of the list that is open, as its heading says.
+  const inList = (data?.articles ?? []).filter((a) => filter === 'all' || a.collection_id === (filter === 'none' ? null : filter));
+  const published = inList.filter((a) => a.status === 'published').length;
   const noneCount = data?.articles.filter((a) => a.collection_id == null).length ?? 0;
   const heading =
     filter === 'all' ? 'All articles' : filter === 'none' ? 'No collection' : colName(filter);
@@ -1007,7 +1015,7 @@ export function HelpCenterPage({
             <div className="flex flex-wrap items-center gap-2 p-4 border-b border-white/[0.05]">
               <p className="text-sm font-semibold text-white mr-auto max-md:flex-1 max-md:min-w-0 truncate">
                 {heading}
-                <span className="ml-2 text-xs font-normal text-zinc-500">{published} published · {data.articles.length - published} draft</span>
+                <span className="ml-2 text-xs font-normal text-zinc-500">{published} published · {inList.length - published} draft</span>
               </p>
               {typeof filter === 'number' &&
                 (sectionDraft?.id === 'new' ? (
@@ -1089,7 +1097,7 @@ export function HelpCenterPage({
                 }
               />
             ) : (
-              <div className="article-list lined" data-selecting={selecting}>
+              <div className="article-list lined inset-lines" data-selecting={selecting}>
                 {!grouped ? (
                   rowsOf('all', visible)
                 ) : (
@@ -1099,7 +1107,7 @@ export function HelpCenterPage({
                     {colSections.map((sec) => {
                       const rows = visible.filter((a) => a.section_id === sec.id);
                       return (
-                        <div key={`s${sec.id}`} className="lined border-t border-white/[0.04]">
+                        <div key={`s${sec.id}`} className="lined inset-lines border-t border-white/[0.04]">
                           {sectionHeader(sec, sec.title, rows.length)}
                           {rowsOf(`s${sec.id}`, rows)}
                         </div>

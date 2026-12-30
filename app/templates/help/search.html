@@ -7,6 +7,8 @@
 <nav class="crumbs"><a href="{{ home_url }}">All collections</a><span class="sep">›</span><span>Search</span></nav>
 {% if not q %}
   <div class="empty-state">Type what you're looking for in the search box above.</div>
+{% elif busy %}
+  <div class="empty-state">That was a lot of searches. Try again in a minute.</div>
 {% elif results %}
   <h2 class="section" style="margin-top:0">{{ results|length }} result{{ '' if results|length == 1 else 's' }} for “{{ q }}”</h2>
   <div class="list">
@@ -17,6 +19,6 @@
 {% endif %}
 {% if widget_key %}
 <script nonce="{{ nonce }}" src="/widget.js" data-key="{{ widget_key }}" async></script>
-{% if q and not results %}<script nonce="{{ nonce }}">document.getElementById('chat').addEventListener('click',function(e){e.stopPropagation();setTimeout(function(){if(window.HelpAssistChat)window.HelpAssistChat.open()},0)});</script>{% endif %}
+{% if q and not results and not busy %}<script nonce="{{ nonce }}">document.getElementById('chat').addEventListener('click',function(e){e.stopPropagation();setTimeout(function(){if(window.HelpAssistChat)window.HelpAssistChat.open()},0)});</script>{% endif %}
 {% endif %}
 {% endblock %}

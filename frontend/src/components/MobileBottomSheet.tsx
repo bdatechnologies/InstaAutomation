@@ -199,7 +199,7 @@ export function SheetGroup({ title, children }: { title?: string; children: Reac
   return (
     <div>
       {title && <div className="px-4 pb-1.5 text-[12px] text-zinc-500">{title}</div>}
-      <div className="rounded-[14px] overflow-hidden bg-white/[0.06] divide-y divide-white/[0.07]">{children}</div>
+      <div className="rounded-[14px] overflow-hidden bg-white/[0.06] divide-y divide-white/[0.07] inset-lines">{children}</div>
     </div>
   );
 }
@@ -226,7 +226,7 @@ export function SheetRow({
       disabled={disabled}
       aria-current={active || undefined}
       onClick={onClick}
-      className="w-full min-h-[48px] px-4 flex items-center gap-3 text-left text-[16px] text-zinc-100 active:bg-white/[0.08] disabled:opacity-50 transition-colors"
+      className="[--line:46px] w-full min-h-[48px] px-4 flex items-center gap-3 text-left text-[16px] text-zinc-100 active:bg-white/[0.08] disabled:opacity-50 transition-colors"
     >
       <span className="shrink-0">{icon}</span>
       <span className="flex-1 min-w-0 truncate">{label}</span>

@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import (
     SESSION_COOKIE_NAME,
     get_current_user,
+    get_inbox_project,
     get_main_admin,
     get_project_manager,
     load_project,
@@ -829,10 +830,14 @@ class ChatThemeBody(BaseModel):
     chats: dict[str, ChatLook] = Field(default_factory=dict)
 
 
-def _chat_theme_key(user: dict[str, Any]) -> str:
-    """Each person's Inbox chat theme (teammates by id, the admin by username)."""
+CHAT_THEME_KEYS = "chat_theme_in:{project_id}:"
+
+
+def _chat_theme_key(user: dict[str, Any], project: Project) -> str:
+    """Each person's Inbox chat theme in this project (teammates by id, the admin by username)."""
     uid = user.get("uid")
-    return f"chat_theme:uid:{uid}" if uid is not None else f"chat_theme:{user['sub']}"
+    person = f"uid:{uid}" if uid is not None else str(user["sub"])
+    return CHAT_THEME_KEYS.format(project_id=project.id) + person
 
 
 _DEFAULT_THEME: dict[str, Any] = {"theme": "default", "dim": 0.0, "image": None, "chats": {}}
@@ -841,10 +846,13 @@ _DEFAULT_THEME: dict[str, Any] = {"theme": "default", "dim": 0.0, "image": None,
 @router.get("/api/auth/me/chat-theme")
 async def my_chat_theme(
     user: dict[str, Any] = Depends(get_current_user),
+    project: Project = Depends(get_inbox_project),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """This person's Inbox chat wallpaper and bubble colours (same on every device)."""
-    row = await db.scalar(select(AppSetting).where(AppSetting.key == _chat_theme_key(user)))
+    """This person's Inbox chat wallpaper and bubble colours in the open project (same on every
+    device). Each project has its own."""
+    key = _chat_theme_key(user, project)
+    row = await db.scalar(select(AppSetting).where(AppSetting.key == key))
     if row is None or not row.value:
         return {**_DEFAULT_THEME, "chats": {}}
     try:
@@ -863,9 +871,10 @@ async def my_chat_theme(
 async def save_my_chat_theme(
     body: ChatThemeBody,
     user: dict[str, Any] = Depends(get_current_user),
+    project: Project = Depends(get_inbox_project),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Save this person's chat theme. Only they see it; customers never do."""
+    """Save this person's chat theme for the open project. Only they see it; customers don't."""
     if not _THEME_ID.match(body.theme):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown theme")
     if len(body.chats) > _MAX_CHAT_THEMES:
@@ -878,7 +887,7 @@ async def save_my_chat_theme(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="The wallpaper must be a JPEG, PNG or WebP picture",
         )
-    key = _chat_theme_key(user)
+    key = _chat_theme_key(user, project)
     value = json.dumps(body.model_dump())
     row = await db.scalar(select(AppSetting).where(AppSetting.key == key))
     if row is None:

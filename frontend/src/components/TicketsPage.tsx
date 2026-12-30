@@ -965,7 +965,7 @@ export function TicketsPage({
           ref={scrollRef}
           data-zoom-scroll
           className={`flex-1 min-h-0 overflow-y-auto overscroll-contain no-scrollbar relative ${
-            view === 'list' ? 'pick-down ticket-list bg-white/[0.04] border border-white/[0.03] rounded-[22px]' : ''
+            view === 'list' ? 'pick-down ticket-list inset-lines bg-white/[0.04] border border-white/[0.03] rounded-[22px]' : ''
           }`}
         >
           {view === 'reports' ? (

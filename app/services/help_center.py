@@ -7,23 +7,26 @@ article's public page, so bot answers cite it like any crawled page.
 """
 
 import asyncio
+import hashlib
 import logging
 import re
 import secrets
 import time
 import unicodedata
 from html.parser import HTMLParser
+from typing import Any
 
 import nh3
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.core.config import get_settings
 from app.models.help import HelpArticle, HelpArticleVersion, HelpCollection
 from app.models.knowledge import KnowledgeDoc, KnowledgeItem
 from app.models.project import Project
-from app.services.bot.version import bump_knowledge_version
+from app.services.bot.version import bump_knowledge_version, lock_knowledge
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +83,19 @@ def clean_html(html: str) -> str:
         link_rel="noopener noreferrer",
     )
     # An iframe whose src was refused would otherwise stay as an empty box.
-    return re.sub(r"<iframe(?![^>]*\ssrc=)[^>]*>\s*</iframe>", "", cleaned)
+    cleaned = re.sub(r"<iframe(?![^>]*\ssrc=)[^>]*>\s*</iframe>", "", cleaned)
+    return re.sub(r"<img(?![^>]*\ssrc=)[^>]*>", "", cleaned)
+
+
+def has_content(html: str) -> bool:
+    """Something to read or look at: a picture or a video alone is an article too."""
+    return bool(re.search(r"<(?:img|iframe)\s", html) or html_to_text(html))
+
+
+def revision(article: HelpArticle) -> str:
+    """Changes whenever the words change, so an older screen can't overwrite a newer text."""
+    parts = "\0".join((article.title, article.description, article.body_html))
+    return hashlib.sha256(parts.encode()).hexdigest()[:16]
 
 
 class _TextOnly(HTMLParser):
@@ -211,25 +226,58 @@ async def drop_from_bot(db: AsyncSession, project: Project, article: HelpArticle
         await bump_knowledge_version(db, project)
 
 
+async def hold(db: AsyncSession, project: Project, readers_see_it: bool = True) -> None:
+    """One change to this project's Help Center at a time, until the commit. Two people making
+    "Refunds" at once, or a collection deleted while someone writes in it, ended in an error."""
+    await lock_knowledge(db, project)
+    if readers_see_it:
+        project.help_version += 1  # nobody else can change it: we hold the project
+
+
+async def _reread(db: AsyncSession, article_id: int) -> HelpArticle | None:
+    """The article as it is now, held until the commit. (Hold the project first.)"""
+    return await db.scalar(
+        select(HelpArticle)
+        .where(HelpArticle.id == article_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
 async def sync_article_to_bot(db: AsyncSession, article_id: int) -> bool:
-    """Worker job: (re)build the chatbot's knowledge from the article's published text."""
+    """Worker job: (re)build the chatbot's knowledge from the article's published text. False if
+    there was nothing to learn, or it was changed meanwhile and must be read again."""
     from app.services.bot.embedder import get_embedder, to_bytes
-    from app.services.bot.ingest import MAX_CHUNKS_PER_DOC, chunk_text
+    from app.services.bot.ingest import LEARN_AT_ONCE, MAX_CHUNKS_PER_DOC, chunk_text
 
     article = await db.scalar(select(HelpArticle).where(HelpArticle.id == article_id))
     if article is None or not is_published(article):
         return False
-    project = await db.scalar(select(Project).where(Project.id == article.project_id))
-    if project is None:
-        return False
+    published_at = article.published_at_ms
     title = article.published_title or "Article"
-    body = html_to_text(article.published_body_html or "")
-    text = f"{title}\n\n{article.published_description or ''}\n\n{body}".strip()
-    chunks = chunk_text(text)[:MAX_CHUNKS_PER_DOC]
+    about, html = article.published_description or "", article.published_body_html or ""
+    await db.commit()  # learning takes a while: hold nothing meanwhile
+
+    def cut_up() -> list[str]:
+        return chunk_text(f"{title}\n\n{about}\n\n{html_to_text(html)}".strip())
+
+    chunks = (await asyncio.to_thread(cut_up))[:MAX_CHUNKS_PER_DOC]
     if not chunks:
         return False
-    vectors = await asyncio.to_thread(get_embedder().embed, chunks, "passage")
+    vectors: list[Any] = []
+    for start in range(0, len(chunks), LEARN_AT_ONCE):
+        part = chunks[start : start + LEARN_AT_ONCE]
+        vectors.extend(await asyncio.to_thread(get_embedder().embed, part, "passage"))
 
+    project = await db.get(Project, article.project_id)
+    if project is None:
+        return False
+    await lock_knowledge(db, project)
+    article = await _reread(db, article_id)
+    # Taken offline, deleted or published again while it was being learned: this text is old.
+    if article is None or not is_published(article) or article.published_at_ms != published_at:
+        await db.commit()
+        return False
     doc = None
     if article.knowledge_doc_id is not None:
         doc = await db.scalar(
@@ -245,7 +293,7 @@ async def sync_article_to_bot(db: AsyncSession, article_id: int) -> bool:
     _doc_audience(project, article, doc)
     doc.status, doc.error, doc.content = "ready", None, None
     doc.chunk_count = len(chunks)
-    doc.last_synced_at_ms = at
+    doc.last_synced_at_ms = max(at, published_at or 0)
     await db.execute(delete(KnowledgeItem).where(KnowledgeItem.doc_id == doc.id))
     for chunk, vector in zip(chunks, vectors, strict=True):
         db.add(
@@ -260,8 +308,40 @@ async def sync_article_to_bot(db: AsyncSession, article_id: int) -> bool:
         )
     await bump_knowledge_version(db, project)
     await db.commit()
-    logger.info("help article %d synced to the bot (%d chunks)", article.id, len(chunks))
+    logger.info("help article %d synced to the bot (%d chunks)", article_id, len(chunks))
     return True
+
+
+async def articles_to_learn(db: AsyncSession, limit: int = 20) -> list[int]:
+    """Published articles the bot doesn't know yet, or knows an older version of."""
+    rows = await db.scalars(
+        select(HelpArticle.id)
+        .outerjoin(KnowledgeDoc, KnowledgeDoc.id == HelpArticle.knowledge_doc_id)
+        .where(
+            HelpArticle.published_at_ms.is_not(None),
+            or_(
+                KnowledgeDoc.id.is_(None),
+                KnowledgeDoc.last_synced_at_ms.is_(None),
+                KnowledgeDoc.last_synced_at_ms < HelpArticle.published_at_ms,
+            ),
+        )
+        .order_by(HelpArticle.published_at_ms.desc(), HelpArticle.id.desc())  # newest first
+        .limit(limit)
+    )
+    return list(rows.all())
+
+
+async def move_links(db: AsyncSession, project: Project) -> None:
+    """The help site has a new address: the bot's links follow, without learning it all again."""
+    rows = await db.execute(
+        select(HelpArticle, KnowledgeDoc)
+        .join(KnowledgeDoc, KnowledgeDoc.id == HelpArticle.knowledge_doc_id)
+        .where(HelpArticle.project_id == project.id)
+        .options(defer(HelpArticle.body_html), defer(HelpArticle.published_body_html))
+    )
+    for article, doc in rows.all():
+        _doc_audience(project, article, doc)
+    await bump_knowledge_version(db, project)
 
 
 async def set_doc_internal(db: AsyncSession, project: Project, article: HelpArticle) -> None:

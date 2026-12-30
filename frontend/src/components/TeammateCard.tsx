@@ -190,7 +190,7 @@ function CardMenu({ name, actions }: { name: string; actions: CardAction[] }) {
       </button>
       {phone ? (
         <MobileBottomSheet open={open} onClose={() => setOpen(false)} title={name}>
-          <div role="menu" className="mx-3 mb-2 rounded-2xl bg-white/[0.05] overflow-hidden divide-y divide-white/[0.06]">
+          <div role="menu" className="mx-3 mb-2 rounded-2xl bg-white/[0.05] overflow-hidden divide-y divide-white/[0.06] inset-lines [--line:46px]">
             {items('gap-3 px-4 min-h-[50px] text-[15px]', 'w-[18px] h-[18px]')}
           </div>
         </MobileBottomSheet>

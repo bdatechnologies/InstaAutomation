@@ -4,20 +4,22 @@ import asyncio
 import logging
 import time
 import uuid
+from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 from arq import ArqRedis
 from redis.exceptions import RedisError
-from sqlalchemy import case, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal
 from app.core.redis import acquire_dm_rate_slot, get_redis, publish_inbox_event
 from app.models.comment import CommentEvent
-from app.models.flow import Flow, FlowRun
+from app.models.flow import Flow, FlowRun, FlowSend
 from app.models.knowledge import KnowledgeDoc, KnowledgeItem
 from app.models.lead import Lead
 from app.models.message import Message
@@ -58,10 +60,10 @@ from app.services.flow.engine import (
     find_choice_target,
     start_flow_for_lead,
 )
-from app.services.flow.history import Trail, node_of, prune
+from app.services.flow.history import PAUSED, Trail, node_of, prune
 from app.services.flow.matcher import match_dm_flow
 from app.services.flow.talk import close_questions, find_answer, set_waiting, suggest_text
-from app.services.help_center import help_doc_ids, sync_article_to_bot
+from app.services.help_center import articles_to_learn, help_doc_ids, sync_article_to_bot
 from app.services.media import contact_photo
 from app.services.media.cleanup import delete_unused_media
 from app.services.meta.client import (
@@ -127,7 +129,7 @@ async def _continue_from_button(
     flow_obj = await db.scalar(
         select(Flow).where(Flow.id == int(flow_id), Flow.project_id == project.id)
     )
-    if flow_obj is None:
+    if flow_obj is None or not flow_obj.running:
         return False
     target = find_choice_target(flow_obj, node_id, port_id)
     if target is None:
@@ -154,7 +156,16 @@ async def _process_entry(
 ) -> None:
     settings = get_settings()
     token, ig_user_id = project.ig_token, project.ig_user_id
-    flows = list((await db.scalars(select(Flow).where(Flow.project_id == project.id))).all())
+    # Without their cards: only the one that starts needs them (see load_cards).
+    flows = list(
+        (
+            await db.scalars(
+                select(Flow)
+                .where(Flow.project_id == project.id)
+                .options(defer(Flow.draft_graph), defer(Flow.published_graph))
+            )
+        ).all()
+    )
 
     # 1. Comments
     for c in parse_comments(entry_payload, now_ms):
@@ -419,6 +430,20 @@ async def _refresh_instagram_photo(
         logger.exception("Refreshing an Instagram photo failed (project %s)", project_id)
 
 
+MAX_UNANSWERED = 30
+
+
+async def unanswered(db: AsyncSession, flow: Flow, lead: Lead) -> int:
+    """How many messages this automation sent them since they last wrote. Cards joined in a
+    circle with a Wait would otherwise go on for ever."""
+    sent = select(func.count()).where(
+        FlowSend.subscriber_id == lead.subscriber_id,
+        FlowSend.flow_id == flow.id,
+        FlowSend.created_at_ms > (lead.last_inbound_at or 0),
+    )
+    return int(await db.scalar(sent) or 0)
+
+
 async def run_delayed_flow(ctx: dict[str, Any], flow_run_id: int) -> None:
     """Resume a scheduled FlowRun after a Smart Delay Node expires."""
     async with AsyncSessionLocal() as db:
@@ -465,18 +490,44 @@ async def run_delayed_flow(ctx: dict[str, Any], flow_run_id: int) -> None:
                 node_of(flow, str(waiting.get("node_id"))), "No answer in time"
             )
             await set_waiting(db, lead, None)  # no answer came in time
+        trail = await Trail.open(db, flow, lead)
+        if not flow.running:
+            trail.add(None, PAUSED, "stop")
+            await db.commit()
+            return
+        if await unanswered(db, flow, lead) >= MAX_UNANSWERED:
+            trail.add(None, f"Stopped: {MAX_UNANSWERED} messages without an answer", "stop")
+            await db.commit()
+            return
         waited = run.run_at_ms > run.created_at_ms
         subscriber_id, started_ms = lead.subscriber_id, int(time.time() * 1000)
-        await execute_from_node(
-            db=db,
-            flow=flow,
-            lead=lead,
-            start_node_id=run.next_node_id,
-            token=project.ig_token,
-            ig_user_id=project.ig_user_id,
-            schedule_delay=_scheduler(ctx),
-            in_worker=True,
-        )
+        flow_id, project_id = flow.id, project.id
+        run_started_ms = trail.started_at_ms
+        try:
+            await execute_from_node(
+                db=db,
+                flow=flow,
+                lead=lead,
+                start_node_id=run.next_node_id,
+                token=project.ig_token,
+                ig_user_id=project.ig_user_id,
+                schedule_delay=_scheduler(ctx),
+                in_worker=True,
+            )
+        except Exception:
+            # Say so in the history, and let a person look: the customer was promised something.
+            logger.exception("Automation %s failed after a Wait", flow_id)
+            await db.rollback()
+            Trail(db, flow_id, subscriber_id, run_started_ms).add(
+                None, "Something went wrong, so it stopped here", "error"
+            )
+            await db.execute(
+                update(Lead)
+                .where(Lead.project_id == project_id, Lead.subscriber_id == subscriber_id)
+                .values(needs_human=True)
+            )
+            await db.commit()
+            return
         # Website visitors have usually left by now: what they don't read soon goes to their email.
         pool: ArqRedis | None = ctx.get("redis")
         if waited and pool is not None and lead.channel == "web" and lead.email:
@@ -586,6 +637,9 @@ async def drain_queued_comments(ctx: dict[str, Any]) -> None:
                 )
                 if not flow or not lead:
                     item.status = "failed"
+                    continue
+                if not flow.running:
+                    item.status = "ignored"  # paused while the comment waited its turn
                     continue
                 try:
                     started = await start_flow_for_lead(
@@ -738,10 +792,40 @@ async def sync_url_doc_job(ctx: dict[str, Any], doc_id: int) -> None:
         await _fail_unfinished_docs(doc_id, "Something went wrong reading this link. Try Sync.")
 
 
+LEARN_SECONDS = 1500
+_learning = {"now": False, "again": False}
+
+
+async def learn_help_articles_job(ctx: dict[str, Any]) -> None:
+    """Give the chatbot what was published in the Help Center, one article after the other: 300
+    published at once were all learned at the same time, and that stopped the bot for everybody.
+    Also a cron, for what a restart or a lost connection left out."""
+    _learning["again"] = True
+    if _learning["now"]:
+        return  # the one that is at it looks once more when it's done
+    _learning["now"] = True
+    tries: Counter[int] = Counter()  # one that can't be learned must not hold up the others
+    until = time.monotonic() + LEARN_SECONDS
+    try:
+        while _learning["again"] and time.monotonic() < until:
+            _learning["again"] = False
+            async with AsyncSessionLocal() as db:
+                waiting = await articles_to_learn(db, limit=20 + len(tries))
+            for article_id in [i for i in waiting if tries[i] < 3]:
+                _learning["again"] = True
+                tries[article_id] += 1  # again when it was published anew meanwhile
+                try:
+                    async with AsyncSessionLocal() as db:
+                        await sync_article_to_bot(db, article_id)
+                except Exception:
+                    logger.exception("learning help article %s failed", article_id)
+    finally:
+        _learning["now"] = False
+
+
 async def sync_help_article_job(ctx: dict[str, Any], article_id: int) -> None:
-    """Give the chatbot the published text of a Help Center article."""
-    async with AsyncSessionLocal() as db:
-        await sync_article_to_bot(db, article_id)
+    """Jobs the previous version left in the queue."""
+    await learn_help_articles_job(ctx)
 
 
 async def import_help_job(
@@ -756,8 +840,7 @@ async def import_help_job(
     from app.services import help_import
 
     async def to_bot(article_id: int) -> None:
-        async with AsyncSessionLocal() as bot_db:
-            await sync_article_to_bot(bot_db, article_id)
+        await ctx["redis"].enqueue_job("learn_help_articles_job")
 
     async with AsyncSessionLocal() as db:
         await help_import.import_pages(

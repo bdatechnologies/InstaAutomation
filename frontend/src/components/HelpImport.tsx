@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Download, Loader2, X } from 'lucide-react';
-import { api, jsonBody } from '../api';
+import { jsonBody, problemText as detail, tryApi as api } from '../api';
 import { DarkSelect } from './DarkSelect';
 import { Switch } from './SettingsUi';
 import OverlayScrollbar from './OverlayScrollbar';
@@ -21,11 +21,6 @@ interface Progress {
 
 const field =
   'w-full bg-black/20 border border-white/[0.08] rounded-xl px-3 py-2 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-white/[0.2]';
-
-async function detail(res: Response, fallback: string) {
-  const data = await res.json().catch(() => null);
-  return typeof data?.detail === 'string' ? data.detail : fallback;
-}
 
 /** Drawer that copies articles from another help website into the Help Center. */
 export function HelpImport({
@@ -190,7 +185,7 @@ export function HelpImport({
                   {allPicked ? 'Choose none' : 'Choose all'}
                 </button>
               </div>
-              <ul className="rounded-2xl border border-white/[0.06] divide-y divide-white/[0.05] max-h-[340px] overflow-y-auto no-scrollbar relative">
+              <ul className="rounded-2xl border border-white/[0.06] divide-y divide-white/[0.05] inset-lines [--line:37px] [--line-end:12px] max-h-[340px] overflow-y-auto no-scrollbar relative">
                 {pages.map((p) => (
                   <li key={p.url}>
                     <label className="flex items-center gap-3 px-3 py-2 cursor-pointer hover:bg-white/[0.03]">

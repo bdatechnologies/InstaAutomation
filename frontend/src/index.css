@@ -1172,10 +1172,12 @@ aside .apple-press:active { transition-duration: 90ms, 0s, 0s, 0s; }
   to { opacity: 1; transform: translateX(0); }
 }
 .ios-view-push {
-  animation: ios-view-push 0.3s var(--glide);
+  will-change: transform, opacity;
+  animation: ios-view-push 0.3s var(--glide) both;
 }
 .ios-view-pop {
-  animation: ios-view-pop 0.3s var(--glide);
+  will-change: transform, opacity;
+  animation: ios-view-pop 0.3s var(--glide) both;
 }
 @media (prefers-reduced-motion: reduce) {
   .ios-view-push, .ios-view-pop { animation: none; }
@@ -1383,6 +1385,30 @@ aside .apple-press:active { transition-duration: 90ms, 0s, 0s, 0s; }
 /* About six questions, with the next one peeking out; taller while one is being answered. */
 .unanswered-list { max-height: 384px; transition: max-height 380ms var(--fold); }
 .unanswered-list[data-tall] { max-height: 520px; }
+/* Every list looks like Contacts: the line between two rows starts where their text does (--line)
+   and stops before the edge (--line-end). It only paints the border a row already has, so nothing
+   moves. A list, or one row of it, says where its text begins. */
+.inset-lines > :not(.list-block, .overlay-bar),
+.inset-lines > .list-block > *,
+.inset-lines .contact-row > button {
+  border-image: linear-gradient(
+      to right,
+      transparent var(--line, 16px),
+      rgb(255 255 255 / 0.06) var(--line, 16px) calc(100% - var(--line-end, 16px)),
+      transparent calc(100% - var(--line-end, 16px))
+    )
+    1;
+}
+:root[data-theme='light'] .inset-lines > :not(.list-block, .overlay-bar),
+:root[data-theme='light'] .inset-lines > .list-block > *,
+:root[data-theme='light'] .inset-lines .contact-row > button {
+  border-image-source: linear-gradient(
+    to right,
+    transparent var(--line, 16px),
+    rgb(0 0 0 / 0.08) var(--line, 16px) calc(100% - var(--line-end, 16px)),
+    transparent calc(100% - var(--line-end, 16px))
+  );
+}
 /* A line above every row but the first. */
 .lined > :first-child,
 .lined > .list-block:first-child > :first-child { border-top-width: 0; }

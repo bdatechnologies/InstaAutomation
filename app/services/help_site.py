@@ -1,17 +1,19 @@
 """The public help site: look and feel settings, search, and article page helpers."""
 
-import difflib
+import asyncio
 import html
 import re
-from dataclasses import dataclass
+import time
+from collections import OrderedDict
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.models.help import HelpArticle, HelpCollection, HelpSection
 from app.models.project import Project
-from app.services.help_center import html_to_text, is_published, slugify
+from app.services.help_center import html_to_text, slugify
 
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 THEMES = {"auto", "light", "dark"}
@@ -148,6 +150,8 @@ def clean_site_settings(raw: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"Up to {MAX_FOOTER_LINKS} footer links.")
     clean: list[dict[str, str]] = []
     for item in links:
+        if item is not None and not isinstance(item, dict):
+            raise ValueError("Every footer link needs a name and an address.")
         label = str((item or {}).get("label") or "").strip()[:40]
         url = str((item or {}).get("url") or "").strip()[:500]
         if not label and not url:
@@ -168,20 +172,65 @@ async def site_by_slug(db: AsyncSession, slug: str) -> Project | None:
     return project
 
 
+# For the team's own list, where the database compares the texts.
+LISTED = (
+    defer(HelpArticle.body_html, raiseload=True),
+    defer(HelpArticle.published_body_html, raiseload=True),
+)
+
+
+# An article in a list: its title and numbers, without the text.
+Listed = Any
+_SHOWN = (
+    HelpArticle.id, HelpArticle.collection_id, HelpArticle.section_id, HelpArticle.slug,
+    HelpArticle.position, HelpArticle.published_title, HelpArticle.published_description,
+    HelpArticle.published_at_ms, HelpArticle.signed_in_only, HelpArticle.views,
+    HelpArticle.helpful, HelpArticle.not_helpful,
+)  # fmt: skip
+# How often articles are read isn't a change, but decides which are "popular".
+KEEP_SECONDS = 60
+KEEP_LISTS = 60
+_reading: dict[tuple[int, bool], asyncio.Lock] = {}
+_lists: OrderedDict[tuple[int, bool], tuple[int, float, list[Listed]]] = OrderedDict()
+
+
 async def published_articles(
-    db: AsyncSession, project_id: int, signed_in: bool = False
-) -> list[HelpArticle]:
+    db: AsyncSession, project: Project, signed_in: bool = False, fresh: bool = False
+) -> list[Listed]:
     """Published articles customers may read. Signed-in-only ones are included only for
-    `signed_in` (a customer the website verified, or the team)."""
-    query = select(HelpArticle).where(
-        HelpArticle.project_id == project_id,
-        HelpArticle.published_body_html.is_not(None),
+    `signed_in` (a customer the website verified, or the team). Read again after a change to the
+    Help Center; `fresh`: also to have the exact numbers of readers."""
+    key = (project.id, signed_in)
+
+    def still_right() -> list[Listed] | None:
+        kept = _lists.get(key)
+        good = kept and kept[0] == project.help_version and kept[1] > time.monotonic()
+        return kept[2] if kept and good and not fresh else None
+
+    if (known := still_right()) is not None:
+        return known
+    async with _reading.setdefault(key, asyncio.Lock()):  # by one reader, not by all at once
+        if (known := still_right()) is not None:
+            return known
+        return await _read_list(db, project, signed_in)
+
+
+async def _read_list(db: AsyncSession, project: Project, signed_in: bool) -> list[Listed]:
+    key = (project.id, signed_in)
+    query = select(*_SHOWN).where(
+        HelpArticle.project_id == project.id,
+        HelpArticle.published_at_ms.is_not(None),
         HelpArticle.internal.is_(False),  # team-only articles never appear publicly
     )
     if not signed_in:
         query = query.where(HelpArticle.signed_in_only.is_(False))
-    rows = await db.scalars(query.order_by(HelpArticle.position, HelpArticle.id))
-    return [a for a in rows.all() if is_published(a)]
+    rows = await db.execute(query.order_by(HelpArticle.position, HelpArticle.id))
+    found: list[Listed] = list(rows.all())
+    _lists[key] = (project.help_version, time.monotonic() + KEEP_SECONDS, found)
+    _lists.move_to_end(key)
+    while len(_lists) > KEEP_LISTS:
+        _lists.popitem(last=False)
+    return found
 
 
 async def collections(db: AsyncSession, project_id: int) -> list[HelpCollection]:
@@ -203,8 +252,8 @@ async def sections(db: AsyncSession, project_id: int) -> list[HelpSection]:
 
 
 def group_by_section(
-    articles: list[HelpArticle], secs: list[HelpSection], collection_id: int
-) -> tuple[list[HelpArticle], list[tuple[HelpSection, list[HelpArticle]]]]:
+    articles: list[Listed], secs: list[HelpSection], collection_id: int
+) -> tuple[list[Listed], list[tuple[HelpSection, list[Listed]]]]:
     """One collection's articles: those under no heading, then each heading with its own."""
     mine = [s for s in secs if s.collection_id == collection_id]
     ids = {s.id for s in mine}
@@ -241,91 +290,3 @@ def with_heading_ids(body_html: str) -> tuple[str, list[dict[str, str]]]:
 
 def reading_minutes(body_html: str) -> int:
     return max(1, round(len(html_to_text(body_html).split()) / 200))
-
-
-# --- search ----------------------------------------------------------------------------------
-
-_WORD = re.compile(r"\w+", re.U)
-_STOP = {
-    "a", "an", "the", "is", "are", "to", "of", "in", "on", "for", "my", "i", "do", "does",
-    "how", "what", "can", "and", "or", "it", "me", "you", "your", "with", "be", "kya", "hai",
-    "ka", "ki", "ke", "se", "mein", "kaise",
-}
-
-
-def _words(text: str) -> list[str]:
-    return [w for w in _WORD.findall(text.lower()) if len(w) > 1]
-
-
-@dataclass
-class Hit:
-    article: HelpArticle
-    score: float
-    snippet: str
-
-
-def _snippet(text: str, terms: list[str], width: int = 160) -> str:
-    low = text.lower()
-    pos = min((p for t in terms if (p := low.find(t)) >= 0), default=-1)
-    if pos < 0:
-        return text[:width].rstrip() + ("…" if len(text) > width else "")
-    start = max(0, pos - 50)
-    piece = text[start:start + width].strip()
-    return ("…" if start else "") + piece + ("…" if start + width < len(text) else "")
-
-
-def search(articles: list[HelpArticle], query: str, limit: int = 10) -> list[Hit]:
-    """Rank published articles for a query. Title words count most; small typos still match."""
-    terms = [w for w in _words(query) if w not in _STOP] or _words(query)
-    if not terms:
-        return []
-    docs = []
-    vocab: set[str] = set()
-    for a in articles:
-        title = (a.published_title or "").lower()
-        desc = (a.published_description or "").lower()
-        body = html_to_text(a.published_body_html or "")
-        tw, dw, bw = set(_words(title)), set(_words(desc)), _words(body.lower())
-        vocab |= tw | dw | set(bw)
-        docs.append((a, title, tw, dw, bw, body))
-
-    # Map each term to the words it should match (itself, or the closest word if misspelt).
-    expanded: dict[str, list[tuple[str, float]]] = {}
-    for t in terms:
-        if t in vocab or any(v.startswith(t) for v in vocab if len(t) >= 3):
-            expanded[t] = [(t, 1.0)]
-        else:
-            close = difflib.get_close_matches(t, list(vocab), n=2, cutoff=0.78)
-            expanded[t] = [(c, 0.7) for c in close]
-
-    phrase = " ".join(_words(query))
-    hits: list[Hit] = []
-    for a, title, tw, dw, bw, body in docs:
-        score = 0.0
-        matched = 0
-        for t in terms:
-            best = 0.0
-            for word, weight in expanded[t]:
-                s = 0.0
-                if word in tw:
-                    s += 6
-                elif len(word) >= 3 and any(w.startswith(word) for w in tw):
-                    s += 4
-                if word in dw:
-                    s += 3
-                count = bw.count(word) or (
-                    sum(1 for w in bw if w.startswith(word)) if len(word) >= 3 else 0
-                )
-                s += min(count, 5) * 0.8
-                best = max(best, s * weight)
-            if best:
-                matched += 1
-            score += best
-        if not matched:
-            continue
-        score *= matched / len(terms)  # articles matching every word rank first
-        if len(phrase) > 3 and phrase in title:
-            score += 8
-        hits.append(Hit(a, score, _snippet(body, [w for t in terms for w, _ in expanded[t]])))
-    hits.sort(key=lambda h: (-h.score, h.article.position, h.article.id))
-    return hits[:limit]

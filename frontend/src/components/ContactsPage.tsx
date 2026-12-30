@@ -18,7 +18,7 @@ import { MobileBottomSheet } from './MobileBottomSheet';
 import { usePhone } from './SwipeChatRow';
 import { PickCard } from './PickCard';
 import { PickMark } from './PickMark';
-import { ListBlocks, useNearEnd } from './ListBlocks';
+import { ListBlocks } from './ListBlocks';
 import OverlayScrollbar from './OverlayScrollbar';
 import { InstagramGlyph, TelegramGlyph, WhatsAppGlyph } from './brandIcons';
 import { SideList, type SideRow } from './SideList';
@@ -146,7 +146,6 @@ function initials(name: string): string {
   return ((words[0]?.[0] ?? '?') + (words[1]?.[0] ?? '')).toUpperCase();
 }
 
-const PAGE = 100; // rows added at a time while scrolling
 const DELETE_BATCH = 50; // the server's limit per request
 const TAG_BATCH = 500; // the same, for tags
 const NOTE_MS = 6000;
@@ -295,7 +294,7 @@ const SEARCH_HINTS = ['Names', 'Email addresses', 'Usernames'];
 const contactId = (c: ContactItem) => c.subscriber_id;
 
 /** What was on screen when a chat was opened, for coming back from it. */
-let left: { projectId: number | null; channel: ChannelId; tag: string; date: DateFilterState; rows: number } | null = null;
+let left: { projectId: number | null; channel: ChannelId; tag: string; date: DateFilterState } | null = null;
 
 /** Everyone who chatted with the project, Apple Contacts style. Clicking opens their chat. */
 export function ContactsPage({
@@ -457,11 +456,9 @@ export function ContactsPage({
   }, [contacts, search]);
   const tagRows = tag && !allTags.some((t) => t.tag === tag) ? [{ tag, count: 0 }, ...allTags] : allTags;
   const usedChannels = useMemo(() => new Set(contacts.map(channelOf)), [contacts]);
-  // The first 100, and 100 more each time the end comes near. Another list starts over.
+  // All of them, so the scroll bar knows how long the list is from the start: rows added on the way
+  // down made it shrink and jump. Only those near the screen are really drawn (ListBlocks).
   const list = JSON.stringify([projectId, channel, tag, dateFilter, search]);
-  const [grown, setGrown] = useKeptState('contacts.rows', { list, rows: was?.rows ?? PAGE });
-  const rows = grown.list === list ? grown.rows : PAGE;
-  const drawn = useMemo(() => shown.slice(0, rows), [shown, rows]);
   // Another list starts at its top.
   const scrollRef = useRef<HTMLDivElement>(null);
   const shownList = useRef(list);
@@ -470,7 +467,6 @@ export function ContactsPage({
     shownList.current = list;
     scrollRef.current?.scrollTo({ top: 0 });
   }, [list]);
-  const endRef = useNearEnd<HTMLDivElement>(() => setGrown({ list, rows: rows + PAGE }), shown.length > rows, drawn);
   // Only what the search and filters show right now can be deleted, never a hidden pick.
   const chosen = shown.filter((c) => picked.has(c.subscriber_id));
   const allChosen = shown.length > 0 && chosen.length === shown.length;
@@ -488,7 +484,7 @@ export function ContactsPage({
       toggle(id);
       return;
     }
-    left = { projectId, channel, tag, date: dateFilter, rows };
+    left = { projectId, channel, tag, date: dateFilter };
     onOpen(id);
   };
   const onPress = useCallback((id: string) => pressRef.current(id), []);
@@ -1046,7 +1042,7 @@ export function ContactsPage({
         <div role="list" data-selecting={selecting} className="arrive">
           <ListBlocks
             name="contacts"
-            items={drawn}
+            items={shown}
             idOf={contactId}
             list={list}
             row={(c) => (
@@ -1065,7 +1061,6 @@ export function ContactsPage({
           />
         </div>
       )}
-      {shown.length > rows && <div ref={endRef} aria-hidden className="h-px" />}
       {contacts.length >= 5000 && (
         <p className="px-4 py-3 text-xs text-zinc-500 text-center">
           Showing the latest 5,000 contacts. Use search or Export for older ones.

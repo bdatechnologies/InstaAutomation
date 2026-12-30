@@ -18,6 +18,8 @@ import { BonePage } from './Skeleton';
 import {
   api,
   jsonBody,
+  problemText,
+  tryApi,
   type ChatbotRule,
   type ChatbotTrigger,
   type ProjectDetail,
@@ -323,18 +325,13 @@ export function ChatbotAutomationsPage({
   const saveSettings = async (kind: 'rules') => {
     if (!project) return;
     setError(null);
-    const res = await api(`/api/projects/${projectId}`, {
+    // Only the rules, and what they were: a teammate's changes elsewhere stay as they are.
+    const res = await tryApi(`/api/projects/${projectId}`, {
       method: 'PATCH',
-      ...jsonBody({
-        widget_settings: {
-          ...project.widget_settings,
-          chatbot_rules: rules,
-        },
-      }),
+      ...jsonBody({ widget_settings: { chatbot_rules: rules, chatbot_rules_seen: savedRules } }),
     });
     if (!res.ok) {
-      const data = await res.json().catch(() => null);
-      setError(typeof data?.detail === 'string' ? data.detail : 'Could not save settings.');
+      setError(await problemText(res));
       return;
     }
     const updated: ProjectDetail = await res.json();

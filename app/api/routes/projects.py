@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -18,6 +18,7 @@ from app.api.deps import (
     is_manager,
     load_project,
 )
+from app.api.routes.auth import CHAT_THEME_KEYS
 from app.core.database import get_db
 from app.core.live import tell_after_commit
 from app.core.redis import get_redis
@@ -26,10 +27,11 @@ from app.models.knowledge import BotReplyLog
 from app.models.lead import Lead
 from app.models.message import Message
 from app.models.project import Project, new_widget_key, new_widget_secret
+from app.models.setting import AppSetting
 from app.models.team import ProjectMember
 from app.services.audit import audited
 from app.services.chat_access import SCOPE_MANAGER
-from app.services.chatbot_rules import clean_chatbot_rules, rule_stats
+from app.services.chatbot_rules import clean_chatbot_rules, merge_rules, rule_stats
 from app.services.conversations import schedule_media_cleanup
 from app.services.media.cleanup import delete_unused_media, forget_cached, project_media
 from app.services.tickets import clean_settings, ticket_settings
@@ -663,6 +665,15 @@ async def update_project(
         ws = dict(project.widget_settings or {})
         # Updates have their own page: an older copy sent along here must not undo it.
         incoming.pop("updates", None)
+        if isinstance(seen := incoming.pop("chatbot_rules_seen", None), list):
+            # Only what this person changed: a rule a teammate just saved stays.
+            await db.refresh(project, with_for_update={"key_share": True})
+            ws = dict(project.widget_settings or {})
+            incoming["chatbot_rules"] = merge_rules(
+                clean_chatbot_rules(ws.get("chatbot_rules")),
+                clean_chatbot_rules(seen),
+                clean_chatbot_rules(incoming.get("chatbot_rules")),
+            )
         ws.update(incoming)
         if "home_links" in incoming:
             ws["home_links"] = clean_home_links(ws["home_links"])
@@ -737,6 +748,8 @@ async def delete_project(
     media, mids = await project_media(db, project)
     await forget_cached(db, mids)
     await db.delete(project)
+    themes = CHAT_THEME_KEYS.format(project_id=project_id)
+    await db.execute(delete(AppSetting).where(AppSetting.key.startswith(themes, autoescape=True)))
     tell_after_commit(db, "projects")
     await db.commit()
     await _clear_project_redis(project_id)

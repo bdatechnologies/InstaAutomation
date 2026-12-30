@@ -3851,7 +3851,7 @@ function WebsiteChatSetup({
                     </button>
                   ))}
                 </div>
-                <div className="rounded-xl border border-white/[0.06] bg-black/20 divide-y divide-white/[0.06]">
+                <div className="rounded-xl border border-white/[0.06] bg-black/20 divide-y divide-white/[0.06] inset-lines [--line:12px] [--line-end:12px]">
                   {envRows.map((row) => (
                     <div key={row.name} className="flex items-center gap-2 px-3 py-2">
                       <div className="min-w-0 flex-1">

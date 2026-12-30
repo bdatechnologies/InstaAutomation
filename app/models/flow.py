@@ -3,7 +3,18 @@
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import JSON, BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+)
+from sqlalchemy import text as sql
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -49,6 +60,12 @@ class Flow(Base):
     )
 
 
+    @property
+    def running(self) -> bool:
+        """Published and not paused: it may start for people, and go on for them."""
+        return self.enabled and self.status == "published"
+
+
 class FlowStart(Base):
     """Enforces the one-run-per-person rule and tracks automation entry counts."""
 
@@ -80,7 +97,10 @@ class FlowRun(Base):
     )  # scheduled | done | cancelled
     created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    __table_args__ = (Index("idx_flow_runs_due", "status", "run_at_ms"),)
+    __table_args__ = (
+        Index("idx_flow_runs_due", "status", "run_at_ms"),
+        Index("idx_flow_runs_person", "flow_id", "subscriber_id"),
+    )
 
 
 class FlowSend(Base):
@@ -139,4 +159,11 @@ class FlowLog(Base):
     __table_args__ = (
         Index("idx_flow_logs_run", "flow_id", "subscriber_id", "started_at_ms"),
         Index("idx_flow_logs_age", "created_at_ms"),
+        Index("idx_flow_logs_newest", "flow_id", "id"),
+        Index(
+            "idx_flow_logs_problems",
+            "flow_id",
+            "id",
+            postgresql_where=sql("status IN ('error', 'stop')"),
+        ),
     )

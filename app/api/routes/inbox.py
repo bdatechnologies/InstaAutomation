@@ -1871,10 +1871,11 @@ async def list_help_articles(
 ) -> list[dict[str, Any]]:
     """Published articles a teammate can send in a reply (best matches first when searching)."""
     from app.services import help_site as site
+    from app.services.help_search import search
 
-    articles = await site.published_articles(db, project.id, signed_in=True)
+    articles = await site.published_articles(db, project, signed_in=True)
     if q.strip():
-        articles = [h.article for h in site.search(articles, q[:200], limit=20)]
+        articles = [h.article for h in await search(db, project.id, articles, q[:200], limit=20)]
     return [
         {
             "id": a.id,

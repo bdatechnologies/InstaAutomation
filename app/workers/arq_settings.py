@@ -21,6 +21,7 @@ from app.workers.tasks import (
     embed_knowledge_job,
     import_help_job,
     ingest_document_job,
+    learn_help_articles_job,
     look_after_knowledge,
     process_webhook_payload,
     prune_flow_history,
@@ -44,7 +45,10 @@ from app.workers.tasks import (
 
 def get_redis_settings() -> RedisSettings:
     """Parse REDIS_URL into ARQ RedisSettings."""
-    return RedisSettings.from_dsn(get_settings().REDIS_URL)
+    settings = RedisSettings.from_dsn(get_settings().REDIS_URL)
+    # One second was too strict: a busy moment stopped the whole worker, and the bot with it.
+    settings.conn_timeout, settings.conn_retries, settings.retry_on_timeout = 10, 10, True
+    return settings
 
 
 class WorkerSettings:
@@ -71,7 +75,8 @@ class WorkerSettings:
         # (They stop themselves in time, and say so on the page.)
         func(ingest_document_job, timeout=660),
         func(sync_url_doc_job, timeout=1860),  # a whole help site: up to 100 pages
-        func(sync_help_article_job, timeout=300),
+        func(learn_help_articles_job, timeout=1800),
+        func(sync_help_article_job, timeout=1800),
         func(import_help_job, timeout=3600),  # up to 100 pages, each fetched and saved
     ]
     cron_jobs: ClassVar[list[object]] = [
@@ -86,6 +91,7 @@ class WorkerSettings:
         cron(check_mailboxes, minute=set(range(60)), timeout=240),
         cron(refresh_gravatar_photos, minute=set(range(60)), timeout=240),
         cron(look_after_knowledge, minute=set(range(60)), timeout=1800),
+        cron(learn_help_articles_job, minute=set(range(60)), timeout=1800),
         cron(close_resolved_tickets, minute={0, 15, 30, 45}),
         cron(analyze_tickets, minute=set(range(60)), timeout=300),
     ]

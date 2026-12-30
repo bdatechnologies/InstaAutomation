@@ -7,6 +7,7 @@ verified this customer.
 """
 
 import re
+from collections import defaultdict
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -31,6 +32,7 @@ from app.models.help import HelpArticle, HelpCollection
 from app.models.project import Project
 from app.services import help_center as hc
 from app.services import help_site as site
+from app.services.help_search import search
 
 router = APIRouter(tags=["widget-help"])
 
@@ -64,7 +66,7 @@ def _icon_svg(name: str) -> str:
     return str(icons.icon(name)).strip()
 
 
-def _card(a: HelpArticle) -> dict[str, Any]:
+def _card(a: site.Listed) -> dict[str, Any]:
     return {"id": a.id, "title": a.published_title, "description": a.published_description or ""}
 
 
@@ -74,11 +76,14 @@ async def help_home(
 ) -> dict[str, Any]:
     """Collections with their articles, plus the most-read ones."""
     project = await _project(db, key, request, 60)
-    articles = await site.published_articles(db, project.id, _signed_in(request, project))
+    articles = await site.published_articles(db, project, _signed_in(request, project))
     secs = await site.sections(db, project.id)
     cols = []
+    inside: defaultdict[int | None, list[site.Listed]] = defaultdict(list)
+    for a in articles:
+        inside[a.collection_id].append(a)
     for c in await site.collections(db, project.id):
-        loose, grouped = site.group_by_section(articles, secs, c.id)
+        loose, grouped = site.group_by_section(inside[c.id], secs, c.id)
         if loose or grouped:
             cols.append(
                 {
@@ -120,8 +125,8 @@ async def help_search(
     project = await _project(db, key, request, 120)
     if not q.strip():
         return []
-    articles = await site.published_articles(db, project.id, _signed_in(request, project))
-    hits = site.search(articles, q, limit=8)
+    articles = await site.published_articles(db, project, _signed_in(request, project))
+    hits = await search(db, project.id, articles, q, limit=8)
     if log:  # sent once the visitor stops typing
         await log_search(db, request, project, q, len(hits))
     return [{**_card(h.article), "snippet": h.snippet} for h in hits]

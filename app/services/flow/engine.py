@@ -6,7 +6,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +20,7 @@ from app.models.project import Project
 from app.models.setting import ErrorLog
 from app.services.alerts import record_send_failure
 from app.services.flow import steps, talk
+from app.services.flow.graph import web_link, whole
 from app.services.flow.history import Trail
 from app.services.meta.client import (
     MetaAPIError,
@@ -30,8 +31,11 @@ from app.services.meta.client import (
 )
 
 WINDOW_24H_MS = 24 * 60 * 60 * 1000
-MAX_HOPS_PER_EXECUTION = 25
+MAX_HOPS_PER_EXECUTION = 100
+MAX_MESSAGES_PER_EXECUTION = 25
+YEAR_S = 365 * 24 * 60 * 60
 RATE_LIMIT_RETRY_SECONDS = 60
+TOO_SOON_MS = 2_000
 
 ScheduleDelayFn = Callable[[int, int], Awaitable[None]]
 
@@ -133,6 +137,13 @@ async def start_flow_for_lead(
     return answered is not None
 
 
+async def load_cards(db: AsyncSession, flow: Flow) -> None:
+    """Lists of automations are read without their cards, which can be megabytes together."""
+    missing = {"draft_graph", "published_graph"} & inspect(flow).unloaded
+    if missing:
+        await db.refresh(flow, sorted(missing))
+
+
 def trigger_data(flow: Flow) -> dict[str, Any]:
     """The trigger card's settings (channels, whether people can go through again)."""
     graph = flow.published_graph or flow.draft_graph or {}
@@ -153,11 +164,14 @@ async def begin_flow(
 ) -> bool | None:
     """Start a flow for this person. None: it didn't start (they already went through it).
     Otherwise whether it answered them, so the bot knows to stay quiet."""
+    await load_cards(db, flow)
     existing = await db.scalar(
-        select(FlowStart).where(
+        select(FlowStart)
+        .where(
             FlowStart.flow_id == flow.id,
             FlowStart.subscriber_id == lead.subscriber_id,
         )
+        .with_for_update()  # two messages at the same moment: one after the other
     )
     now_ms = started_at_ms if started_at_ms is not None else int(time.time() * 1000)
     if existing is not None:
@@ -165,6 +179,8 @@ async def begin_flow(
         # a "Wait" is still running, or they would get its follow-ups twice.
         if not trigger_data(flow).get("repeat"):
             return None
+        if 0 < now_ms - existing.created_at_ms < TOO_SOON_MS:
+            return None  # pressed Send twice
         waiting = await db.scalar(
             select(FlowRun.id).where(
                 FlowRun.flow_id == flow.id,
@@ -237,9 +253,10 @@ async def _send_chat_message(
     for b in (data.get("buttons") or [])[:3]:
         title = str(b.get("title") or "Open").strip()[:80]
         if b.get("url"):
-            url = await get_or_create_tracked_url(
-                db, lead.project_id, lead.subscriber_id, str(b["url"])
-            )
+            link = web_link(str(b["url"]))
+            if link is None:
+                continue
+            url = await get_or_create_tracked_url(db, lead.project_id, lead.subscriber_id, link)
             links.append({"title": title, "url": url})
         elif b.get("id"):
             options.append({"id": str(b["id"]), "title": title})
@@ -343,7 +360,9 @@ async def execute_from_node(
     if project is None:
         return False
     schedule_delay = schedule_delay or _default_schedule
+    await load_cards(db, flow)
     answered = False
+    said = 0
     handed_over = False
     graph = flow.published_graph or flow.draft_graph or {}
     nodes_map: dict[str, dict[str, Any]] = {str(n["id"]): n for n in graph.get("nodes", [])}
@@ -358,12 +377,17 @@ async def execute_from_node(
         hops += 1
         node = nodes_map.get(current_id)
         if not node:
+            trail.add(None, "Stopped: the next step was removed from the automation", "stop")
             break
 
         node_type = node.get("type", "")
         data: dict[str, Any] = node.get("data") or {}
         now_ms = int(time.time() * 1000)
 
+        said += node_type in ("message", "ask")
+        if said > MAX_MESSAGES_PER_EXECUTION:
+            hops = MAX_HOPS_PER_EXECUTION
+            break
         asking = node_type == "ask"
         if asking:
             question = talk.ask_text(project, data)
@@ -454,8 +478,11 @@ async def execute_from_node(
             for b in raw_buttons[:3]:
                 title = str(b.get("title") or "Open")
                 if b.get("url"):
+                    link = web_link(str(b["url"]))
+                    if link is None:
+                        continue
                     tracked = await get_or_create_tracked_url(
-                        db, lead.project_id, lead.subscriber_id, str(b["url"])
+                        db, lead.project_id, lead.subscriber_id, link
                     )
                     meta_buttons.append(MetaButton(title=title, url=tracked))
                 elif b.get("id"):
@@ -621,7 +648,7 @@ async def execute_from_node(
             current_id = _find_next_node_id(edges, current_id, "next")
 
         elif node_type == "delay":
-            delay_seconds = max(1, int(data.get("seconds") or 60))
+            delay_seconds = whole(data.get("seconds") or 60, 60, 1, YEAR_S)
             next_id = _find_next_node_id(edges, current_id, "next")
             if next_id is None:
                 trail.add(None, "Finished")
@@ -659,7 +686,7 @@ async def execute_from_node(
                 {"id": "a", "weight": 50},
                 {"id": "b", "weight": 50},
             ]
-            weights = [max(1, int(v.get("weight", 50))) for v in variants]
+            weights = [whole(v.get("weight", 50), 50, 1, 1000) for v in variants]
             chosen = random.choices(variants, weights=weights, k=1)[0]
             trail.add(node, f"Path {str(chosen['id']).upper()}")
             current_id = _find_next_node_id(edges, current_id, str(chosen["id"]))

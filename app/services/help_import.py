@@ -5,6 +5,7 @@ tables); menus, headers, footers, breadcrumbs and feedback boxes are left out. P
 become drafts unless the team asks to publish them straight away.
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 MAX_IMPORT_PAGES = 100
 STATUS_TTL_SECONDS = 24 * 3600
+MAX_DEPTH = 120
 
 _VOID = {"br", "hr", "img", "input", "meta", "link", "source", "wbr", "area", "base", "col"}
 # Never part of an article: page chrome, scripts and forms.
@@ -80,7 +82,10 @@ class _Tree(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         node = _Node(tag.lower(), {k.lower(): v or "" for k, v in attrs})
         self.stack[-1].children.append(node)
-        if node.tag not in _VOID:
+        # Real pages go 30 boxes deep. A broken one that never closes any went thousands deep.
+        # Boxes are left out sooner, so the headings and texts inside them keep their place.
+        deepest = MAX_DEPTH // 2 if node.tag in ("div", "span", "section") else MAX_DEPTH
+        if node.tag not in _VOID and len(self.stack) < deepest:
             self.stack.append(node)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -268,6 +273,11 @@ async def get_status(project_id: int) -> dict[str, Any] | None:
     return json.loads(raw) if raw else None
 
 
+async def claim(project_id: int) -> bool:
+    """False when an import was started in the last few seconds."""
+    return bool(await get_redis().set(f"{_status_key(project_id)}:claim", 1, nx=True, ex=5))
+
+
 async def set_status(project_id: int, status: dict[str, Any]) -> None:
     await get_redis().set(_status_key(project_id), json.dumps(status), ex=STATUS_TTL_SECONDS)
 
@@ -325,15 +335,16 @@ async def import_pages(
             if "html" not in content_type.lower():
                 skip(url, "Not a web page")
                 continue
-            page = extract_article(final, body.decode("utf-8", errors="replace"))
+            page = await asyncio.to_thread(
+                extract_article, final, crawler._decode(content_type, body)
+            )
             if page is None:
                 skip(url, "No article text found (the page may need a login or JavaScript)")
                 continue
             if page.title.strip().lower() in existing:
                 skip(url, f"An article called “{page.title}” already exists")
                 continue
-            if publish:
-                await db.refresh(project)  # a failed page's rollback expires it
+            await hc.hold(db, project, readers_see_it=publish)  # (a failed page's rollback expires it, too)
             at = hc.now_ms()
             position += 1
             article = HelpArticle(

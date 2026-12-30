@@ -20,6 +20,7 @@ from app.models.project import Project
 from app.services import custom_fields as cf
 from app.services.conversations import lock_lead
 from app.services.flow import steps
+from app.services.flow.graph import whole
 
 if TYPE_CHECKING:
     from app.services.bot.engine import BotReply
@@ -61,6 +62,16 @@ async def set_waiting(db: AsyncSession, lead: Lead, waiting: dict[str, Any] | No
         meta["flow_wait"] = waiting
     lead.metadata_json = meta
     await db.commit()
+
+
+async def still_waiting(db: AsyncSession, lead: Lead, waiting: dict[str, Any]) -> bool:
+    """Lock the chat and look again: they may have tapped twice, and the first tap was enough.
+    If so, the caller must act and commit; if not, this lets go of the lock."""
+    await lock_lead(db, lead)
+    if (lead.metadata_json or {}).get("flow_wait") == waiting:
+        return True
+    await db.commit()
+    return False
 
 
 async def cancel_run(db: AsyncSession, run_id: int) -> bool:
@@ -169,7 +180,7 @@ async def start_waiting(
 ) -> None:
     """The question is out: wait for the answer, and give up when it takes too long."""
     now_ms = int(time.time() * 1000)
-    seconds = min(MAX_TIMEOUT_S, max(60, int(data.get("timeout") or DEFAULT_TIMEOUT_S)))
+    seconds = whole(data.get("timeout") or DEFAULT_TIMEOUT_S, DEFAULT_TIMEOUT_S, 60, MAX_TIMEOUT_S)
     waiting: dict[str, Any] = {
         "kind": "ask",
         "flow_id": flow.id,
@@ -199,8 +210,9 @@ async def start_waiting(
 
 async def take_answer(
     db: AsyncSession, project: Project, lead: Lead, flow: Flow, waiting: dict[str, Any], text: str
-) -> Literal["next", "no", "again"]:
-    """Save their answer. "again": it didn't fit, so they were asked once more."""
+) -> Literal["next", "no", "again", "twice"]:
+    """Save their answer. "again": it didn't fit, so they were asked once more. "twice": the same
+    answer was sent twice, and the other one was taken."""
     nodes = (flow.published_graph or {}).get("nodes", [])
     node = next((n for n in nodes if str(n.get("id")) == waiting.get("node_id")), None) or {}
     data: dict[str, Any] = node.get("data") or {}
@@ -208,9 +220,10 @@ async def take_answer(
     try:
         value = read_answer(project, save, text)
     except ValueError:  # includes FieldError
+        if not await still_waiting(db, lead, waiting):
+            return "twice"
         tries = int(waiting.get("tries") or 0) + 1
         if tries < MAX_TRIES:
-            await lock_lead(db, lead)
             lead.metadata_json = {
                 **(lead.metadata_json or {}),
                 "flow_wait": {**waiting, "tries": tries},
@@ -220,6 +233,8 @@ async def take_answer(
             return "again"
         await set_waiting(db, lead, None)
         return "no"
+    if not await still_waiting(db, lead, waiting):
+        return "twice"
     await set_waiting(db, lead, None)
     if save in ("first_name", "email", "phone") or _field(project, save) is not None:
         await steps.save_contact(db, project, lead, save, value)

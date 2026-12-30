@@ -1054,7 +1054,7 @@ export function UpdatesPage({
               <div data-tour="u-list" className="flex flex-col min-h-0 bg-white/[0.04] border border-white/[0.06] rounded-2xl overflow-hidden">
               <div ref={listRef} data-zoom-scroll className="relative min-h-0 max-lg:max-h-[60vh] overflow-y-auto no-scrollbar">
               <OverlayScrollbar topInset={0} />
-              <div role="list" className="lined [--row:70.8px]">
+              <div role="list" className="lined inset-lines [--line:102px] [--row:70.8px]">
                 <ListBlocks
                   name="updates"
                   items={posts}

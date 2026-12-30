@@ -13,9 +13,15 @@ from app.core.database import Base
 from app.models.flow import FlowLog
 from app.models.project import Project
 from app.services.conversations import delete_conversation
-from app.services.flow import history
+from app.services.flow import engine, history
 from app.services.flow.dryrun import DryRun
 from tests.test_chat_flows import NOW, _graph, _msg, _say, _setup
+
+
+@pytest.fixture(autouse=True)
+def _no_pause_between_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(engine, "TOO_SOON_MS", 0)
+
 
 FIELDS = [{"id": "order", "label": "Order", "type": "number", "applies_to": "chat"}]
 ASK = {"id": "q", "type": "ask", "data": {"text": "Your email?", "save": "email"}}

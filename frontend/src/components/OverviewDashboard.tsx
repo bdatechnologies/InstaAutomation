@@ -322,7 +322,7 @@ export function OverviewDashboard({
           ) : recentThreads.length === 0 ? (
             <div className="p-8 text-center text-xs text-zinc-500">No open conversations right now.</div>
           ) : (
-            <div className="divide-y divide-white/[0.05]">
+            <div className="divide-y divide-white/[0.05] inset-lines [--line:68px] [--line-end:20px]">
               {recentThreads.map((t) => {
                 const name = t.username ? `@${t.username}` : t.first_name || t.subscriber_id;
                 return (
@@ -393,7 +393,7 @@ export function OverviewDashboard({
           ) : recentTickets.length === 0 ? (
             <div className="p-8 text-center text-xs text-zinc-500">No open tickets right now.</div>
           ) : (
-            <div className="divide-y divide-white/[0.05]">
+            <div className="divide-y divide-white/[0.05] inset-lines [--line:20px] [--line-end:20px]">
               {recentTickets.map((tk) => {
                 const due = dueLabel(tk, now);
                 return (

@@ -292,7 +292,7 @@ function HandOverWindow({
   };
 
   const tick = (on: boolean, set: (v: boolean) => void, text: string) => (
-    <label className="flex items-center gap-3 px-3.5 min-h-[44px] text-[14px] text-zinc-100 cursor-pointer">
+    <label className="[--line:42px] flex items-center gap-3 px-3.5 min-h-[44px] text-[14px] text-zinc-100 cursor-pointer">
       <input type="checkbox" checked={on} onChange={(e) => set(e.target.checked)} className="accent-sky-500 w-4 h-4" />
       {text}
     </label>
@@ -304,7 +304,7 @@ function HandOverWindow({
       role="radio"
       aria-checked={to === id}
       onClick={() => setTo(id)}
-      className={`w-full flex items-center gap-3 px-3.5 min-h-[48px] text-left transition-colors ${
+      className={`[--line:54px] w-full flex items-center gap-3 px-3.5 min-h-[48px] text-left transition-colors ${
         to === id ? 'bg-sky-500/[0.16]' : 'hover:bg-white/[0.05]'
       }`}
     >
@@ -314,7 +314,7 @@ function HandOverWindow({
       <Check className={`w-4 h-4 shrink-0 text-sky-400 ${to === id ? '' : 'invisible'}`} strokeWidth={2.75} />
     </button>
   );
-  const group = 'rounded-2xl bg-white/[0.06] overflow-hidden divide-y divide-white/[0.06]';
+  const group = 'rounded-2xl bg-white/[0.06] overflow-hidden divide-y divide-white/[0.06] inset-lines [--line-end:14px]';
   const chosen = people.find((p) => `user:${p.username}` === to);
 
   const body = (

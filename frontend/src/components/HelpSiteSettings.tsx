@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, ImagePlus, Loader2, Plus, Trash2, X } from 'lucide-react';
-import { api, jsonBody } from '../api';
+import { jsonBody, problemText, tryApi as api } from '../api';
 import { DarkSelect } from './DarkSelect';
 import { Switch } from './SettingsUi';
 import OverlayScrollbar from './OverlayScrollbar';
@@ -121,7 +121,7 @@ export function HelpSiteSettings({ onClose, onSaved }: { onClose: () => void; on
   useEffect(() => {
     void (async () => {
       const res = await api('/api/help/settings');
-      if (!res.ok) return setError('Could not load settings');
+      if (!res.ok) return setError(await problemText(res, 'Could not load settings'));
       const data: SiteSettings = await res.json();
       // Blank fields show their default as a placeholder instead of a filled-in value.
       const raw = data.raw || {};

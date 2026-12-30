@@ -13,6 +13,7 @@ from app.models.knowledge import BotMiss
 from app.models.project import Project
 from app.services.ai.setter import generate_ai_reply
 from app.services.bot.knowledge import embed_query, get_index, search
+from app.services.bot.plain_words import say_plainly
 from app.services.bot.wording import asks_nothing, meaning
 
 # Indic vowel signs aren't \w, but without them different words look the same.
@@ -170,4 +171,6 @@ async def suggest_answer(
     suggestion = _parse_suggestion(reply)
     if suggestion is None:
         return {"status": "not_found"}
+    # The team may send this draft as it is.
+    suggestion["answer"] = say_plainly(suggestion["answer"], blocks)
     return {"status": "ok", **suggestion}

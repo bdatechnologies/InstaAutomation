@@ -58,7 +58,7 @@ import { Contrast, Palette, X } from 'lucide-react';
 import { usePhotoColour } from './photoColour';
 import { ChatThemeNow, ChatThemePickerHost, openChatThemePicker } from './components/chatThemes';
 import { setAiSwitches } from './aiSwitches';
-import { api, getProjectId, jsonBody, setProjectId as storeProjectId, type ProjectSummary } from './api';
+import { api, getProjectId, jsonBody, problemText, setProjectId as storeProjectId, tryApi, type ProjectSummary } from './api';
 import { DarkSelect } from './components/DarkSelect';
 import { MobileBottomSheet, SheetGroup } from './components/MobileBottomSheet';
 import { Switch } from './components/SettingsUi';
@@ -1959,9 +1959,20 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
                   onCreate={handleCreateFlow}
                   loading={flowsOf !== projectId}
                   onOpen={(id) => zoomIntoFlow(id, () => setEditingFlowId(id))}
+                  onSwitch={async (f, on) => {
+                    const show = (enabled: boolean) =>
+                      setFlows((prev) => prev.map((item) => (item.id === f.id ? { ...item, enabled } : item)));
+                    show(on); // moves at once, and back if it couldn't be saved
+                    const res = await tryApi(`/api/flows/${f.id}`, { method: 'PATCH', ...jsonBody({ enabled: on }) });
+                    if (res.ok) return null;
+                    show(!on);
+                    return `“${f.name}” wasn't ${on ? 'turned on' : 'paused'}. ${await problemText(res)}`;
+                  }}
                   onDelete={async (f) => {
-                    await api(`/api/flows/${f.id}`, { method: 'DELETE' });
+                    const res = await tryApi(`/api/flows/${f.id}`, { method: 'DELETE' });
+                    if (!res.ok && res.status !== 404) return `“${f.name}” wasn't deleted. ${await problemText(res)}`;
                     setFlows((prev) => prev.filter((item) => item.id !== f.id));
+                    return null;
                   }}
                 />
               </>

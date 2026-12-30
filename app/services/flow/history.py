@@ -3,15 +3,17 @@
 import time
 from typing import Any
 
-from sqlalchemy import case, delete, func, select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.flow import Flow, FlowLog, FlowStart
+from app.models.flow import Flow, FlowLog, FlowRun, FlowStart
 from app.models.lead import Lead
 
 KEEP_DAYS = 30
 RUNS_PER_PAGE = 30
 MAX_STEPS_PER_RUN = 100
+LINES_AT_ONCE = 500
+PAUSED = "Stopped: this automation was paused"
 DAY_MS = 24 * 60 * 60 * 1000
 
 
@@ -68,26 +70,53 @@ def _state(steps: list[FlowLog], now_ms: int) -> str:
     return "finished"
 
 
+async def _newest(
+    db: AsyncSession, flow: Flow, before: int | None, problems: bool
+) -> list[tuple[str, int, int]]:
+    """(person, started, newest line) of the latest runs, one more than fits on a page. Reads
+    back from the newest line until there are enough: a busy automation has millions."""
+    lines = [FlowLog.flow_id == flow.id]
+    if problems:
+        lines.append(FlowLog.status.in_(("error", "stop")))
+    found: list[tuple[str, int, int]] = []
+    seen: set[tuple[str, int]] = set()
+    upto = before
+    while len(found) <= RUNS_PER_PAGE:
+        query = select(FlowLog.subscriber_id, FlowLog.started_at_ms, FlowLog.id).where(*lines)
+        if upto is not None:
+            query = query.where(FlowLog.id < upto)
+        rows = (await db.execute(query.order_by(FlowLog.id.desc()).limit(LINES_AT_ONCE))).all()
+        for person, started, line in rows:
+            if (person, started) in seen:
+                continue
+            seen.add((person, started))
+            if before is not None and await db.scalar(
+                select(FlowLog.id)
+                .where(
+                    *lines,
+                    FlowLog.subscriber_id == person,
+                    FlowLog.started_at_ms == started,
+                    FlowLog.id >= before,
+                )
+                .limit(1)
+            ):
+                continue  # it did more since, so an earlier page has it
+            found.append((person, started, line))
+            if len(found) > RUNS_PER_PAGE:
+                break
+        if len(rows) < LINES_AT_ONCE:
+            break
+        upto = rows[-1][2]
+    return found
+
+
 async def runs(
     db: AsyncSession, flow: Flow, *, before: int | None = None, problems: bool = False
 ) -> dict[str, Any]:
     """The latest runs, newest activity first. `before`: the `next` of the previous page."""
     from app.services.notifications import contact_name
 
-    latest = func.max(FlowLog.id)
-    query = (
-        select(FlowLog.subscriber_id, FlowLog.started_at_ms, latest)
-        .where(FlowLog.flow_id == flow.id)
-        .group_by(FlowLog.subscriber_id, FlowLog.started_at_ms)
-        .order_by(latest.desc())
-        .limit(RUNS_PER_PAGE + 1)
-    )
-    if before is not None:
-        query = query.having(latest < before)
-    if problems:
-        bad = func.sum(case((FlowLog.status.in_(("error", "stop")), 1), else_=0))
-        query = query.having(bad > 0)
-    found = (await db.execute(query)).all()
+    found = await _newest(db, flow, before, problems)
     page = found[:RUNS_PER_PAGE]
     people = {row[0] for row in page}
     leads = {
@@ -142,7 +171,10 @@ async def runs(
 
 
 async def prune(db: AsyncSession) -> None:
-    """Keep the last 30 days, so the table stays small."""
+    """Keep the last 30 days, so the tables stay small."""
     cutoff = int(time.time() * 1000) - KEEP_DAYS * DAY_MS
     await db.execute(delete(FlowLog).where(FlowLog.created_at_ms < cutoff))
+    await db.execute(
+        delete(FlowRun).where(FlowRun.status != "scheduled", FlowRun.run_at_ms < cutoff)
+    )
     await db.commit()

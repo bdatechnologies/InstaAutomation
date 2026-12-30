@@ -80,3 +80,14 @@ async def project(db_session: AsyncSession) -> Project:
     db_session.add(p)
     await db_session.commit()
     return p
+
+
+@pytest.fixture(autouse=True)
+def _no_help_lists_from_another_test() -> None:
+    from app.services import help_search, help_site
+
+    help_site._lists.clear()
+    help_search._indexes.clear()
+    # A lock belongs to the loop of the test that made it.
+    help_site._reading.clear()
+    help_search._locks.clear()

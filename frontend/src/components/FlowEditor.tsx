@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../api';
+import { api, jsonBody, problemText, tryApi } from '../api';
 import { FlowMotion } from '../flowMotion';
 import { takePreloadedFlow, zoomLanded } from '../zoomTransition';
 import {
@@ -16,7 +16,9 @@ import {
   type ReactFlowInstance,
 } from '@xyflow/react';
 import { ChevronLeft, History, Play, Plus, Upload, Rocket, Save, Trash2, X } from 'lucide-react';
+import { pauseHint } from './AutomationsPage';
 import { FlowHistoryPanel, FlowTestPanel } from './FlowPanels';
+import { Switch } from './SettingsUi';
 import { MobileBottomSheet, SheetGroup, SheetRow } from './MobileBottomSheet';
 import OverlayScrollbar from './OverlayScrollbar';
 import { PageTour, TourButton, useTour, type TourStep } from './PageTour';
@@ -76,13 +78,13 @@ const EDITOR_TOUR: TourStep[] = [
   },
   {
     target: 'flow-save',
-    title: '7. Save while you work',
-    body: 'Save draft keeps your changes without making them live. Save before you leave this page.',
+    title: '7. It saves while you work',
+    body: 'Your changes are kept as a draft a moment after you stop, without making them live. Save draft does it at once.',
   },
   {
     target: 'flow-publish',
     title: '8. Publish to make it live',
-    body: 'From then on it runs by itself. If you change it later, press Publish again. Until then people keep getting the last published version.',
+    body: 'From then on it runs by itself, and the switch beside the name pauses it. If you change it later, press Publish again. Until then people keep getting the last published version.',
   },
   {
     target: 'flow-history',
@@ -145,6 +147,7 @@ export function FlowEditor({ flowId, onBack, onOpenChat }: FlowEditorProps) {
   const [mediaId, setMediaId] = useState('');
   const [publicRepliesText, setPublicRepliesText] = useState('');
   const [status, setStatus] = useState('draft');
+  const [running, setRunning] = useState(true); // off: published, but paused
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -176,6 +179,13 @@ export function FlowEditor({ flowId, onBack, onOpenChat }: FlowEditorProps) {
   const [rfInstance, setRfInstance] = useState<ReactFlowInstance | null>(null);
   const [graphLoaded, setGraphLoaded] = useState(false);
   const [savedSnapshot, setSavedSnapshot] = useState(''); // to notice changes not saved yet
+  const [reload, setReload] = useState(0); // opened again, to see a teammate's version
+  const [problem, setProblem] = useState<string | null>(null);
+  const [clash, setClash] = useState(false); // a teammate saved this one meanwhile
+  /** What couldn't be saved, so the same thing isn't sent again and again. */
+  const [refused, setRefused] = useState<{ snapshot: string; offline: boolean } | null>(null);
+  const rev = useRef(0); // the draft this screen started from
+  const queue = useRef<Promise<unknown>>(Promise.resolve()); // one save after the other
 
   const buildSnapshot = useCallback(
     (
@@ -209,11 +219,13 @@ export function FlowEditor({ flowId, onBack, onOpenChat }: FlowEditorProps) {
   );
 
   useEffect(() => {
-    const early = takePreloadedFlow(flowId);
-    const load = () => api(`/api/flows/${flowId}`).then((r) => r.json());
+    const early = reload ? null : takePreloadedFlow(flowId);
+    const load = () =>
+      api(`/api/flows/${flowId}`).then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))));
     (early ? early.then((d) => d ?? load()) : load())
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       .then(async (d: any) => {
+        rev.current = d.rev ?? 0;
         const loadedName = d.name || '';
         const loadedTrigger = d.trigger_type || 'comment';
         const loadedKw = d.keyword || '';
@@ -232,6 +244,7 @@ export function FlowEditor({ flowId, onBack, onOpenChat }: FlowEditorProps) {
         setMediaId(loadedMedia);
         setPublicRepliesText(loadedReplies);
         setStatus(d.status);
+        setRunning(d.enabled !== false);
         setNodes(loadedNodes);
         setEdges(loadedEdges);
         setGraphLoaded(true);
@@ -241,22 +254,26 @@ export function FlowEditor({ flowId, onBack, onOpenChat }: FlowEditorProps) {
 
         if (d.status === 'published') {
           const pg = d.published_graph || {};
+          const live = d.live ?? d;
           setPublishedSnapshot(
             buildSnapshot(
               loadedName,
-              loadedTrigger,
-              loadedKw,
-              loadedMedia,
-              loadedReplies,
-              withChannels(pg.nodes || [], loadedTrigger),
+              live.trigger_type || 'comment',
+              live.keyword || '',
+              live.media_id || '',
+              ((live.public_replies as string[]) || []).join('\n'),
+              withChannels(pg.nodes || [], live.trigger_type || 'comment'),
               pg.edges || []
             )
           );
         } else {
           setPublishedSnapshot(null);
         }
-      });
-  }, [flowId, setNodes, setEdges, buildSnapshot]);
+        setProblem(null);
+        setClash(false);
+      })
+      .catch(() => setProblem("Couldn't open this automation. It may have been deleted, or the connection dropped."));
+  }, [flowId, reload, setNodes, setEdges, buildSnapshot]);
 
   useEffect(() => {
     if (!rfInstance || !graphLoaded) return;
@@ -530,7 +547,7 @@ export function FlowEditor({ flowId, onBack, onOpenChat }: FlowEditorProps) {
       const trimmed = value.trim();
       if (!trimmed || savedName.current === null || trimmed === savedName.current) return;
       setNameState('saving');
-      const res = await api(`/api/flows/${flowId}`, {
+      const res = await tryApi(`/api/flows/${flowId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: trimmed }),
@@ -552,30 +569,99 @@ export function FlowEditor({ flowId, onBack, onOpenChat }: FlowEditorProps) {
     return () => clearTimeout(t);
   }, [name, saveName]);
 
-  const handleSave = async () => {
-    setSaving(true);
-    const publicReplies = publicRepliesText
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const res = await api(`/api/flows/${flowId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name,
-        trigger_type: triggerType,
-        keyword,
-        media_id: mediaId || null,
-        public_replies: publicReplies,
-        draft_graph: { nodes, edges },
-      }),
-    });
-    if (res.ok) setSavedSnapshot(currentSnapshot);
-    setSaving(false);
+  // What is on screen now, for saves that start later.
+  const now = useRef({ snapshot: '', saved: '', loaded: false, clash: false, body: () => ({}) as object });
+  now.current = {
+    snapshot: currentSnapshot,
+    saved: savedSnapshot,
+    loaded: graphLoaded,
+    clash,
+    body: () => ({
+      name: name.trim() || undefined,
+      trigger_type: triggerType,
+      keyword,
+      media_id: mediaId,
+      public_replies: publicRepliesText.split('\n').map((s) => s.trim()).filter(Boolean),
+      draft_graph: {
+        nodes: nodes.map((n) => ({ id: n.id, type: n.type, position: n.position, data: n.data })),
+        edges: edges.map((e) => ({
+          id: e.id,
+          source: e.source,
+          sourceHandle: e.sourceHandle ?? null,
+          target: e.target,
+          targetHandle: e.targetHandle ?? null,
+        })),
+      },
+    }),
   };
 
+  /** Save the draft. `overTheirs`: replace what a teammate saved meanwhile. True once saved. */
+  const save = useCallback(
+    (overTheirs = false): Promise<boolean> => {
+      const run = async (): Promise<boolean> => {
+        const { snapshot, saved, loaded, clash: clashing, body } = now.current;
+        if (!loaded || (clashing && !overTheirs)) return false;
+        if (snapshot === saved && !overTheirs) return true;
+        setSaving(true);
+        const res = await tryApi(`/api/flows/${flowId}`, {
+          method: 'PATCH',
+          ...jsonBody({ ...body(), seen_rev: overTheirs ? undefined : rev.current }),
+        });
+        setSaving(false);
+        if (res.status === 409) {
+          setClash(true);
+          return false;
+        }
+        if (!res.ok) {
+          setProblem(`Not saved. ${await problemText(res)}`);
+          setRefused({ snapshot, offline: res.status >= 500 });
+          return false;
+        }
+        rev.current = (await res.json()).rev;
+        now.current.saved = snapshot;
+        now.current.clash = false;
+        setSavedSnapshot(snapshot);
+        setClash(false);
+        setProblem(null);
+        setRefused(null);
+        return true;
+      };
+      const mine = queue.current.then(run, run);
+      queue.current = mine;
+      return mine;
+    },
+    [flowId],
+  );
+
+  // Changes are saved a moment after the last one, and when leaving.
+  const unsaved = graphLoaded && currentSnapshot !== savedSnapshot;
+  useEffect(() => {
+    if (!unsaved || saving || clash) return;
+    const again = refused?.snapshot === currentSnapshot;
+    if (again && !refused.offline) return; // the server said what is wrong with it
+    const t = window.setTimeout(() => void save(), again ? 10_000 : 1500);
+    return () => window.clearTimeout(t);
+  }, [unsaved, currentSnapshot, saving, clash, refused, save]);
+  useEffect(() => () => void (now.current.loaded && save()), [save]);
+  useEffect(() => {
+    if (!unsaved) return;
+    const ask = (e: BeforeUnloadEvent) => e.preventDefault(); // closing the tab too soon
+    window.addEventListener('beforeunload', ask);
+    return () => window.removeEventListener('beforeunload', ask);
+  }, [unsaved]);
+
+  const switchTo = async (on: boolean) => {
+    setRunning(on); // moves at once, and back if it couldn't be saved
+    const res = await tryApi(`/api/flows/${flowId}`, { method: 'PATCH', ...jsonBody({ enabled: on }) });
+    if (res.ok) return setProblem(null);
+    setRunning(!on);
+    setProblem(`Not ${on ? 'turned on' : 'paused'}. ${await problemText(res)}`);
+  };
+  const paused = status === 'published' && !running;
+
+  const [publishing, setPublishing] = useState(false);
   const handlePublish = async () => {
-    if (!hasUnpublishedChanges) return;
+    if (!hasUnpublishedChanges || publishing) return;
     const trigger = nodes.find((n) => n.type === 'trigger');
     if (trigger && CHAT_TRIGGERS.includes(triggerType) && !((trigger.data.channels as string[]) || []).length) {
       setSelectedNodeId(trigger.id); // its panel says what is missing
@@ -586,11 +672,28 @@ export function FlowEditor({ flowId, onBack, onOpenChat }: FlowEditorProps) {
       setSelectedNodeId(toFill.id);
       return;
     }
-    await handleSave();
-    const res = await api(`/api/flows/${flowId}/publish`, { method: 'POST' });
-    if (!res.ok) return;
-    setStatus('published');
-    setPublishedSnapshot(currentSnapshot);
+    setPublishing(true);
+    try {
+      // Never publish an older draft because this one couldn't be saved.
+      if (!(await save())) return;
+      const res = await tryApi(`/api/flows/${flowId}/publish?seen_rev=${rev.current}`, { method: 'POST' });
+      if (res.status === 409) {
+        setClash(true);
+        return;
+      }
+      if (!res.ok) {
+        const why = await problemText(res);
+        setProblem(`Not published. ${why}`);
+        if (trigger && why.includes('Trigger card')) setSelectedNodeId(trigger.id);
+        return;
+      }
+      setProblem(null);
+      setStatus('published');
+      setRunning(true);
+      setPublishedSnapshot(now.current.saved);
+    } finally {
+      setPublishing(false);
+    }
   };
 
   const [uploadError, setUploadError] = useState<{ node?: string; text: string } | null>(null);
@@ -601,7 +704,7 @@ export function FlowEditor({ flowId, onBack, onOpenChat }: FlowEditorProps) {
     if (tooBig) return;
     const formData = new FormData();
     formData.append('file', file);
-    const res = await api('/api/media/upload', { method: 'POST', body: formData });
+    const res = await tryApi('/api/media/upload', { method: 'POST', body: formData });
     if (res.ok) {
       const data = await res.json();
       updateSelectedNodeData({ mediaUrl: data.url, mediaType: data.media_type });
@@ -661,8 +764,13 @@ export function FlowEditor({ flowId, onBack, onOpenChat }: FlowEditorProps) {
             </span>
           )}
           <span className="max-md:hidden shrink-0 text-xs px-2 py-0.5 rounded-full bg-[#262629] text-zinc-300 uppercase">
-            {status}
+            {paused ? 'paused' : status}
           </span>
+          {status === 'published' && (
+            <span title={pauseHint(running)} className="shrink-0 inline-flex">
+              <Switch small checked={running} label="This automation is running" onChange={(on) => void switchTo(on)} />
+            </span>
+          )}
           <TourButton
             compact
             onClick={() => {
@@ -731,27 +839,57 @@ export function FlowEditor({ flowId, onBack, onOpenChat }: FlowEditorProps) {
           </div>
           <button
             data-tour="flow-save"
-            onClick={handleSave}
-            disabled={saving}
+            onClick={() => void save()}
+            disabled={saving || !unsaved || clash}
             className="max-md:hidden shrink-0 flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-[#1c1c1f] hover:bg-[#262629] border border-[#262629] text-white apple-press"
           >
-            <Save className="w-3.5 h-3.5" /> {saving ? 'Saving...' : 'Save draft'}
+            <Save className="w-3.5 h-3.5" /> {saving ? 'Saving...' : unsaved ? 'Save draft' : 'Saved'}
           </button>
           <button
             data-tour="flow-publish"
             onClick={handlePublish}
-            disabled={!hasUnpublishedChanges}
+            disabled={!hasUnpublishedChanges || publishing || clash}
             className={`shrink-0 min-h-[36px] md:min-h-0 flex items-center gap-1.5 text-xs px-4 py-1.5 rounded-full md:rounded-lg apple-press ${
               hasUnpublishedChanges
                 ? 'bg-white hover:bg-zinc-200 text-[#0a0a0a] font-semibold cursor-pointer'
                 : 'bg-[#1c1c1f] text-zinc-500 border border-[#262629] cursor-not-allowed'
             }`}
           >
-            <Rocket className="w-3.5 h-3.5" /> {hasUnpublishedChanges ? 'Publish' : 'Published'}
+            <Rocket className="w-3.5 h-3.5" /> {publishing ? 'Publishing…' : hasUnpublishedChanges ? 'Publish' : 'Published'}
           </button>
         </div>
       </div>
 
+      {paused && (
+        <div role="status" className="shrink-0 px-4 py-2 rounded-xl text-xs text-amber-200 bg-amber-950/30 border border-amber-900/40">
+          Paused: it runs for nobody, and people who were in the middle of it have stopped. Nothing is deleted. The switch
+          or Publish starts it again.
+        </div>
+      )}
+      {clash ? (
+        <div role="alert" className="shrink-0 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2.5 rounded-xl text-xs text-amber-200 bg-amber-950/40 border border-amber-900/50">
+          <span className="min-w-0 flex-1 basis-60">
+            A teammate saved this automation while you were editing it. Yours is not saved yet.
+          </span>
+          <span className="flex gap-2">
+            <button type="button" onClick={() => setReload((n) => n + 1)} className="apple-press px-3 py-1.5 rounded-full bg-white/[0.1] text-white">
+              Open theirs
+            </button>
+            <button type="button" onClick={() => void save(true)} className="apple-press px-3 py-1.5 rounded-full bg-white/[0.1] text-white">
+              Keep mine
+            </button>
+          </span>
+        </div>
+      ) : (
+        problem && (
+          <div role="alert" className="shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50">
+            <span>{problem}</span>
+            <button type="button" onClick={() => setProblem(null)} aria-label="Dismiss" className="shrink-0">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )
+      )}
       <div className="relative flex flex-1 min-h-0 gap-1.5 overflow-hidden">
         <div
           ref={(el) => {
@@ -824,7 +962,7 @@ export function FlowEditor({ flowId, onBack, onOpenChat }: FlowEditorProps) {
             <button
               type="button"
               data-tour="flow-save"
-              onClick={() => void handleSave()}
+              onClick={() => void save()}
               disabled={saving}
               className="apple-press h-11 px-4 inline-flex items-center gap-1.5 rounded-full text-sm bg-[#1c1c1f] border border-[#262629] text-white shadow-lg"
             >

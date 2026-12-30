@@ -6,6 +6,7 @@ import { EmptyState } from './EmptyState';
 import { ListBlocks } from './ListBlocks';
 import { TemplatePicker } from './TemplatePicker';
 import { BoneRows } from './Skeleton';
+import { Switch } from './SettingsUi';
 import { preloadFlow } from '../zoomTransition';
 import { PageTour, TourButton, useTour, type TourStep } from './PageTour';
 
@@ -27,7 +28,7 @@ const FLOWS_TOUR: TourStep[] = [
   {
     target: 'flow-list',
     title: 'Your automations',
-    body: 'A colour logo means it is published and running. A grey logo means it is still a draft or paused, so it does nothing. Runs counts how many people went through it. Click one to open it.',
+    body: 'A colour logo means it is published and running. A grey logo means it is still a draft or paused, so it does nothing. The switch pauses a published one for everyone and turns it on again; nothing is deleted. Runs counts how many people went through it. Click one to open it.',
   },
 ];
 
@@ -38,8 +39,9 @@ export interface FlowItem {
   keyword: string | null;
   channels: string[];
   status: string;
+  /** Off: published, but paused. */
+  enabled: boolean;
   runs: number;
-  sends: number;
 }
 
 const TRIGGERS: Record<string, string> = {
@@ -83,6 +85,12 @@ const CHANNEL_TABS: { id: string; label: string; icon?: ReactNode }[] = [
 const TAB_KEY = 'instaflow.flowChannel'; // still on the same tab after closing the editor
 
 /** Step-by-step automations for every channel: one list, the trigger in plain words. */
+/** What the switch does, in words. */
+export const pauseHint = (on: boolean) =>
+  on
+    ? 'Running. Switch off to pause it for everyone. Nothing is deleted.'
+    : 'Paused: it runs for nobody. Switch on to start it again.';
+
 const flowId = (f: { id: number }) => f.id;
 
 export function AutomationsPage({
@@ -90,6 +98,7 @@ export function AutomationsPage({
   loading,
   onCreate,
   onOpen,
+  onSwitch,
   onDelete,
 }: {
   flows: FlowItem[];
@@ -97,8 +106,12 @@ export function AutomationsPage({
   loading: boolean;
   onCreate: (channels: string[], template: { id: string; name: string } | null) => Promise<boolean>;
   onOpen: (id: number) => void;
-  onDelete: (flow: FlowItem) => void;
+  /** Pause it (false) or turn it on. What went wrong, if it couldn't be. */
+  onSwitch: (flow: FlowItem, on: boolean) => Promise<string | null>;
+  /** What went wrong, if it couldn't be deleted. */
+  onDelete: (flow: FlowItem) => Promise<string | null>;
 }) {
+  const [problem, setProblem] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<FlowItem | null>(null);
   const [tab, setTab] = useState(() => {
     const saved = sessionStorage.getItem(TAB_KEY);
@@ -116,7 +129,7 @@ export function AutomationsPage({
         message={pendingDelete ? `“${pendingDelete.name}” will be deleted. This can't be undone.` : undefined}
         onCancel={() => setPendingDelete(null)}
         onConfirm={() => {
-          if (pendingDelete) onDelete(pendingDelete);
+          if (pendingDelete) void onDelete(pendingDelete).then(setProblem);
           setPendingDelete(null);
         }}
       />
@@ -141,6 +154,12 @@ export function AutomationsPage({
           <Plus className="w-4 h-4" /> New automation
         </button>
       </header>
+
+      {problem && (
+        <div role="alert" className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 p-2.5 rounded-lg">
+          {problem}
+        </div>
+      )}
 
       <div role="group" aria-label="Channel" data-tour="flow-channels" className="flex flex-wrap gap-1.5">
         {CHANNEL_TABS.map((t) => (
@@ -178,11 +197,13 @@ export function AutomationsPage({
           />
         </div>
       ) : (
-        <ul data-tour="flow-list" className="flow-list lined arrive bg-white/[0.04] border border-white/[0.03] rounded-[22px] overflow-hidden">
+        <ul data-tour="flow-list" className="flow-list lined inset-lines [--line:64px] arrive bg-white/[0.04] border border-white/[0.03] rounded-[22px] overflow-hidden">
           <ListBlocks name="flows" items={shown} idOf={flowId} list={tab.id} row={(f) => {
             const logo = (f.channels.length === 1 && LOGOS[f.channels[0]]) || SEVERAL;
             const where = f.channels.map((c) => CHANNEL_NAMES[c] ?? c).join(', ');
-            const status = STATUS[f.status] ?? { ...STATUS.draft, label: f.status };
+            const live = f.status === 'published';
+            const state = live && !f.enabled ? 'paused' : f.status;
+            const status = STATUS[state] ?? { ...STATUS.draft, label: f.status };
             return (
               <li key={f.id} className="group border-t border-white/[0.05]">
                 <div
@@ -199,7 +220,7 @@ export function AutomationsPage({
                   }}
                   className="w-full flex items-center gap-3 px-4 py-3 text-left cursor-pointer hover:bg-white/[0.04] active:bg-white/[0.06] transition-colors"
                 >
-                  <span title={where || undefined} className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${f.status === 'published' ? logo.tint : NOT_LIVE}`}>
+                  <span title={where || undefined} className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${state === 'published' ? logo.tint : NOT_LIVE}`}>
                     {logo.icon}
                   </span>
                   <span className="min-w-0 flex-1">
@@ -215,10 +236,22 @@ export function AutomationsPage({
                     </span>
                   </span>
                   <span className="hidden sm:inline text-xs text-zinc-500 tabular-nums shrink-0">
-                    {f.runs} {f.runs === 1 ? 'run' : 'runs'}
+                    {f.runs.toLocaleString()} {f.runs === 1 ? 'run' : 'runs'}
                   </span>
                   <span className="max-md:hidden shrink-0 w-[5.5rem] flex">
                     <span className={`px-2.5 py-1 rounded-full text-xs font-medium ${status.pill}`}>{status.label}</span>
+                  </span>
+                  {/* Drafts keep the space, so the statuses stay in one line. */}
+                  <span
+                    className={`shrink-0 w-[34px] flex items-center max-md:py-3 ${live ? '' : 'max-md:hidden'}`}
+                    title={live ? pauseHint(f.enabled) : undefined}
+                    onClick={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => e.stopPropagation()}
+                  >
+                    {live && (
+                      <Switch small checked={f.enabled} label={`${f.name} is running`} onChange={(on) => void onSwitch(f, on).then(setProblem)} />
+                    )}
                   </span>
                   <button
                     type="button"

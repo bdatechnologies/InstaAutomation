@@ -4689,7 +4689,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
           </div>
         </div>
         <div className="relative flex-1 min-h-0 flex flex-col">
-        <div data-list-scroll className={`inbox-list flex-1 overflow-y-auto no-scrollbar relative py-1 ${searchResults !== null ? 'divide-y divide-[#262629]' : ''}`} ref={threadListRef} style={{ overflowAnchor: 'none' }}>
+        <div data-list-scroll className={`inbox-list flex-1 overflow-y-auto no-scrollbar relative py-1 ${searchResults !== null ? 'divide-y divide-[#262629] inset-lines [--line:48px] [--line-end:8px]' : ''}`} ref={threadListRef} style={{ overflowAnchor: 'none' }}>
           {searchResults !== null && (
             <>
               <div className="px-3 py-2 text-[10px] uppercase tracking-wider text-zinc-500">
@@ -7722,7 +7722,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       </div>
                     </form>
                   ) : (
-                    <div className="bg-white/[0.035] border border-white/[0.06] rounded-2xl divide-y divide-white/[0.05] overflow-hidden shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] text-xs">
+                    <div className="bg-white/[0.035] border border-white/[0.06] rounded-2xl divide-y divide-white/[0.05] inset-lines [--line:34px] [--line-end:12px] overflow-hidden shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] text-xs">
                       <div className="px-3 py-2.5 flex items-center justify-between gap-2 text-zinc-300">
                         <div className="flex items-center gap-2 min-w-0">
                           <Mail className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
@@ -7864,7 +7864,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       />
                     </button>
                     <Fold open={openSections.starred}>
-                      <div className="border-t border-white/[0.05] divide-y divide-white/[0.05]">
+                      <div className="border-t border-white/[0.05] divide-y divide-white/[0.05] inset-lines [--line:14px] [--line-end:14px]">
                         {starredList.map((s) => (
                           <div key={s.message_id} className="group/star flex items-center gap-2 px-3.5 py-2 hover:bg-white/[0.03] transition-colors">
                             <button
@@ -7997,7 +7997,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                     />
                   </button>
                   <Fold open={openSections.actions}>
-                    <div className="border-t border-white/[0.05] divide-y divide-white/[0.05]">
+                    <div className="border-t border-white/[0.05] divide-y divide-white/[0.05] inset-lines [--line:48px] [--line-end:14px]">
                       {leadDetails.status === 'active' && leadDetails.bot_paused_until && (
                         <div className="px-3.5 py-2.5 bg-amber-500/[0.07] text-[11px] text-amber-200 space-y-1">
                           <div className="flex items-start gap-1.5">

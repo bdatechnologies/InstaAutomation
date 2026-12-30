@@ -1,8 +1,11 @@
 """The public help site at /help/<project> (server-rendered so Google can read it)."""
 
 import json
+import re
 import secrets
 import time
+from collections import Counter
+from heapq import nlargest
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -25,6 +28,7 @@ from app.models.help import HelpArticle, HelpCollection, HelpFeedback, HelpSearc
 from app.models.project import Project
 from app.services import help_center as hc
 from app.services import help_site as site
+from app.services.help_search import search
 
 router = APIRouter(tags=["help-site"])
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parents[2] / "templates"))
@@ -40,6 +44,12 @@ async def _site(db: AsyncSession, slug: str) -> Project:
 def _path(url: str) -> str:
     """Links inside the site stay on whatever host served the page (absolute only for Google)."""
     return urlsplit(url).path
+
+
+def _ref_id(ref: str) -> int | None:
+    """The number an address begins with, as in "12-refunds"."""
+    number = ref.split("-", 1)[0]
+    return int(number) if re.fullmatch(r"[0-9]{1,9}", number) else None
 
 
 def _collection_url(project: Project, c: HelpCollection) -> str:
@@ -67,7 +77,7 @@ def _page(name: str, ctx: dict[str, Any], status_code: int = 200) -> HTMLRespons
     return response
 
 
-def _article_card(project: Project, a: HelpArticle) -> dict[str, Any]:
+def _article_card(project: Project, a: site.Listed) -> dict[str, Any]:
     return {
         "title": a.published_title,
         "description": a.published_description,
@@ -78,13 +88,13 @@ def _article_card(project: Project, a: HelpArticle) -> dict[str, Any]:
 @router.get("/help/{slug}", response_class=HTMLResponse, include_in_schema=False)
 async def help_home(slug: str, request: Request, db: AsyncSession = Depends(get_db)) -> Response:
     project = await _site(db, slug)
-    articles = await site.published_articles(db, project.id)
+    articles = await site.published_articles(db, project)
     cols = []
+    counts = Counter(a.collection_id for a in articles)
     for c in await site.collections(db, project.id):
-        n = sum(1 for a in articles if a.collection_id == c.id)
-        if n:
+        if n := counts[c.id]:
             cols.append({"c": c, "count": n, "url": _path(_collection_url(project, c))})
-    popular = sorted(articles, key=lambda a: -a.views)[:6]
+    popular = nlargest(6, articles, key=lambda a: a.views)
     loose = [a for a in articles if a.collection_id is None]
     return _page(
         "help/home.html",
@@ -104,12 +114,12 @@ async def help_collection(
     slug: str, ref: str, request: Request, db: AsyncSession = Depends(get_db)
 ) -> Response:
     project = await _site(db, slug)
-    cid = ref.split("-", 1)[0]
+    cid = _ref_id(ref)
     c = None
-    if cid.isdigit():
+    if cid:
         c = await db.scalar(
             select(HelpCollection).where(
-                HelpCollection.id == int(cid), HelpCollection.project_id == project.id
+                HelpCollection.id == cid, HelpCollection.project_id == project.id
             )
         )
     if c is None:
@@ -117,7 +127,7 @@ async def help_collection(
     if ref != f"{c.id}-{c.slug}":
         return RedirectResponse(_path(_collection_url(project, c)), status_code=301)
     loose, grouped = site.group_by_section(
-        await site.published_articles(db, project.id), await site.sections(db, project.id), c.id
+        await site.published_articles(db, project), await site.sections(db, project.id), c.id
     )
     return _page(
         "help/collection.html",
@@ -141,12 +151,12 @@ async def help_article(
     slug: str, ref: str, request: Request, db: AsyncSession = Depends(get_db)
 ) -> Response:
     project = await _site(db, slug)
-    aid = ref.split("-", 1)[0]
+    aid = _ref_id(ref)
     a = None
-    if aid.isdigit():
+    if aid:
         a = await db.scalar(
             select(HelpArticle).where(
-                HelpArticle.id == int(aid), HelpArticle.project_id == project.id
+                HelpArticle.id == aid, HelpArticle.project_id == project.id
             )
         )
     if a is None or not hc.is_published(a) or a.internal:
@@ -198,11 +208,11 @@ async def _render_article(
     related: list[dict[str, Any]] = []
     if a.collection_id is not None:
         col = await db.scalar(select(HelpCollection).where(HelpCollection.id == a.collection_id))
-        siblings = [
-            x for x in await site.published_articles(db, project.id)
+        related = [
+            _article_card(project, x)
+            for x in await site.published_articles(db, project)
             if x.collection_id == a.collection_id and x.id != a.id
-        ]
-        related = [_article_card(project, x) for x in siblings[:5]]
+        ][:5]
     s = site.site_settings(project)
     crumbs = [{"name": s["title"], "url": hc.help_home_url(project)}]
     if col is not None:
@@ -242,7 +252,7 @@ async def _render_article(
             canonical=url,
             minutes=site.reading_minutes(a.published_body_html or ""),
             updated=_date(a.published_at_ms),
-            json_ld=json.dumps(ld).replace("</", "<\\/"),
+            json_ld=json.dumps(ld).replace("<", "\\u003c"),
             widget_key=project.widget_key if s["show_chat"] else None,
             api_base=f"/api/help-site/{project.help_slug}/articles/{a.id}",
             preview=preview,
@@ -258,15 +268,18 @@ async def help_search_page(
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     project = await _site(db, slug)
-    hits = site.search(await site.published_articles(db, project.id), q, limit=30) if q else []
-    if q:
+    busy = bool(q) and not await _may_search(request)
+    hits = []
+    if q and not busy:
+        articles = await site.published_articles(db, project)
+        hits = await search(db, project.id, articles, q, limit=30)
         await log_search(db, request, project, q, len(hits))
     results = [{**_article_card(project, h.article), "snippet": h.snippet} for h in hits]
     # Someone who found nothing is the reader who most needs the chat.
     s = site.site_settings(project)
     widget_key = project.widget_key if s["show_chat"] else None
     return _page(
-        "help/search.html", _ctx(request, project, q=q, results=results, widget_key=widget_key)
+        "help/search.html", _ctx(request, project, q=q, results=results, busy=busy, widget_key=widget_key)
     )
 
 
@@ -274,9 +287,10 @@ async def help_search_page(
 async def help_sitemap(slug: str, db: AsyncSession = Depends(get_db)) -> Response:
     project = await _site(db, slug)
     urls: list[tuple[str, str | None]] = [(hc.help_home_url(project), None)]
-    articles = await site.published_articles(db, project.id)
+    articles = await site.published_articles(db, project)
+    used = {a.collection_id for a in articles}
     for c in await site.collections(db, project.id):
-        if any(a.collection_id == c.id for a in articles):
+        if c.id in used:
             urls.append((_collection_url(project, c), None))
     urls += [(hc.article_url(project, a), _iso(a.published_at_ms)[:10]) for a in articles]
     body = "".join(
@@ -337,13 +351,18 @@ async def help_search_api(
     project = await _site(db, slug)
     if not q.strip():
         return []
-    # Search re-reads every published article, so one visitor can't hammer it.
-    if not await _rate_ok(f"instaflow:helpsearch:{client_ip(request)}", 60, 60):
+    if not await _may_search(request):
         raise HTTPException(status_code=429, detail="Too many searches, try again in a minute")
-    hits = site.search(await site.published_articles(db, project.id), q, limit=8)
+    articles = await site.published_articles(db, project)
+    hits = await search(db, project.id, articles, q, limit=8)
     if log:  # sent once the visitor stops typing, not for every keystroke
         await log_search(db, request, project, q, len(hits))
     return [{**_article_card(project, h.article), "snippet": h.snippet} for h in hits]
+
+
+async def _may_search(request: Request) -> bool:
+    """One visitor can't hammer the search, on the page or while typing."""
+    return await _rate_ok(f"instaflow:helpsearch:{client_ip(request)}", 60, 60)
 
 
 async def _rate_ok(key: str, limit: int, seconds: int) -> bool:

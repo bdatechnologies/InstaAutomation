@@ -2,12 +2,12 @@ import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties }
 import { createPortal } from 'react-dom';
 import Lenis from 'lenis';
 import { Check, ImagePlus, Loader2, RotateCcw, X } from 'lucide-react';
-import { api, jsonBody } from '../api';
+import { api, getProjectId, jsonBody, onProjectSwitch } from '../api';
 import { doodle, TILE } from '../doodles';
 import OverlayScrollbar from './OverlayScrollbar';
 
 /* Inbox chat themes: a wallpaper behind the messages and the colour of your team's bubbles.
-   Each person picks their own; customers never see it. Everything is drawn in code (original
+   Each person picks their own, in each project; customers never see it. Everything is drawn in code (original
    doodle art and colour blends), so there are no image files to download. */
 
 export type ChatThemePref = { theme: string; dim: number; image: string | null };
@@ -223,9 +223,10 @@ const CUSTOM: ChatTheme = {
 
 const byId = (id: string) => (id === 'custom' ? CUSTOM : CHAT_THEMES.find((t) => t.id === id)) ?? CHAT_THEMES[0];
 
-// ---------------------------------------------------------------- saved choice (per person)
+// ---------------------------------------------------- saved choice (per person and project)
 
-const LOCAL_KEY = 'instaflow_chat_theme';
+/** Shown at once on a reload, before the server has answered. */
+const localKey = (project: number | null) => `instaflow_chat_theme:${project}`;
 const DEFAULT_PREF: ChatThemePref = { theme: 'default', dim: 0, image: null };
 const EMPTY: Saved = { ...DEFAULT_PREF, chats: {} };
 
@@ -241,7 +242,7 @@ function cleanChats(raw: unknown): Record<string, ChatLook> {
 
 function readLocal(): Saved {
   try {
-    const raw = JSON.parse(localStorage.getItem(LOCAL_KEY) || 'null');
+    const raw = JSON.parse(localStorage.getItem(localKey(getProjectId())) || 'null');
     if (raw && typeof raw.theme === 'string')
       return { theme: raw.theme, dim: Number(raw.dim) || 0, image: null, chats: cleanChats(raw.chats) };
   } catch {
@@ -251,10 +252,14 @@ function readLocal(): Saved {
 }
 
 let state: Saved = readLocal();
-let loadStarted = false;
+/** The project whose theme was asked for, and how often it was changed here since. */
+let loadedFor: number | null = null;
+let changes = 0;
 let pickerOpen = false;
 let pickerChat: PickerChat = null;
 let saveTimer: number | undefined;
+/** Sends what is still waiting to be saved, to the project it was picked in. */
+let sendNow: (() => void) | null = null;
 const listeners = new Set<() => void>();
 const emit = () => listeners.forEach((l) => l());
 const subscribe = (l: () => void) => {
@@ -264,19 +269,22 @@ const subscribe = (l: () => void) => {
 
 function remember() {
   try {
-    localStorage.setItem(LOCAL_KEY, JSON.stringify({ theme: state.theme, dim: state.dim, chats: state.chats }));
+    localStorage.setItem(localKey(getProjectId()), JSON.stringify({ theme: state.theme, dim: state.dim, chats: state.chats }));
   } catch {
     /* ignore */
   }
 }
 
 function load() {
-  if (loadStarted) return;
-  loadStarted = true;
+  const project = getProjectId();
+  if (project === null || loadedFor === project) return;
+  loadedFor = project;
+  const before = changes;
   void api('/api/auth/me/chat-theme')
     .then((r) => (r.ok ? r.json() : null))
     .then((data: (ChatThemePref & { chats?: unknown }) | null) => {
-      if (!data) return;
+      // Another project was opened, or a theme was picked, while this was on its way.
+      if (!data || getProjectId() !== project || changes !== before) return;
       state = {
         theme: data.theme || 'default',
         dim: Number(data.dim) || 0,
@@ -291,17 +299,33 @@ function load() {
 
 function save(next: Saved): Promise<boolean> {
   state = next;
+  changes += 1;
+  const project = String(getProjectId());
   remember();
   emit();
   window.clearTimeout(saveTimer);
   return new Promise((resolve) => {
-    saveTimer = window.setTimeout(() => {
-      void api('/api/auth/me/chat-theme', { method: 'PUT', ...jsonBody(state) })
+    sendNow = () => {
+      sendNow = null;
+      window.clearTimeout(saveTimer);
+      const body = jsonBody(next);
+      void api('/api/auth/me/chat-theme', { method: 'PUT', ...body, headers: { ...body.headers, 'X-Project-Id': project } })
         .then((r) => resolve(r.ok))
         .catch(() => resolve(false));
-    }, 350);
+    };
+    saveTimer = window.setTimeout(sendNow, 350);
   });
 }
+
+// Each project has its own theme.
+onProjectSwitch(() => {
+  sendNow?.();
+  changes += 1;
+  loadedFor = null;
+  state = readLocal();
+  load();
+  emit();
+});
 
 /** Change the all-chats theme now (the Inbox updates at once) and save it shortly after. */
 export function setChatTheme(next: Partial<ChatThemePref>): Promise<boolean> {
@@ -650,7 +674,7 @@ function ChatThemePicker({ open, chat }: { open: boolean; chat: PickerChat }) {
                   For <span className="text-zinc-300">{forOne.name}</span> only · customers never see it
                 </>
               ) : (
-                'For all your chats · customers never see it'
+                'For all your chats in this project · customers never see it'
               )}
             </div>
           </div>
@@ -704,8 +728,8 @@ function ChatThemePicker({ open, chat }: { open: boolean; chat: PickerChat }) {
                   <span className="block text-[11.5px] text-zinc-500">
                     {allChats
                       ? otherChats
-                        ? `Every chat, including ${otherChats} with ${otherChats === 1 ? 'its' : 'their'} own theme`
-                        : 'Every chat gets this look'
+                        ? `Every chat in this project, including ${otherChats} with ${otherChats === 1 ? 'its' : 'their'} own theme`
+                        : 'Every chat in this project gets this look'
                       : `Only ${chat.name} changes`}
                   </span>
                 </span>

@@ -149,7 +149,7 @@ async def test_projects_are_separate(api_client: AsyncClient, db_session: AsyncS
 
 
 def test_search_ranks_titles_and_forgives_typos() -> None:
-    from app.services.help_site import search
+    from app.services.help_search import SearchIndex, find
 
     def art(i: int, title: str, body: str) -> HelpArticle:
         return HelpArticle(
@@ -160,6 +160,7 @@ def test_search_ranks_titles_and_forgives_typos() -> None:
             published_title=title,
             published_description="",
             published_body_html=f"<p>{body}</p>",
+            published_at_ms=1,
         )
 
     arts = [
@@ -167,11 +168,19 @@ def test_search_ranks_titles_and_forgives_typos() -> None:
         art(2, "How long does delivery take?", "Orders arrive in 3 to 5 days."),
         art(3, "Returns", "Returns are free. Delivery partner collects the parcel."),
     ]
-    assert [h.article.id for h in search(arts, "delivery")][:2] == [2, 3]
-    assert search(arts, "delivry time")[0].article.id == 2  # typo
-    assert search(arts, "upi")[0].article.id == 1
-    assert "UPI" in search(arts, "upi")[0].snippet
-    assert search(arts, "zzzz") == []
+    index = SearchIndex()
+    for a in arts:
+        index.add(a, a.published_body_html or "")
+
+    def ids(query: str) -> list[int]:
+        return [a.id for a, _ in find(index.snapshot(), arts, query)[0]]
+
+    assert ids("delivery")[:2] == [2, 3]
+    assert ids("delivry time")[0] == 2  # typo
+    assert ids("upi")[0] == 1
+    assert ids("zzzz") == []
+    # Only among the articles this reader may see.
+    assert [a.id for a, _ in find(index.snapshot(), arts[2:], "delivery")[0]] == [3]
 
 
 def test_heading_ids_for_table_of_contents() -> None:

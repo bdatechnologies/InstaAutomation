@@ -1,10 +1,13 @@
 """Help Center editing for the dashboard: collections, articles, publishing and versions."""
 
-from typing import Any
+import logging
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field
-from sqlalchemy import select
+from pydantic import BaseModel, Field, StringConstraints
+from redis.exceptions import RedisError
+from sqlalchemy import case, delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_project, require_ai
@@ -29,6 +32,7 @@ from app.services import help_site as site
 from app.services.audit import audited
 from app.services.bot.crawler import validate_public_url
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/help", tags=["help-center"])
 
 ICONS = {
@@ -38,11 +42,16 @@ ICONS = {
 }
 
 
-async def _queue_bot_sync(request: Request, article_id: int) -> None:
-    """Ask the worker to refresh the chatbot's copy. Publishing still works if it's down."""
+async def _queue_bot_sync(request: Request) -> None:
+    """Ask the worker to learn what was published. It finds out itself which articles, and looks
+    every minute too, so publishing works (and nothing is forgotten) while it is down."""
     pool = getattr(request.app.state, "arq", None)
-    if pool is not None:
-        await pool.enqueue_job("sync_help_article_job", article_id)
+    if pool is None:
+        return
+    try:
+        await pool.enqueue_job("learn_help_articles_job")
+    except (RedisError, OSError):
+        logger.warning("could not tell the worker about new help articles")
 
 
 def _collection_out(c: HelpCollection, count: int = 0) -> dict[str, Any]:
@@ -57,7 +66,9 @@ def _collection_out(c: HelpCollection, count: int = 0) -> dict[str, Any]:
     }
 
 
-def _article_out(project: Project, a: HelpArticle, full: bool = False) -> dict[str, Any]:
+def _article_out(
+    project: Project, a: HelpArticle, full: bool = False, changed: bool | None = None
+) -> dict[str, Any]:
     out: dict[str, Any] = {
         "id": a.id,
         "collection_id": a.collection_id,
@@ -66,8 +77,8 @@ def _article_out(project: Project, a: HelpArticle, full: bool = False) -> dict[s
         "title": a.title,
         "description": a.description,
         "position": a.position,
-        "status": "published" if hc.is_published(a) else "draft",
-        "has_unpublished_changes": hc.has_unpublished_changes(a),
+        "status": "published" if a.published_at_ms is not None else "draft",
+        "has_unpublished_changes": hc.has_unpublished_changes(a) if changed is None else changed,
         "author": a.author,
         "views": a.views,
         "helpful": a.helpful,
@@ -78,11 +89,12 @@ def _article_out(project: Project, a: HelpArticle, full: bool = False) -> dict[s
         "published_at_ms": a.published_at_ms,
         "updated_at_ms": a.updated_at_ms,
         "url": hc.article_url(project, a)
-        if project.help_slug and hc.is_published(a) and not a.internal
+        if project.help_slug and a.published_at_ms is not None and not a.internal
         else None,
     }
     if full:
         out["body_html"] = a.body_html
+        out["rev"] = hc.revision(a)
     return out
 
 
@@ -153,9 +165,16 @@ async def overview(
             .order_by(HelpCollection.position, HelpCollection.id)
         )
     ).all()
+    # The database compares the texts: reading them all here took megabytes for a list of titles.
+    changed = HelpArticle.published_at_ms.is_not(None) & (
+        (HelpArticle.title != HelpArticle.published_title)
+        | (HelpArticle.description != func.coalesce(HelpArticle.published_description, ""))
+        | (HelpArticle.body_html != HelpArticle.published_body_html)
+    )
     articles = (
-        await db.scalars(
-            select(HelpArticle)
+        await db.execute(
+            select(HelpArticle, func.coalesce(changed, False))
+            .options(*site.LISTED)
             .where(HelpArticle.project_id == project.id)
             .order_by(HelpArticle.position, HelpArticle.id)
         )
@@ -171,7 +190,7 @@ async def overview(
         "help_url": hc.help_home_url(project) if project.help_slug else None,
         "collections": [_collection_out(c, counts.get(c.id, 0)) for c in collections],
         "sections": [_section_out(s) for s in sections],
-        "articles": [_article_out(project, a) for a in articles],
+        "articles": [_article_out(project, a, changed=bool(edited)) for a, edited in articles],
     }
 
 
@@ -206,15 +225,14 @@ class SiteSettingsIn(BaseModel):
 @router.put("/settings")
 async def save_site_settings(
     body: SiteSettingsIn,
-    request: Request,
     project: Project = Depends(get_project),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    await hc.hold(db, project)
     try:
         project.help_settings = site.clean_site_settings(body.settings)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    moved = False
     if body.slug is not None:
         wanted = hc.slugify(body.slug, "")[:40]
         if len(wanted) < 2:
@@ -226,25 +244,23 @@ async def save_site_settings(
             if taken is not None:
                 raise HTTPException(status_code=400, detail="That address is already taken.")
             project.help_slug = wanted
-            moved = True
-    await db.commit()
-    if moved:  # the bot's links point at the old address
-        for aid in (
-            await db.scalars(
-                select(HelpArticle.id).where(
-                    HelpArticle.project_id == project.id, HelpArticle.knowledge_doc_id.is_not(None)
-                )
-            )
-        ).all():
-            await _queue_bot_sync(request, aid)
+            await hc.move_links(db, project)
+    try:
+        await db.commit()
+    except IntegrityError as exc:  # another project took it at this very moment
+        await db.rollback()
+        raise HTTPException(status_code=400, detail="That address is already taken.") from exc
     return _settings_out(project)
 
 
 # --- collections ---------------------------------------------------------------------------
 
 
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+
+
 class CollectionIn(BaseModel):
-    title: str = Field(min_length=1, max_length=120)
+    title: Name
     description: str = Field(default="", max_length=400)
     icon: str = Field(default="book", max_length=32)
 
@@ -255,6 +271,7 @@ async def create_collection(
     project: Project = Depends(get_project),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    await hc.hold(db, project)
     at = hc.now_ms()
     last = await db.scalar(
         select(HelpCollection.position)
@@ -284,6 +301,7 @@ async def update_collection(
     project: Project = Depends(get_project),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    await hc.hold(db, project)
     c = await _collection(db, project, cid)
     assert c is not None
     if body.title.strip() != c.title:
@@ -306,14 +324,14 @@ async def delete_collection(
     cid: int, project: Project = Depends(get_project), db: AsyncSession = Depends(get_db)
 ) -> None:
     """Deletes the collection only; its articles move to "No collection"."""
+    await hc.hold(db, project)
     c = await _collection(db, project, cid)
-    for a in (
-        await db.scalars(select(HelpArticle).where(HelpArticle.collection_id == cid))
-    ).all():
-        a.collection_id = None
-        a.section_id = None
-    for s in (await db.scalars(select(HelpSection).where(HelpSection.collection_id == cid))).all():
-        await db.delete(s)
+    await db.execute(
+        update(HelpArticle)
+        .where(HelpArticle.collection_id == cid)
+        .values(collection_id=None, section_id=None)
+    )
+    await db.execute(delete(HelpSection).where(HelpSection.collection_id == cid))
     await db.delete(c)
     await db.commit()
 
@@ -343,7 +361,7 @@ async def order_collections(
 
 
 class SectionIn(BaseModel):
-    title: str = Field(min_length=1, max_length=120)
+    title: Name
 
 
 class SectionCreate(SectionIn):
@@ -356,6 +374,7 @@ async def create_section(
     project: Project = Depends(get_project),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    await hc.hold(db, project)
     await _collection(db, project, body.collection_id)
     last = await db.scalar(
         select(HelpSection.position)
@@ -405,9 +424,11 @@ async def delete_section(
     sid: int, project: Project = Depends(get_project), db: AsyncSession = Depends(get_db)
 ) -> None:
     """Deletes the heading only; its articles stay in the collection."""
+    await hc.hold(db, project)
     s = await _own_section(db, project, sid)
-    for a in (await db.scalars(select(HelpArticle).where(HelpArticle.section_id == sid))).all():
-        a.section_id = None
+    await db.execute(
+        update(HelpArticle).where(HelpArticle.section_id == sid).values(section_id=None)
+    )
     await db.delete(s)
     await db.commit()
 
@@ -455,15 +476,16 @@ async def order_articles(
 ) -> dict[str, bool]:
     """Sets the order inside one collection (or one of its sections); articles dragged in from
     elsewhere move here."""
+    await hc.hold(db, project)
     await _collection(db, project, body.collection_id)
     await _section(db, project, body.section_id, body.collection_id)
     rows = {
         a.id: a
         for a in (
             await db.scalars(
-                select(HelpArticle).where(
-                    HelpArticle.project_id == project.id, HelpArticle.id.in_(body.ids)
-                )
+                select(HelpArticle)
+                .options(*site.LISTED)
+                .where(HelpArticle.project_id == project.id, HelpArticle.id.in_(body.ids))
             )
         ).all()
     }
@@ -578,6 +600,8 @@ async def import_start(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if url not in urls:
             urls.append(url)
+    if not await importer.claim(project.id):  # someone else pressed it at the same moment
+        raise HTTPException(status_code=409, detail="An import is already running.")
     current = await importer.get_status(project.id)
     if current and current.get("running"):
         started = int(current.get("started_at_ms") or 0)
@@ -626,6 +650,7 @@ async def create_article(
     db: AsyncSession = Depends(get_db),
     admin: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
+    await hc.hold(db, project, readers_see_it=False)
     await _collection(db, project, body.collection_id)
     await _section(db, project, body.section_id, body.collection_id)
     at = hc.now_ms()
@@ -684,6 +709,7 @@ async def article_from_answer(
 async def _save_draft(
     db: AsyncSession, project: Project, admin: dict[str, Any], draft: help_ai.ChatDraft
 ) -> dict[str, Any]:
+    await hc.hold(db, project, readers_see_it=False)
     at = hc.now_ms()
     a = HelpArticle(
         project_id=project.id,
@@ -769,13 +795,22 @@ class ArticleUpdate(BaseModel):
     internal: bool | None = None  # team-only: takes effect at once, no Publish needed
     # Who can read it: everyone | signed_in (verified customers) | team. Also immediate.
     audience: str | None = Field(default=None, pattern="^(everyone|signed_in|team)$")
+    # `rev` of the text this person was editing, so a teammate's newer one isn't overwritten.
+    seen_rev: str | None = Field(default=None, max_length=32)
+
+
+CLASH = "Someone else changed this article while you were editing it."
+
+
+def _check_seen(a: HelpArticle, seen_rev: str | None) -> None:
+    if seen_rev is not None and seen_rev != hc.revision(a):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=CLASH)
 
 
 @router.patch("/articles/{article_id}")
 async def update_article(
     article_id: int,
     body: ArticleUpdate,
-    request: Request,
     project: Project = Depends(get_project),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
@@ -783,7 +818,12 @@ async def update_article(
 
     The internal switch is the exception: hiding an article from customers is immediate.
     """
+    body_html = hc.clean_html(body.body_html) if body.body_html is not None else None
+    seen = body.move or body.slug is not None or body.internal is not None or body.audience
+    await hc.hold(db, project, readers_see_it=bool(seen))  # typing changes only the draft
     a = await _article(db, project, article_id)
+    if any(x is not None for x in (body.title, body.description, body_html)):
+        _check_seen(a, body.seen_rev)
     before = hc.audience(a)
     if body.internal is not None:
         a.internal = body.internal
@@ -799,8 +839,8 @@ async def update_article(
             a.slug = await hc.unique_slug(db, HelpArticle, project.id, hc.slugify(a.title), a.id)
     if body.description is not None:
         a.description = body.description.strip()
-    if body.body_html is not None:
-        a.body_html = hc.clean_html(body.body_html)
+    if body_html is not None:
+        a.body_html = body_html
     if body.slug is not None:
         a.slug = await hc.unique_slug(db, HelpArticle, project.id, hc.slugify(body.slug), a.id)
     if body.move:
@@ -809,11 +849,9 @@ async def update_article(
         a.collection_id = body.collection_id
         a.section_id = body.section_id
     a.updated_at_ms = hc.now_ms()
-    if visibility_changed and a.knowledge_doc_id is not None:
-        await hc.set_doc_internal(db, project, a)
+    if (visibility_changed or body.slug is not None) and a.knowledge_doc_id is not None:
+        await hc.set_doc_internal(db, project, a)  # who may hear it, and the link the bot shows
     await db.commit()
-    if visibility_changed and hc.is_published(a):
-        await _queue_bot_sync(request, a.id)  # fixes the source link the bot shows
     return _article_out(project, a, full=True)
 
 
@@ -821,18 +859,21 @@ async def update_article(
 async def publish_article(
     article_id: int,
     request: Request,
+    seen_rev: str | None = None,
     project: Project = Depends(get_project),
     db: AsyncSession = Depends(get_db),
     admin: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
+    await hc.hold(db, project)
     a = await _article(db, project, article_id)
+    _check_seen(a, seen_rev)
     if not a.title.strip():
         raise HTTPException(status_code=400, detail="Give the article a title first.")
-    if not hc.html_to_text(a.body_html):
+    if not hc.has_content(a.body_html):
         raise HTTPException(status_code=400, detail="The article is empty.")
     await hc.publish(db, project, a, str(admin.get("sub") or ""))
     await db.commit()
-    await _queue_bot_sync(request, a.id)
+    await _queue_bot_sync(request)
     return _article_out(project, a, full=True)
 
 
@@ -840,6 +881,7 @@ async def publish_article(
 async def unpublish_article(
     article_id: int, project: Project = Depends(get_project), db: AsyncSession = Depends(get_db)
 ) -> dict[str, Any]:
+    await hc.hold(db, project)
     a = await _article(db, project, article_id)
     a.published_title = a.published_description = a.published_body_html = None
     a.published_at_ms = None
@@ -853,6 +895,7 @@ async def discard_changes(
     article_id: int, project: Project = Depends(get_project), db: AsyncSession = Depends(get_db)
 ) -> dict[str, Any]:
     """Throw away unpublished edits and go back to the live version."""
+    await hc.hold(db, project, readers_see_it=False)
     a = await _article(db, project, article_id)
     if hc.is_published(a):
         a.title = a.published_title or ""
@@ -869,6 +912,7 @@ async def discard_changes(
 async def delete_article(
     article_id: int, project: Project = Depends(get_project), db: AsyncSession = Depends(get_db)
 ) -> None:
+    await hc.hold(db, project)
     a = await _article(db, project, article_id)
     await hc.drop_from_bot(db, project, a)
     await db.delete(a)
@@ -897,6 +941,7 @@ async def bulk_articles(
 ) -> dict[str, Any]:
     """Publish, unpublish, move, change who can see, or delete many articles in one go.
     Articles that can't be published (no title or no text) are skipped, with the reason."""
+    await hc.hold(db, project)
     if body.action == "move":
         await _collection(db, project, body.collection_id)
     if body.action == "audience" and body.audience is None:
@@ -911,21 +956,19 @@ async def bulk_articles(
     author = str(admin.get("sub") or "")
     done = 0
     skipped: list[dict[str, Any]] = []
-    to_sync: list[int] = []
     for a in rows:
         name = a.title or "Untitled article"
         if body.action == "publish":
             if not a.title.strip():
                 skipped.append({"id": a.id, "title": name, "reason": "It has no title"})
                 continue
-            if not hc.html_to_text(a.body_html):
+            if not hc.has_content(a.body_html):
                 skipped.append({"id": a.id, "title": name, "reason": "It is empty"})
                 continue
             if hc.is_published(a) and not hc.has_unpublished_changes(a):
                 done += 1  # already live as it is
                 continue
             await hc.publish(db, project, a, author)
-            to_sync.append(a.id)
         elif body.action == "unpublish":
             if hc.is_published(a):
                 a.published_title = a.published_description = a.published_body_html = None
@@ -942,15 +985,13 @@ async def bulk_articles(
             a.signed_in_only = body.audience == "signed_in"
             if hc.audience(a) != before and a.knowledge_doc_id is not None:
                 await hc.set_doc_internal(db, project, a)
-                if hc.is_published(a):
-                    to_sync.append(a.id)
         else:  # delete
             await hc.drop_from_bot(db, project, a)
             await db.delete(a)
         done += 1
     await db.commit()
-    for aid in to_sync:
-        await _queue_bot_sync(request, aid)
+    if body.action == "publish":
+        await _queue_bot_sync(request)
     return {"done": done, "skipped": skipped}
 
 
@@ -1032,6 +1073,7 @@ async def restore_version(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Copies an old version into the editor. It goes live only when published again."""
+    await hc.hold(db, project, readers_see_it=False)
     a = await _article(db, project, article_id)
     v = await db.scalar(
         select(HelpArticleVersion).where(
@@ -1058,49 +1100,62 @@ async def help_stats(
     """What people search for (and don't find), and how articles are doing."""
     days = max(1, min(days, 365))
     since = hc.now_ms() - days * 86_400_000
-    rows = (
+    mine = (HelpSearch.project_id == project.id, HelpSearch.created_at_ms >= since)
+    groups = (
+        select(
+            func.count().label("count"),
+            func.max(HelpSearch.id).label("last"),
+        )
+        .where(*mine)
+        .group_by(HelpSearch.query_key)
+    ).subquery()
+
+    async def asked(*only: Any) -> list[dict[str, Any]]:
+        """The searches made most often, in the words and with the result of the last time."""
+        rows = await db.execute(
+            select(HelpSearch.query, groups.c.count, HelpSearch.results)
+            .join(groups, groups.c.last == HelpSearch.id)
+            .where(*only)
+            .order_by(groups.c.count.desc(), groups.c.last.desc())
+            .limit(15)
+        )
+        return [{"query": q, "count": n, "results": found} for q, n, found in rows.all()]
+
+    searches, nothing = (
         await db.execute(
-            select(HelpSearch.query_key, HelpSearch.query, HelpSearch.results)
-            .where(HelpSearch.project_id == project.id, HelpSearch.created_at_ms >= since)
-            .order_by(HelpSearch.id.desc())
-            .limit(20_000)
+            select(
+                func.count(), func.coalesce(func.sum(case((HelpSearch.results == 0, 1), else_=0)), 0)
+            ).where(*mine)
         )
-    ).all()
-    groups: dict[str, dict[str, Any]] = {}
-    for key, query, results in rows:
-        g = groups.setdefault(key, {"query": query, "count": 0, "results": results})
-        g["count"] += 1
-    ranked = sorted(groups.values(), key=lambda g: -g["count"])
-    articles = (
-        await db.scalars(
-            select(HelpArticle).where(
-                HelpArticle.project_id == project.id,
-                HelpArticle.published_body_html.is_not(None),
-                HelpArticle.internal.is_(False),  # stats are about the public help site
-            )
-        )
-    ).all()
+    ).one()
+    articles = await site.published_articles(db, project, signed_in=True, fresh=True)
 
     # Daily views: the last 12 weeks for the chart, and each article's views in this period.
     today = hc.epoch_day(hc.now_ms())
     first_day = today - 7 * 12 + 1
-    day_rows = (
-        await db.execute(
-            select(HelpArticleView.article_id, HelpArticleView.day, HelpArticleView.views).where(
-                HelpArticleView.project_id == project.id,
-                HelpArticleView.day >= min(first_day, today - days + 1),
-            )
-        )
-    ).all()
+    view = HelpArticleView
     weekly = [0] * 12
-    period_views: dict[int, int] = {}
-    for article_id, day, n in day_rows:
-        if day >= first_day:
-            weekly[(day - first_day) // 7] += n
-        if day > today - days:
-            period_views[article_id] = period_views.get(article_id, 0) + n
+    for day, n in (
+        await db.execute(
+            select(view.day, func.sum(view.views))
+            .where(view.project_id == project.id, view.day >= first_day)
+            .group_by(view.day)
+        )
+    ).all():
+        if day <= today:
+            weekly[(day - first_day) // 7] += int(n)
+    period_views: dict[int, int] = {
+        article_id: int(n)
+        for article_id, n in (
+            await db.execute(
+                select(view.article_id, func.sum(view.views))
+                .where(view.project_id == project.id, view.day > today - days)
+                .group_by(view.article_id)
+            )
+        ).all()
+    }
 
-    def card(a: HelpArticle) -> dict[str, Any]:
+    def card(a: site.Listed) -> dict[str, Any]:
         rated = a.helpful + a.not_helpful
         return {
             "id": a.id,
@@ -1115,8 +1170,8 @@ async def help_stats(
     rated = [a for a in articles if a.helpful + a.not_helpful >= 3]
     return {
         "days": days,
-        "searches": len(rows),
-        "no_result_searches": sum(1 for r in rows if r[2] == 0),
+        "searches": searches,
+        "no_result_searches": int(nothing),
         "views": sum(a.views for a in articles),
         "period_views": sum(period_views.values()),
         # Oldest first, one bar per 7 days (UTC days), the last bar ending today.
@@ -1126,8 +1181,8 @@ async def help_stats(
         ],
         "helpful": sum(a.helpful for a in articles),
         "not_helpful": sum(a.not_helpful for a in articles),
-        "top_searches": ranked[:15],
-        "missing": [g for g in ranked if g["results"] == 0][:15],
+        "top_searches": await asked(),
+        "missing": await asked(HelpSearch.results == 0),
         "top_articles": [
             card(a)
             for a in sorted(articles, key=lambda a: (-period_views.get(a.id, 0), -a.views))[:8]

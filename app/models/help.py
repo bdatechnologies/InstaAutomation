@@ -144,7 +144,10 @@ class HelpArticleView(Base):
     """How many times an article was read on one day (for the weekly chart)."""
 
     __tablename__ = "help_article_views"
-    __table_args__ = (UniqueConstraint("article_id", "day", name="uq_help_article_views_day"),)
+    __table_args__ = (
+        UniqueConstraint("article_id", "day", name="uq_help_article_views_day"),
+        Index("idx_help_article_views_day", "project_id", "day"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     project_id: Mapped[int] = mapped_column(

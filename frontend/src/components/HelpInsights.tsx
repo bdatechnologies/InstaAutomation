@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Eye, Loader2, Search, SearchX, ThumbsDown, ThumbsUp } from 'lucide-react';
 import { BonePage } from './Skeleton';
 import { SlidingPill } from './SlidingPill';
-import { api } from '../api';
+import { problemText, tryApi as api } from '../api';
 
 interface Group {
   query: string;
@@ -118,12 +118,16 @@ export function HelpInsights({
 }) {
   const [days, setDays] = useState(30);
   const [stats, setStats] = useState<Stats | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
     setStats(null);
+    setProblem(null);
     void api(`/api/help/stats?days=${days}`).then(async (r) => {
-      if (alive && r.ok) setStats(await r.json());
+      if (!alive) return;
+      if (r.ok) setStats(await r.json());
+      else setProblem(await problemText(r));
     });
     return () => {
       alive = false;
@@ -149,7 +153,9 @@ export function HelpInsights({
           </button>
         ))}
       </div>
-      {!stats ? (
+      {problem ? (
+        <p role="alert" className="text-sm text-rose-300 py-2">{problem}</p>
+      ) : !stats ? (
         <BonePage label="Loading insights" />
       ) : (
         <>

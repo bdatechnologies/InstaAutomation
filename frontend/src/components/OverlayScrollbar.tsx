@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { keepScroll } from '../reloadMemory';
 
 /** The line is only 2px, so this much counts as being on it; once grown, the whole bar does. */
@@ -23,7 +24,10 @@ type ElRef = { readonly current: HTMLElement | null };
  * can be grabbed for as long as it shows, a little beside the line too, and grows while held.
  *
  * Put it inside the scroll area (which needs `relative` and `no-scrollbar` to hide the real bar).
- * Without `scrollRef` it uses the element it sits in.
+ * Without `scrollRef` it uses the element it sits in, and moves itself out, beside that element:
+ * inside, it rides along with the content and has to be pushed back on every frame. The screen gets
+ * that push one frame late, so at 90px a frame the bar jumped by 90px. Beside it, being a frame
+ * late is a fraction of a pixel. (A scroll area that floats itself, like a menu, keeps it inside.)
  */
 export default function OverlayScrollbar({
   scrollRef,
@@ -46,6 +50,24 @@ export default function OverlayScrollbar({
   keepFromEnd?: boolean;
 }) {
   const thumbRef = useRef<HTMLElement | null>(null);
+  /** Without `scrollRef`: a mark in the scroll area, and where the bar itself lives. */
+  const markRef = useRef<HTMLElement | null>(null);
+  const [home, setHome] = useState<HTMLElement | null>(null);
+  const scroller = useCallback(() => scrollRef?.current ?? markRef.current?.parentElement ?? null, [scrollRef]);
+  useLayoutEffect(() => {
+    const el = scrollRef ? null : markRef.current?.parentElement;
+    if (!el) return;
+    const { position, zIndex } = getComputedStyle(el);
+    if (!el.parentElement || position === 'absolute' || position === 'fixed' || zIndex !== 'auto') {
+      setHome(el);
+      return;
+    }
+    const beside = document.createElement('div');
+    beside.className = 'absolute pointer-events-none z-20';
+    el.parentElement.insertBefore(beside, el);
+    setHome(beside);
+    return () => beside.remove();
+  }, [scrollRef]);
   const [scrolling, setScrolling] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [near, setNear] = useState(false);
@@ -56,8 +78,18 @@ export default function OverlayScrollbar({
 
   useEffect(() => {
     const thumb = thumbRef.current;
-    const el = scrollRef?.current ?? thumb?.parentElement;
+    const el = scroller();
     if (!el || !thumb) return;
+    /** Lay the bar's own box over the scroll area. */
+    const cover = () => {
+      if (!home || home === el) return;
+      home.style.width = `${el.offsetWidth}px`;
+      home.style.height = `${el.offsetHeight}px`;
+      const [a, b] = [el.getBoundingClientRect(), home.getBoundingClientRect()];
+      const zoom = a.width / el.offsetWidth || 1; // growing into place
+      home.style.left = `${(parseFloat(home.style.left) || 0) + (a.left - b.left) / zoom}px`;
+      home.style.top = `${(parseFloat(home.style.top) || 0) + (a.top - b.top) / zoom}px`;
+    };
     // The browser moves the bar in the same step as the content. Moving it from a scroll event
     // comes a moment later, so the bar slipped along with the content and jumped back.
     let ride: Animation | null = null;
@@ -87,16 +119,16 @@ export default function OverlayScrollbar({
       const key = `${scrollable}|${end}`;
       if (key === rideKey) return;
       rideKey = key;
-      const before = ride;
-      ride = thumb.animate(
-        { transform: [`translateY(${topInset}px)`, `translateY(${end}px)`] },
-        { fill: 'both', timeline: new ScrollTimelineOf({ source: el, axis: 'block' }) },
-      );
-      before?.cancel();
+      const path = { transform: [`translateY(${topInset}px)`, `translateY(${end}px)`] };
+      // A new animation only starts a frame later, and until then the bar was gone: a list that
+      // grows while scrolling made it flicker. So the one it has gets a new path.
+      if (ride) (ride.effect as KeyframeEffect).setKeyframes(path);
+      else ride = thumb.animate(path, { fill: 'both', timeline: new ScrollTimelineOf({ source: el, axis: 'block' }) });
     };
     let hideTimer: number | undefined;
     let mouse: { x: number; y: number } | null = null;
     let on = false;
+    let lastScroll = 0;
     const checkMouse = () => {
       const bar = thumb.getBoundingClientRect();
       on =
@@ -108,6 +140,9 @@ export default function OverlayScrollbar({
       setNear(on);
     };
     const onScroll = () => {
+      const now = performance.now();
+      if (now - lastScroll > 300) cover(); // the area may have moved since
+      lastScroll = now;
       place();
       if (mouse) checkMouse(); // the bar moved, maybe away from the mouse
       setScrolling(true);
@@ -116,10 +151,14 @@ export default function OverlayScrollbar({
     };
     const enter = (e: PointerEvent) => {
       if (e.pointerType === 'touch') return;
+      cover();
       place();
       setHovered(true);
     };
-    const leave = () => {
+    const leave = (e: PointerEvent) => {
+      // From the list onto its bar beside it, or back: still the same area.
+      const to = e.relatedTarget;
+      if (to instanceof Node && (el.contains(to) || thumb.contains(to))) return;
       setHovered(false);
       mouse = null;
       checkMouse();
@@ -132,16 +171,28 @@ export default function OverlayScrollbar({
     };
     // After the content changed: the bar must not count, or it keeps shorter content tall.
     const measure = () => {
-      thumb.style.display = 'none';
+      if (el.contains(thumb)) thumb.style.display = 'none';
+      cover();
       place();
     };
+    cover();
     place();
-    // When the bar lives outside the scroller, listen on its parent so hovering the bar stays active.
-    const hoverEl = el.contains(thumb) ? el : (thumb.parentElement ?? el);
+    // When the bar lives outside the scroller, hovering the bar counts too.
+    const hovers = el.contains(thumb) ? [el] : home ? [el, thumb] : [thumb.parentElement ?? el];
     el.addEventListener('scroll', onScroll, { passive: true });
-    hoverEl.addEventListener('pointerenter', enter);
-    hoverEl.addEventListener('pointerleave', leave);
-    hoverEl.addEventListener('pointermove', move, { passive: true });
+    hovers.forEach((h) => {
+      h.addEventListener('pointerenter', enter);
+      h.addEventListener('pointerleave', leave);
+      h.addEventListener('pointermove', move, { passive: true });
+    });
+    // Beside the list, a wheel turned on the bar would not reach the list by itself.
+    const wheel = (e: WheelEvent) => {
+      if (el.contains(thumb)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      el.scrollTop += e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+    };
+    thumb.addEventListener('wheel', wheel, { passive: false });
     // Content opening or closing (folded groups) changes the scroll height.
     // While the area or its content is changing size bit by bit, only once that is done: measuring
     // on every frame lays the list out each time.
@@ -160,7 +211,7 @@ export default function OverlayScrollbar({
         measure();
         return;
       }
-      if (shorter) thumb.style.display = 'none'; // it would hold the shrinking content open
+      if (shorter && el.contains(thumb)) thumb.style.display = 'none'; // it would hold the shrinking content open
       settle = window.setTimeout(measure, 90);
     });
     // Never the bar itself: placing it would report a change, placing it again, on every frame.
@@ -176,19 +227,22 @@ export default function OverlayScrollbar({
       window.clearTimeout(hideTimer);
       window.clearTimeout(settle);
       el.removeEventListener('scroll', onScroll);
-      hoverEl.removeEventListener('pointerenter', enter);
-      hoverEl.removeEventListener('pointerleave', leave);
-      hoverEl.removeEventListener('pointermove', move);
+      hovers.forEach((h) => {
+        h.removeEventListener('pointerenter', enter);
+        h.removeEventListener('pointerleave', leave);
+        h.removeEventListener('pointermove', move);
+      });
+      thumb.removeEventListener('wheel', wheel);
       ro.disconnect();
       mo.disconnect();
       ride?.cancel();
     };
-  }, [scrollRef, topInset, bottomInset]);
+  }, [scroller, home, topInset, bottomInset]);
 
   useEffect(() => {
-    const el = scrollRef?.current ?? thumbRef.current?.parentElement;
+    const el = scroller();
     return keep && el ? keepScroll(el, keep, keepFromEnd) : undefined;
-  }, [scrollRef, keep, keepFromEnd]);
+  }, [scroller, keep, keepFromEnd]);
 
   const grab = (e: ReactPointerEvent<HTMLElement>) => {
     if (e.button !== 0) return;
@@ -200,7 +254,7 @@ export default function OverlayScrollbar({
   };
   const drag = (e: ReactPointerEvent<HTMLElement>) => {
     const thumb = thumbRef.current;
-    const el = scrollRef?.current ?? thumb?.parentElement;
+    const el = scroller();
     if (grabbedAt === null || !el || !thumb) return;
     const tap = tapRef.current;
     if (tap && Math.abs(e.clientY - tap.y) < 4) return;
@@ -229,9 +283,9 @@ export default function OverlayScrollbar({
   const dragging = grabbedAt !== null;
   const wide = near || dragging;
 
-  return (
-    <Tag
-      ref={(el: HTMLElement | null) => {
+  const bar = (
+    <div
+      ref={(el: HTMLDivElement | null) => {
         thumbRef.current = el;
       }}
       aria-hidden
@@ -248,13 +302,28 @@ export default function OverlayScrollbar({
       } pointer-coarse:w-6 pointer-coarse:touch-none ${
         scrolling || dragging ? 'pointer-coarse:pointer-events-auto' : ''
       } ${scrolling || hovered || dragging ? 'opacity-100' : 'opacity-0'}`}
-      style={{ display: 'none', listStyle: 'none' }}
+      style={{ display: 'none' }}
     >
       <span
         className={`absolute inset-y-0 rounded-full transition-[width,right,background-color] duration-150 ease-out ${
           wide ? 'right-[2px] w-[7px]' : 'right-0 w-[2px] pointer-coarse:right-[2px] pointer-coarse:w-[3px]'
         } ${dragging ? 'bg-zinc-400/80' : wide ? 'bg-zinc-400/60' : 'bg-zinc-400/40'}`}
       />
-    </Tag>
+    </div>
+  );
+  if (scrollRef) return bar;
+  return (
+    <>
+      <Tag
+        ref={(el: HTMLElement | null) => {
+          markRef.current = el;
+        }}
+        hidden
+        aria-hidden
+        contentEditable={false}
+        className="overlay-bar"
+      />
+      {home && createPortal(bar, home)}
+    </>
   );
 }

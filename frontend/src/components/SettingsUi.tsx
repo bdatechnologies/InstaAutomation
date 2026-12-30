@@ -107,7 +107,7 @@ export function InfoTip({ text }: { text: string }) {
               top: pos?.top ?? 0,
               visibility: pos ? 'visible' : 'hidden',
             }}
-            className="ios-infotip fixed z-[1000] w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl px-3.5 py-2.5 text-xs font-normal leading-relaxed backdrop-blur-2xl"
+            className="ios-infotip fixed z-[1000] w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl px-3.5 py-2.5 text-xs font-normal leading-relaxed"
           >
             {text}
           </span>,

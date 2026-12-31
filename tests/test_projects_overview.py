@@ -28,7 +28,13 @@ async def test_overview_counts_per_project(
 
     db_session.add_all(
         [
-            Lead(project_id=shop.id, subscriber_id="web:1", channel="web", needs_human=True),
+            Lead(
+                project_id=shop.id,
+                subscriber_id="web:1",
+                channel="web",
+                needs_human=True,
+                last_inbound_at=now,
+            ),
             Lead(project_id=shop.id, subscriber_id="web:2", channel="web"),
             Lead(
                 project_id=shop.id,
@@ -37,7 +43,12 @@ async def test_overview_counts_per_project(
                 needs_human=True,
                 conversation_status="closed",  # closed: doesn't need a reply
             ),
-            Lead(project_id=quiet.id, subscriber_id="ig1", channel="instagram"),
+            Lead(
+                project_id=quiet.id,
+                subscriber_id="ig1",
+                channel="instagram",
+                last_inbound_at=now,
+            ),
         ]
     )
     await db_session.flush()

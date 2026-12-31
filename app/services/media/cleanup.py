@@ -76,14 +76,30 @@ async def conversation_media(
     return await _with_cached(db, rows)
 
 
-async def project_media(db: AsyncSession, project: Project) -> tuple[list[str], list[str]]:
-    """Every Cloudinary file of a project: chats, automations, help center, tickets and settings."""
-    rows = (
-        await db.execute(
-            select(Message.attachments, Message.mid).where(Message.project_id == project.id)
+async def project_media(db: AsyncSession, project: Project) -> list[str]:
+    """Every Cloudinary file of a project that is about to be deleted: chats, automations, help
+    center, tickets and settings. Drops the records of its saved Instagram copies too.
+
+    The database picks out the few messages with a file: loading them all here made everyone
+    wait for seconds."""
+    urls: list[str] = []
+    for attachments in (
+        await db.scalars(
+            select(Message.attachments).where(
+                Message.project_id == project.id,
+                cast(Message.attachments, String).contains("res.cloudinary.com"),
+            )
         )
-    ).all()
-    urls, mids = await _with_cached(db, rows)
+    ).all():
+        urls += attachment_urls(attachments)
+    mids = select(Message.mid).where(Message.project_id == project.id, Message.mid.is_not(None))
+    saved = await db.scalars(select(MediaCache.cloudinary_url).where(MediaCache.mid.in_(mids)))
+    urls += [u for u in saved.all() if u]
+    await db.execute(
+        delete(MediaCache)
+        .where(MediaCache.mid.in_(mids))
+        .execution_options(synchronize_session=False)
+    )
     for draft, published in (
         await db.execute(
             select(Flow.draft_graph, Flow.published_graph).where(Flow.project_id == project.id)
@@ -125,7 +141,7 @@ async def project_media(db: AsyncSession, project: Project) -> tuple[list[str], 
     for settings_blob in (project.widget_settings, project.help_settings):
         if settings_blob:
             urls += _URL_IN_TEXT.findall(json.dumps(settings_blob))
-    return list(dict.fromkeys(urls)), mids
+    return list(dict.fromkeys(urls))
 
 
 async def _with_cached(db: AsyncSession, rows: Any) -> tuple[list[str], list[str]]:

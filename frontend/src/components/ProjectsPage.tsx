@@ -28,6 +28,8 @@ interface ProjectOverview extends ProjectSummary {
   website_set_up: boolean;
   avatar_url: string;
   color: string;
+  /** Its numbers haven't arrived yet (or couldn't be read). */
+  unknown?: boolean;
 }
 
 type View = 'grid' | 'list';
@@ -108,7 +110,9 @@ function Chips({ p }: { p: ProjectOverview }) {
       <span
         className="inline-flex items-center gap-1.5"
         title={
-          p.website_live
+          p.unknown
+            ? undefined
+            : p.website_live
             ? 'Visitors chatted on the website in the last 7 days'
             : p.website_set_up
               ? 'Websites are allowed, but no visitors in the last 7 days'
@@ -116,7 +120,7 @@ function Chips({ p }: { p: ProjectOverview }) {
         }
       >
         <span className={dot(p.website_live)} />
-        <Globe className="w-3.5 h-3.5 text-zinc-500" /> {website}
+        <Globe className="w-3.5 h-3.5 text-zinc-500" /> {p.unknown ? 'Website' : website}
       </span>
       <span className="inline-flex items-center gap-1.5">
         <span className={dot(p.ig_connected)} />
@@ -131,10 +135,13 @@ function Stat({
   value,
   label,
   tone = 'text-white',
+  waiting,
   onOpen,
   opens,
 }: {
   value: string;
+  /** Not here yet: a grey bone, not a 0 that isn't true. */
+  waiting?: boolean;
   label: string;
   tone?: string;
   /** Opens what is behind the number. */
@@ -145,7 +152,7 @@ function Stat({
   if (!onOpen) {
     return (
       <div className="min-w-0">
-        <span className={number}>{value}</span>
+        {waiting ? <span className="bones bone block h-6 w-9 rounded-md" /> : <span className={number}>{value}</span>}
         <span className="block text-[11px] text-zinc-500 truncate mt-1.5">{label}</span>
       </div>
     );
@@ -288,17 +295,20 @@ export function ProjectsPage({
   const [editName, setEditName] = useState('');
   const [pendingDelete, setPendingDelete] = useState<ProjectOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<number[]>([]);
 
   const loadOverview = useCallback(async () => {
     try {
       const res = await api('/api/projects/overview');
       if (!res.ok) {
-        setError(await problemText(res, 'Could not load project overview'));
+        setLoadError(await problemText(res, 'Could not load project overview'));
         return;
       }
       setOverview(await res.json());
+      setLoadError(null);
     } catch {
-      setError('Could not load project overview');
+      setLoadError('Could not load project overview');
     }
   }, []);
 
@@ -345,14 +355,19 @@ export function ProjectsPage({
   };
 
   const rename = async (id: number) => {
-    if (editName.trim() && (await call(`/api/projects/${id}`, { method: 'PATCH', ...jsonBody({ name: editName.trim() }) }))) {
+    const name = editName.trim();
+    if (!name) return;
+    if (name !== projects.find((p) => p.id === id)?.name) {
+      if (!(await call(`/api/projects/${id}`, { method: 'PATCH', ...jsonBody({ name }) }))) return; // keep what was typed
       await onChanged();
     }
-    setEditingId(null);
+    setEditingId((now) => (now === id ? null : now));
   };
 
   const remove = async (p: ProjectOverview) => {
+    setDeleting((was) => [...was, p.id]);
     if (await call(`/api/projects/${p.id}`, { method: 'DELETE' })) await onChanged();
+    setDeleting((was) => was.filter((id) => id !== p.id));
   };
 
   // Show the list straight away from the props; the numbers fill in when they arrive.
@@ -368,6 +383,7 @@ export function ProjectsPage({
         website_set_up: false,
         avatar_url: '',
         color: '',
+        unknown: true,
       },
   );
   const field =
@@ -406,7 +422,11 @@ export function ProjectsPage({
     );
 
   const subline = (p: ProjectOverview) =>
-    p.id === currentId ? (
+    deleting.includes(p.id) ? (
+      <div className="text-xs text-rose-300" role="status">
+        Deleting…
+      </div>
+    ) : p.id === currentId ? (
       <div className="inline-flex items-center gap-1.5 text-xs text-sky-400">
         <span className="w-4 h-4 rounded-full bg-sky-500 text-white flex items-center justify-center">
           <Check className="w-2.5 h-2.5" strokeWidth={3} />
@@ -414,7 +434,7 @@ export function ProjectsPage({
         Current project
       </div>
     ) : (
-      <div className="text-xs text-zinc-500">{ago(p.last_activity_ms)}</div>
+      <div className="text-xs text-zinc-500">{p.unknown ? '\u00a0' : ago(p.last_activity_ms)}</div>
     );
 
   const menu = (p: ProjectOverview) => (
@@ -429,19 +449,24 @@ export function ProjectsPage({
     />
   );
 
+  const waiting = (p: ProjectOverview) => Boolean(p.unknown) && !loadError;
+  const known = (p: ProjectOverview, n: number) => (p.unknown ? '—' : n.toLocaleString());
   const stats = (p: ProjectOverview) => (
     <>
-      <Stat value={String(p.contacts)} label="contacts" />
+      <Stat value={known(p, p.contacts)} waiting={waiting(p)} label="contacts" />
       <Stat
-        value={String(p.needs_reply)}
+        value={known(p, p.needs_reply)}
+        waiting={waiting(p)}
         label="need reply"
         tone={p.needs_reply ? 'text-amber-300' : 'text-white'}
         onOpen={p.needs_reply ? () => onOpenNeedsReply(p.id) : undefined}
         opens={`Open the ${p.needs_reply === 1 ? 'chat' : `${p.needs_reply} chats`} in ${p.name} that need${p.needs_reply === 1 ? 's' : ''} a reply`}
       />
-      <Stat value={p.answer_rate == null ? '—' : `${p.answer_rate}%`} label="bot answered" />
+      <Stat value={p.answer_rate == null ? '—' : `${p.answer_rate}%`} waiting={waiting(p)} label="bot answered" />
     </>
   );
+
+  const canOpen = (p: ProjectOverview) => p.id !== currentId && editingId !== p.id && !deleting.includes(p.id);
 
   const createForm = (
     <form onSubmit={create} className="flex items-center gap-2 w-full">
@@ -527,8 +552,8 @@ export function ProjectsPage({
         </div>
       </header>
 
-      {error && (
-        <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 px-3 py-2 rounded-xl">{error}</div>
+      {(error ?? loadError) && (
+        <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 px-3 py-2 rounded-xl" role="alert">{error ?? loadError}</div>
       )}
 
       {view === 'grid' ? (
@@ -536,7 +561,7 @@ export function ProjectsPage({
           {rows.map((p) => (
             <div
               key={p.id}
-              onClick={() => p.id !== currentId && editingId !== p.id && onSelect(p.id)}
+              onClick={() => canOpen(p) && onSelect(p.id)}
               className={`group rounded-[22px] bg-white/[0.04] border border-white/[0.03] p-5 flex flex-col gap-4 transition-colors ${
                 p.id === currentId ? '' : 'cursor-pointer hover:bg-white/[0.06]'
               }`}
@@ -547,7 +572,7 @@ export function ProjectsPage({
                   {nameOrEdit(p)}
                   {subline(p)}
                 </div>
-                {menu(p)}
+                {!deleting.includes(p.id) && menu(p)}
               </div>
               <Chips p={p} />
               <div className="grid grid-cols-3 gap-2">{stats(p)}</div>
@@ -577,7 +602,7 @@ export function ProjectsPage({
           {rows.map((p, i) => (
             <li
               key={p.id}
-              onClick={() => p.id !== currentId && editingId !== p.id && onSelect(p.id)}
+              onClick={() => canOpen(p) && onSelect(p.id)}
               className={`group flex items-center gap-3 px-4 py-3 transition-colors ${
                 creating || i > 0 ? 'border-t border-white/[0.05]' : ''
               } ${p.id === currentId ? '' : 'cursor-pointer hover:bg-white/[0.04]'}`}
@@ -591,7 +616,7 @@ export function ProjectsPage({
                 <Chips p={p} />
               </div>
               <div className="hidden md:grid grid-cols-3 gap-4 w-72 shrink-0">{stats(p)}</div>
-              {menu(p)}
+              {!deleting.includes(p.id) && menu(p)}
             </li>
           ))}
         </ul>

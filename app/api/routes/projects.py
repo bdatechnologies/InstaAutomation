@@ -34,8 +34,8 @@ from app.services.chat_access import SCOPE_MANAGER
 from app.services.chat_settings import CHAT_EDITOR_KEYS, clean_chat_settings
 from app.services.chatbot_rules import clean_chatbot_rules, merge_rules, rule_stats
 from app.services.conversations import schedule_media_cleanup
-from app.services.media.cleanup import delete_unused_media, forget_cached, project_media
-from app.services.project_lock import lock_project
+from app.services.media.cleanup import delete_unused_media, project_media
+from app.services.project_lock import lock_project, lock_projects
 from app.services.shared_result import shared_result
 from app.services.tickets import clean_settings, ticket_settings
 
@@ -206,52 +206,37 @@ async def projects_overview(
         stmt = stmt.where(Project.id.in_(managed))
     projects = (await db.scalars(stmt)).all()
 
-    contacts = dict(
-        (await db.execute(select(Lead.project_id, func.count()).group_by(Lead.project_id))).all()
-    )
-    # Same rule as the Overview page: open chats the bot handed to the team.
-    needs_reply = dict(
-        (
+    ids = [p.id for p in projects]
+    # One look at the contacts for all of it. Reading every message instead took seconds with
+    # years of chats, each time a new one came in. Same rule for needs_reply as the Overview page:
+    # open chats the bot handed to the team.
+    people = {
+        row.project_id: row
+        for row in (
             await db.execute(
-                select(Lead.project_id, func.count())
-                .where(Lead.needs_human.is_(True), Lead.conversation_status == "open")
+                select(
+                    Lead.project_id,
+                    func.count().label("contacts"),
+                    func.sum(
+                        case(
+                            (Lead.needs_human.is_(True) & (Lead.conversation_status == "open"), 1),
+                            else_=0,
+                        )
+                    ).label("needs_reply"),
+                    func.max(Lead.last_inbound_at).label("last_ms"),
+                    func.max(case((Lead.channel == "web", Lead.last_inbound_at))).label("web_ms"),
+                )
+                .where(Lead.project_id.in_(ids))
                 .group_by(Lead.project_id)
             )
         ).all()
-    )
-    last_activity = dict(
-        (
-            await db.execute(
-                select(Message.project_id, func.max(Message.created_at_ms)).group_by(
-                    Message.project_id
-                )
-            )
-        ).all()
-    )
-    web_visits = dict(
-        (
-            await db.execute(
-                select(Message.project_id, func.count())
-                .join(
-                    Lead,
-                    (Lead.project_id == Message.project_id)
-                    & (Lead.subscriber_id == Message.subscriber_id),
-                )
-                .where(
-                    Lead.channel == "web",
-                    Message.role == "lead",
-                    Message.created_at_ms >= since,
-                )
-                .group_by(Message.project_id)
-            )
-        ).all()
-    )
+    }
     # Same counting as Bot health: every logged bot turn; "answer" is answered.
     replies: dict[int, list[int]] = {}
     for project_id, kind, count in (
         await db.execute(
             select(BotReplyLog.project_id, BotReplyLog.kind, func.count())
-            .where(BotReplyLog.created_at_ms >= since)
+            .where(BotReplyLog.project_id.in_(ids), BotReplyLog.created_at_ms >= since)
             .group_by(BotReplyLog.project_id, BotReplyLog.kind)
         )
     ).all():
@@ -263,15 +248,16 @@ async def projects_overview(
     out: list[dict[str, Any]] = []
     for p in projects:
         answered, total = replies.get(p.id, [0, 0])
+        seen = people.get(p.id)
         settings = p.widget_settings or {}
         out.append(
             {
                 **_summary(p),
-                "contacts": int(contacts.get(p.id, 0)),
-                "needs_reply": int(needs_reply.get(p.id, 0)),
+                "contacts": seen.contacts if seen else 0,
+                "needs_reply": int(seen.needs_reply) if seen else 0,
                 "answer_rate": round(answered / total * 100) if total else None,
-                "last_activity_ms": last_activity.get(p.id),
-                "website_live": bool(web_visits.get(p.id)),
+                "last_activity_ms": seen.last_ms if seen else None,
+                "website_live": bool(seen and (seen.web_ms or 0) >= since),
                 "website_set_up": bool(p.widget_origins),
                 "avatar_url": settings.get("avatar_url") or "",
                 "color": settings.get("color") or "",
@@ -490,7 +476,9 @@ async def _clear_project_redis(project_id: int) -> None:
     """Remove all Redis keys scoped to a deleted project."""
     try:
         redis = get_redis()
-        for pattern in (f"instaflow:{project_id}:*", f"instaflow:email:bot:{project_id}*"):
+        email = f"instaflow:email:bot:{project_id}"
+        await redis.delete(email)
+        for pattern in (f"instaflow:{project_id}:*", f"{email}:*"):
             batch: list[str] = []
             async for key in redis.scan_iter(match=pattern, count=200):
                 batch.append(key)
@@ -513,13 +501,20 @@ async def delete_project(
     db: AsyncSession = Depends(get_db),
     _admin: dict[str, str] = Depends(get_current_admin),
 ) -> None:
+    await lock_projects(db)
     project = await load_project(db, project_id)
     if int(await db.scalar(select(func.count()).select_from(Project)) or 0) <= 1:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="You can't delete the last project"
         )
-    media, mids = await project_media(db, project)
-    await forget_cached(db, mids)
+    media = await project_media(db, project)
+    linked = [
+        name
+        for name, s in (
+            ("whatsapp", project.whatsapp_settings), ("telegram", project.telegram_settings)
+        )
+        if (s or {}).get("status", "off") != "off"
+    ]
     await db.delete(project)
     themes = CHAT_THEME_KEYS.format(project_id=project_id)
     await db.execute(delete(AppSetting).where(AppSetting.key.startswith(themes, autoescape=True)))
@@ -529,6 +524,8 @@ async def delete_project(
     arq = getattr(request.app.state, "arq", None)
     if arq is not None:
         await schedule_media_cleanup(arq, media)
+        if linked:
+            await arq.enqueue_job("unlink_phones_job", project_id, linked)
     elif media:
         await delete_unused_media(db, media)
 

@@ -1062,6 +1062,27 @@ async def delete_media_job(ctx: dict[str, Any], urls: list[str]) -> int:
         return await delete_unused_media(db, urls)
 
 
+async def unlink_phones_job(ctx: dict[str, Any], project_id: int, apps: list[str]) -> None:
+    """A project was deleted: also end its link in the phone's Linked Devices. Nobody could do
+    that from here any more, and its messages kept being read."""
+    from arq import Retry
+
+    from app.services import telegram, whatsapp
+
+    left = []
+    for app in apps:
+        service = whatsapp if app == "whatsapp" else telegram
+        if not service.service_configured():
+            continue  # switched off on this server: nobody is there to ask
+        try:
+            await service.service_logout(project_id)
+        except (whatsapp.WhatsAppError, telegram.TelegramError):
+            logger.warning("Couldn't unlink the %s of deleted project %s yet", app, project_id)
+            left.append(app)
+    if left:
+        raise Retry(defer=int(ctx.get("job_try") or 1) * 120)
+
+
 async def refresh_gravatar_photos(ctx: dict[str, Any]) -> None:
     """Cron: photos for contacts known only by email (website chats, tickets, emails)."""
     from app.services.media.gravatar import refresh_gravatars

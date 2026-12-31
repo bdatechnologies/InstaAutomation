@@ -38,6 +38,7 @@ from app.workers.tasks import (
     tell_ticket_customers_job,
     test_bot_answer,
     test_flow_answer,
+    unlink_phones_job,
     wake_snoozed_conversations,
     widget_bot_reply,
 )
@@ -71,6 +72,7 @@ class WorkerSettings:
         func(widget_bot_reply, timeout=240),
         email_missed_replies_job,
         func(delete_media_job, timeout=300),
+        func(unlink_phones_job, timeout=90, max_tries=20),
         # Embedding a long document on CPU can take minutes.
         # (They stop themselves in time, and say so on the page.)
         func(ingest_document_job, timeout=660),

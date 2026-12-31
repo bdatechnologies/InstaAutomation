@@ -15,6 +15,13 @@ async def lock_project(db: AsyncSession, project: Project) -> None:
     await db.refresh(project, with_for_update={"key_share": True})
 
 
+async def lock_projects(db: AsyncSession) -> None:
+    """Until the commit, nobody else deletes a project: two at the same moment each saw the
+    other's still there, and none was left."""
+    if db.get_bind().dialect.name == "postgresql":
+        await db.execute(select(func.pg_advisory_xact_lock(7_301_403)))
+
+
 async def lock_accounts(db: AsyncSession) -> None:
     """Until the commit, nobody else adds, changes or removes a teammate. Two admins doing so at
     the same moment made the same person twice, or got an error for a change that was fine.

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, jsonBody } from './api';
+import { api, jsonBody, tryApi } from './api';
 import { tellPages } from './live';
 import { BELL_RING_EVENT } from './components/NotificationBell';
 
@@ -60,7 +60,50 @@ export async function getWebPushEnabled(): Promise<boolean> {
   }
 }
 
-export async function subscribeWebPush(): Promise<{ ok: boolean; error?: string }> {
+/** Who turned alerts on in this browser ('' = turned off by hand). It stays after signing out, so
+ *  their alerts come back with them. */
+const PUSH_OWNER_KEY = 'ha:push-user';
+function pushOwner(set?: string): string | null {
+  try {
+    if (set !== undefined) window.localStorage.setItem(PUSH_OWNER_KEY, set);
+    return window.localStorage.getItem(PUSH_OWNER_KEY);
+  } catch {
+    return null;
+  }
+}
+
+async function browserSub(): Promise<PushSubscription | null> {
+  if (!webPushSupported()) return null;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+    return (await reg?.pushManager.getSubscription()) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** This browser's alert address, for signing out. */
+export const pushEndpoint = async (): Promise<string> => (await browserSub())?.endpoint ?? '';
+
+/** Signed out: this browser gets no more alerts about customers. */
+export async function stopWebPushHere(): Promise<void> {
+  await (await browserSub())?.unsubscribe().catch(() => false);
+}
+
+/** After opening the app: alerts go to whoever is signed in now, if they turned them on here. */
+export async function restoreWebPush(username: string): Promise<boolean> {
+  if (!webPushSupported() || Notification.permission !== 'granted') return false;
+  const sub = await browserSub();
+  const owner = pushOwner();
+  if (owner !== null && owner !== username) {
+    await sub?.unsubscribe().catch(() => false);
+    return false;
+  }
+  if (!sub && owner === null) return false;
+  return (await subscribeWebPush(username)).ok || Boolean(await browserSub());
+}
+
+export async function subscribeWebPush(username: string): Promise<{ ok: boolean; error?: string }> {
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return { ok: false, error: 'Notifications not supported in this browser' };
   }
@@ -81,7 +124,9 @@ export async function subscribeWebPush(): Promise<{ ok: boolean; error?: string 
     return { ok: false, error: 'Add to Home Screen first to enable mobile push' };
   }
   try {
-    const reg = (await registerPushWorker()) || (await navigator.serviceWorker.ready);
+    // Without a worker, `ready` below would never answer.
+    if (!(await registerPushWorker())) return { ok: false, error: "This browser can't start push alerts" };
+    const reg = await navigator.serviceWorker.ready;
     const keyRes = await api('/api/push/vapid-key');
     if (!keyRes.ok) return { ok: false, error: 'Could not load push key' };
     const { public_key } = (await keyRes.json()) as { public_key: string };
@@ -103,6 +148,7 @@ export async function subscribeWebPush(): Promise<{ ok: boolean; error?: string 
         keys: { p256dh: json.keys.p256dh, auth: json.keys.auth },
       }),
     });
+    if (res.ok) pushOwner(username);
     return res.ok ? { ok: true } : { ok: false, error: 'Failed to save subscription' };
   } catch (err) {
     return {
@@ -112,25 +158,20 @@ export async function subscribeWebPush(): Promise<{ ok: boolean; error?: string 
   }
 }
 
-export async function unsubscribeWebPush(): Promise<void> {
-  if (!webPushSupported()) return;
-  try {
-    const reg = await navigator.serviceWorker.getRegistration('/sw.js');
-    const sub = await reg?.pushManager.getSubscription();
-    if (sub) {
-      await api('/api/push/unsubscribe', {
-        method: 'POST',
-        ...jsonBody({ endpoint: sub.endpoint }),
-      });
-      await sub.unsubscribe();
-    }
-  } catch {
-    /* ignore */
+/** Turn alerts off here. False if they are still on. */
+export async function unsubscribeWebPush(): Promise<boolean> {
+  const sub = await browserSub();
+  if (sub) {
+    const told = await tryApi('/api/push/unsubscribe', { method: 'POST', ...jsonBody({ endpoint: sub.endpoint }) });
+    const gone = await sub.unsubscribe().catch(() => false);
+    if (!told.ok && !gone) return false;
   }
+  pushOwner('');
+  return true;
 }
 
 export async function sendTestWebPush(): Promise<boolean> {
-  const res = await api('/api/push/test', { method: 'POST' });
+  const res = await tryApi('/api/push/test', { method: 'POST' });
   if (!res.ok) return false;
   const data = (await res.json().catch(() => null)) as { sent?: number } | null;
   return Boolean(data && (data.sent ?? 0) > 0);
@@ -254,11 +295,7 @@ export function useInboxNotifications(opts: {
 
   useEffect(() => {
     if (!enabled) return;
-    void registerPushWorker().then(() => {
-      if ('Notification' in window && Notification.permission === 'granted') {
-        void subscribeWebPush();
-      }
-    });
+    void registerPushWorker();
   }, [enabled]);
 
   useEffect(() => {
@@ -288,7 +325,7 @@ export function useInboxNotifications(opts: {
       chime();
       window.dispatchEvent(new Event(BELL_RING_EVENT));
       if (document.visibilityState !== 'visible' || tabRef.current !== 'inbox') setTitle(unreadRef.current + 1);
-      if (!('Notification' in window) || Notification.permission !== 'granted') return;
+      if (!('Notification' in window) || Notification.permission !== 'granted' || pushOwner() === '') return;
       if (!names.has(subId)) await loadName(subId);
       const n = new Notification(nameOf(names.get(subId)), {
         body: previewOf(data),
@@ -306,7 +343,7 @@ export function useInboxNotifications(opts: {
       chime();
       window.dispatchEvent(new Event(BELL_RING_EVENT));
       if (document.visibilityState !== 'visible' || tabRef.current !== 'inbox') setTitle(unreadRef.current + 1);
-      if (!('Notification' in window) || Notification.permission !== 'granted') return;
+      if (!('Notification' in window) || Notification.permission !== 'granted' || pushOwner() === '') return;
       const n = new Notification(`${data.author || 'A teammate'} mentioned you`, {
         body: previewOf({ text: data.text }),
         tag: `ha-mention-${subId}`,
@@ -386,7 +423,7 @@ export function useInboxNotifications(opts: {
 }
 
 /** A small card asking once to turn on desktop notifications (browsers need a click for it). */
-export function NotificationPrompt() {
+export function NotificationPrompt({ username }: { username: string }) {
   const supported = typeof window !== 'undefined' && 'Notification' in window;
   const [visible, setVisible] = useState(
     () => supported && Notification.permission === 'default' && !localStorage.getItem(PROMPT_DISMISSED_KEY),
@@ -443,7 +480,7 @@ export function NotificationPrompt() {
         <button
           type="button"
           onClick={() => {
-            void subscribeWebPush().finally(() => setVisible(false));
+            void subscribeWebPush(username).finally(() => setVisible(false));
           }}
           className="rounded-full bg-emerald-500 px-3.5 py-1.5 text-[13px] font-semibold text-white hover:bg-emerald-400"
         >

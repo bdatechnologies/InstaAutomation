@@ -15,6 +15,9 @@ import {
   getWebPushEnabled,
   sendTestWebPush,
   setNotifySoundEnabled,
+  pushEndpoint,
+  restoreWebPush,
+  stopWebPushHere,
   subscribeWebPush,
   unsubscribeWebPush,
   useInboxNotifications,
@@ -73,7 +76,7 @@ import { QuickSearch, type QuickPage } from './components/QuickSearch';
 import OverlayScrollbar from './components/OverlayScrollbar';
 import { RailPill } from './components/RailPill';
 import { SlidingPill } from './components/SlidingPill';
-import { imageTooBig, smallPhoto } from './smallPhoto';
+import { smallPhoto, wrongPicture } from './smallPhoto';
 import { OverviewDashboard } from './components/OverviewDashboard';
 import { ProjectSettings, type SettingsSection } from './components/ProjectSettings';
 import { ChannelsPage } from './components/ChannelsPage';
@@ -362,6 +365,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
         : null;
   }, [tab, inboxBackTo, selectedContactId]);
   const [pushOn, setPushOn] = useState(false);
+  const [signOutError, setSignOutError] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
   const [pushNote, setPushNote] = useState<string | null>(null);
   const [soundOn, setSoundOn] = useState(() => getNotifySoundEnabled());
@@ -457,7 +461,14 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     }
   }, []);
 
+  // Not while the page is loading: nothing on screen waits for this.
   useEffect(() => {
+    const t = window.setTimeout(() => void restoreWebPush(username).then(setPushOn), 3000);
+    return () => window.clearTimeout(t);
+  }, [username]);
+
+  useEffect(() => {
+    setSignOutError(false);
     void getWebPushEnabled().then(setPushOn);
   }, [profileOpen, mobileProfileOpen]);
 
@@ -787,8 +798,17 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
   });
 
   const handleLogout = async () => {
+    setSignOutError(false);
+    const res = await fetch('/api/auth/logout', {
+      method: 'POST',
+      ...jsonBody({ push_endpoint: await pushEndpoint() }),
+    }).catch(() => null);
+    if (!res?.ok) {
+      setSignOutError(true);
+      return;
+    }
     stopSending();
-    await fetch('/api/auth/logout', { method: 'POST' });
+    void stopWebPushHere();
     onSignedOut();
   };
 
@@ -884,7 +904,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
       onChange={async (e) => {
         const file = e.target.files?.[0];
         if (!file) return;
-        const tooBig = imageTooBig(file);
+        const tooBig = wrongPicture(file);
         setAvatarError(tooBig);
         if (tooBig) {
           e.target.value = '';
@@ -893,14 +913,14 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
         setUploadingAvatar(true);
         const form = new FormData();
         form.append('file', file);
-        const up = await api('/api/media/upload', { method: 'POST', body: form });
+        const up = await tryApi('/api/media/upload', { method: 'POST', body: form });
         if (avatarInputRef.current) avatarInputRef.current.value = '';
         const d = await up.json().catch(() => null);
         if (!up.ok) {
           setAvatarError(typeof d?.detail === 'string' ? d.detail : 'Could not upload the photo. Please try again.');
         } else {
           if (d?.url) {
-            const saved = await api('/api/auth/me/avatar', {
+            const saved = await tryApi('/api/auth/me/avatar', {
               method: 'PATCH',
               ...jsonBody({ avatar_url: d.url }),
             });
@@ -914,11 +934,13 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
   );
 
   const removeAvatar = async () => {
-    const res = await api('/api/auth/me/avatar', {
+    setAvatarError(null);
+    const res = await tryApi('/api/auth/me/avatar', {
       method: 'PATCH',
       ...jsonBody({ avatar_url: null }),
     });
     if (res.ok) setAvatarUrl(null);
+    else setAvatarError('Could not remove the photo. Please try again.');
   };
 
   const togglePush = async (next: boolean) => {
@@ -926,10 +948,11 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     setPushBusy(true);
     setPushNote(null);
     if (!next) {
-      await unsubscribeWebPush();
-      setPushOn(false);
+      const off = await unsubscribeWebPush();
+      setPushOn(!off);
+      if (!off) setPushNote('Could not turn alerts off. Please try again.');
     } else {
-      const res = await subscribeWebPush();
+      const res = await subscribeWebPush(username);
       setPushOn(res.ok);
       if (!res.ok) setPushNote(res.error || 'Could not enable push');
     }
@@ -1224,15 +1247,17 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
       )}
       <button
         type="button"
-        onClick={() => {
-          closeAccount();
-          void handleLogout();
-        }}
+        onClick={() => void handleLogout()}
         className={`${row.replace(/text-zinc-\d+/, 'text-rose-300')} account-out`}
       >
         <LogOut className={`${phone ? 'w-5 h-5' : 'w-4 h-4'} shrink-0 pi-out`} />
         <span className="flex-1">Sign out</span>
       </button>
+      {signOutError && (
+        <p role="alert" className={`${phone ? 'px-4 pb-2.5 text-[13px]' : 'pl-[38px] pr-2.5 pb-1.5 text-xs'} leading-snug text-rose-300`}>
+          Couldn’t reach the server, so you are still signed in. Try again.
+        </p>
+      )}
     </>
     );
     return [alerts, looks, account];
@@ -1791,10 +1816,15 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
           setTab('inbox');
         }}
       />
-      <NotificationPrompt />
+      <NotificationPrompt username={username} />
       {recoveryEmail && <RecoveryEmailDialog onClose={() => setRecoveryEmail(false)} />}
       {phoneCode && <TwoFactorDialog onClose={() => setPhoneCode(false)} />}
-      {changingPassword && <ChangePasswordDialog onClose={() => setChangingPassword(false)} />}
+      {changingPassword && (
+        <ChangePasswordDialog
+          onClose={() => setChangingPassword(false)}
+          onChanged={() => void restoreWebPush(username).then(setPushOn)}
+        />
+      )}
       {/* Main Content Area */}
       {tab === 'inbox' ? (
         <LiveInbox

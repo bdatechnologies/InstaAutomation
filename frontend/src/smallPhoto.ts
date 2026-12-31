@@ -15,6 +15,11 @@ export function smallPhoto(url: string | null | undefined) {
 /** The biggest image the team can upload (the server checks it too: app/api/routes/media.py). */
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
+/** The same for a place that only takes a picture: a PDF or video would leave an empty circle. */
+export function wrongPicture(file: File): string | null {
+  return file.type.startsWith('image/') ? imageTooBig(file) : 'Please pick a picture, like a JPG or PNG.';
+}
+
 /** What to tell someone who picked an image that is too big, before uploading any of it. */
 export function imageTooBig(file: File): string | null {
   return file.type.startsWith('image/') && file.size > MAX_IMAGE_BYTES

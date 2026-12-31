@@ -75,8 +75,15 @@ async def ensure_vapid_keys(db: AsyncSession) -> tuple[str, str]:
     return priv_pem, pub_b64
 
 
+async def forget_devices(db: AsyncSession, username: str) -> None:
+    """Stop alerts on all of this person's phones and browsers (the caller commits). A device they
+    are still signed in on, or sign in on again, registers itself again."""
+    await db.execute(delete(PushSubscription).where(PushSubscription.username == username))
+
+
 def _send_one(sub: PushSubscription, payload: str, priv_pem: str, sub_claim: str) -> int | None:
-    """Send a single Web Push synchronously; return HTTP status on failure (e.g. 410), else None."""
+    """Send a single Web Push synchronously; None when it went out, else the HTTP status (e.g. 410)
+    or 0 when there was no answer."""
     try:
         vapid = Vapid.from_pem(priv_pem.encode("ascii"))
         webpush(
@@ -91,12 +98,12 @@ def _send_one(sub: PushSubscription, payload: str, priv_pem: str, sub_claim: str
         )
         return None
     except WebPushException as exc:
-        code = exc.response.status_code if exc.response is not None else None
+        code = exc.response.status_code if exc.response is not None else 0
         logger.warning("WebPush failed for sub %s (status=%s): %s", sub.id, code, exc)
         return code
     except Exception as exc:
         logger.warning("WebPush error for sub %s: %s", sub.id, exc)
-        return None
+        return 0
 
 
 async def deliver_to_subs(

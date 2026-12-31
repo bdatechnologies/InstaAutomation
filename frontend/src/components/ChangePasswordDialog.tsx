@@ -3,7 +3,14 @@ import { api, jsonBody } from '../api';
 import AccountDialog, { PasswordInput, accountButton } from './AccountDialog';
 import CodeBoxes, { ResendCode } from './CodeBoxes';
 
-export default function ChangePasswordDialog({ onClose }: { onClose: () => void }) {
+export default function ChangePasswordDialog({
+  onClose,
+  onChanged,
+}: {
+  onClose: () => void;
+  /** Every device was signed out but this one, and their alerts stopped: this one starts them again. */
+  onChanged: () => void;
+}) {
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [again, setAgain] = useState('');
@@ -36,7 +43,10 @@ export default function ChangePasswordDialog({ onClose }: { onClose: () => void 
     setBusy(false);
     if (res?.ok) {
       if (data?.status === 'email_code') setMailedTo(data.to);
-      else setDone(true);
+      else {
+        setDone(true);
+        onChanged();
+      }
       return true;
     }
     if (res?.status === 400) setMailCode('');

@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_admin
@@ -18,12 +18,14 @@ from app.models.handover import HandedOver
 from app.models.inbox_team import InboxTeam
 from app.models.notification import Notification
 from app.models.project import Project
+from app.models.setting import AppSetting
 from app.models.team import ProjectMember, TeamUser
 from app.services.account_email import send_invite, send_reset
 from app.services.audit import audit_note, audited
 from app.services.email import domain_accepts_mail, email_configured
 from app.services.login_limits import forgive
 from app.services.project_lock import lock_accounts
+from app.services.push import forget_devices
 from app.services.tickets import EMAIL_RE
 
 logger = logging.getLogger(__name__)
@@ -294,6 +296,8 @@ async def update_teammate(
         ).all():
             if m.project_id in body.project_scopes:
                 m.scope = body.project_scopes[m.project_id]
+    if new_hash or not user.is_active:
+        await forget_devices(db, user.username)  # signed out, so no more alerts either
     # Their own tabs change at once (or sign out), and everyone's Team page follows.
     tell_after_commit(db, "account", [user.username])
     tell_after_commit(db, "team")
@@ -377,6 +381,12 @@ async def delete_teammate(
     # A future account with the same username must not inherit these.
     await db.execute(delete(Notification).where(Notification.username == user.username))
     await db.execute(delete(HandedOver).where(HandedOver.owner == user.username))
+    await forget_devices(db, user.username)
+    # Their own chat pictures and seen tips, kept by account number.
+    mine = AppSetting.key.like(f"chat\\_theme\\_in:%:uid:{user.id}", escape="\\")
+    await db.execute(
+        delete(AppSetting).where(or_(mine, AppSetting.key == f"tours_seen:uid:{user.id}"))
+    )
     for team in (await db.scalars(select(InboxTeam).order_by(InboxTeam.id))).all():
         if user.username in (team.members or []):
             team.members = [m for m in team.members if m != user.username]

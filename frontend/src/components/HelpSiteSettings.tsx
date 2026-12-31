@@ -4,7 +4,7 @@ import { jsonBody, problemText, tryApi as api } from '../api';
 import { DarkSelect } from './DarkSelect';
 import { Switch } from './SettingsUi';
 import OverlayScrollbar from './OverlayScrollbar';
-import { imageTooBig } from '../smallPhoto';
+import { wrongPicture } from '../smallPhoto';
 
 interface SiteSettings {
   enabled: boolean;
@@ -147,7 +147,7 @@ export function HelpSiteSettings({ onClose, onSaved }: { onClose: () => void; on
 
   const upload = async (file: File) => {
     const key = target.current;
-    const tooBig = imageTooBig(file);
+    const tooBig = wrongPicture(file);
     setError(tooBig);
     if (tooBig) return;
     setUploading(key);

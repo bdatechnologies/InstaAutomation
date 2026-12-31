@@ -79,7 +79,7 @@ import {
 } from '../api';
 import { CHAT_THEMES, useLightMode } from './chatThemes';
 import WidgetWallpaperPicker from './WidgetWallpaperPicker';
-import { imageTooBig } from '../smallPhoto';
+import { wrongPicture } from '../smallPhoto';
 
 // Its animation library is large and only a new key or secret needs it. Until it is here, or if it
 // can't come, the plain text shows.
@@ -1913,7 +1913,7 @@ function ChatEditorSettings({
       onSuccess: (url: string) => Promise<void>;
     },
   ) => {
-    const tooBig = imageTooBig(file);
+    const tooBig = wrongPicture(file);
     opts.setErr(tooBig);
     if (tooBig) {
       if (opts.inputRef.current) opts.inputRef.current.value = '';

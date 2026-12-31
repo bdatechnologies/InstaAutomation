@@ -19,7 +19,7 @@ import {
   type CardStatus,
   type OpenWork,
 } from './TeammateCard';
-import { imageTooBig, smallPhoto } from '../smallPhoto';
+import { smallPhoto, wrongPicture } from '../smallPhoto';
 
 interface TeamMember {
   id: number;
@@ -172,7 +172,7 @@ export function TeamPage({
   };
 
   const uploadAvatar = async (file: File) => {
-    const tooBig = imageTooBig(file);
+    const tooBig = wrongPicture(file);
     setError(tooBig);
     if (tooBig) {
       if (avatarInputRef.current) avatarInputRef.current.value = '';

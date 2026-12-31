@@ -1,10 +1,15 @@
 """Chat attachments: the upload rules shared by the team's Inbox and the visitor's widget."""
 
+import logging
 import re
 import uuid
 from typing import Any
 
+import cloudinary.exceptions
+
 from app.services.media.cloudinary_svc import upload_bytes_to_cloudinary
+
+logger = logging.getLogger(__name__)
 
 # Documents someone can send in a chat. Anything else (programs, scripts) is refused.
 DOCUMENT_TYPES = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "txt", "zip"}
@@ -53,7 +58,13 @@ async def store_attachment(
             f"This file type can't be sent. Use {allowed}PDF, Word, Excel, PowerPoint, CSV, "
             "TXT or ZIP file."
         )
-    url = await upload_bytes_to_cloudinary(
-        content, folder=folder, resource_type=res_type, public_id=public_id
-    )
+    try:
+        url = await upload_bytes_to_cloudinary(
+            content, folder=folder, resource_type=res_type, public_id=public_id
+        )
+    except cloudinary.exceptions.BadRequest as exc:  # not really a picture, or a broken one
+        raise AttachmentError("This file can't be opened. It may be damaged. Try another.") from exc
+    except cloudinary.exceptions.Error as exc:
+        logger.warning("Upload to Cloudinary failed: %s", exc)
+        raise RuntimeError("The file couldn't be saved right now. Try again in a minute.") from exc
     return {"url": url, "media_type": media_type, "name": name, "size": len(content)}

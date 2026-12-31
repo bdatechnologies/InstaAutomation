@@ -22,7 +22,7 @@ from fastapi import (
 )
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -54,6 +54,7 @@ from app.core.security import (
     verify_session_token,
 )
 from app.models.project import Project
+from app.models.push import PushSubscription
 from app.models.setting import AppSetting, ErrorLog
 from app.models.team import TeamUser
 from app.services import recovery, two_factor
@@ -78,6 +79,7 @@ from app.services.login_limits import (
     signed_in,
 )
 from app.services.project_lock import lock_accounts
+from app.services.push import forget_devices
 from app.services.tickets import EMAIL_RE
 from app.services.two_factor import TwoFactor
 
@@ -234,9 +236,17 @@ def _set_session_cookie(
     )
 
 
+class SignOut(BaseModel):
+    # This browser's own alert address, if alerts are on: they stop with the sign-in.
+    push_endpoint: str = Field(default="", max_length=1024)
+
+
 @router.post("/api/auth/logout")
 async def logout(
-    request: Request, response: Response, db: AsyncSession = Depends(get_db)
+    request: Request,
+    response: Response,
+    body: SignOut | None = None,
+    db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
     """End this sign-in for good: a copy of the cookie stops working too."""
     token = request.cookies.get(SESSION_COOKIE_NAME)
@@ -245,6 +255,14 @@ async def logout(
         with contextlib.suppress(HTTPException):  # already ended or changed: nothing to record
             user = await get_current_user(token, db)
             await end_session(token, SESSION_MAX_AGE_SECONDS)
+            if body and body.push_endpoint:
+                await db.execute(
+                    delete(PushSubscription).where(
+                        PushSubscription.endpoint == body.push_endpoint,
+                        PushSubscription.username == str(user["sub"]),
+                    )
+                )
+                await db.commit()
             await record(db, request, str(user["sub"]), "Signed out")
     response.delete_cookie(key=SESSION_COOKIE_NAME)
     return {"status": "ok"}
@@ -449,6 +467,8 @@ async def change_password(
             status_code=status.HTTP_409_CONFLICT,
             detail="Your password was just changed somewhere else. Sign in again.",
         )
+    await forget_devices(db, username)
+    await db.commit()
     if member is None:
         await _alert_admin(db, request, "The password was changed")
     await record(db, request, username, "Changed their password")
@@ -731,6 +751,8 @@ async def set_password_from_link(
     else:
         username = user.username
     await forgive(username)
+    await forget_devices(db, username)
+    await db.commit()
     await record(db, request, username, "Set a password from an email link")
     return {"status": "ok", "username": username}
 
@@ -950,6 +972,7 @@ async def mark_tour_seen(
     if not _TOUR_ID.match(tour_id):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown tour")
     key = _tours_key(user)
+    await lock_accounts(db)  # two tips closed at the same moment: neither is forgotten
     row, seen = await _seen_tours(db, key)
     if tour_id not in seen:
         seen = [*seen, tour_id][-_MAX_TOURS:]

@@ -887,6 +887,7 @@
       '.help-art p{margin:0 0 12px}',
       '.help-art ul,.help-art ol{margin:0 0 12px;padding-left:22px}',
       '.help-art li{margin:3px 0}',
+      '.help-art li>p,.help-art td>p,.help-art th>p{margin:0}',
       '.help-art a{color:var(--accent-fg)}',
       '.help-art img{max-width:100%;height:auto;border-radius:10px}',
       '.help-art iframe{width:100%;aspect-ratio:16/9;height:auto;border:0;border-radius:10px}',
@@ -2408,6 +2409,7 @@
         }
         var content = el('div', '');
         content.innerHTML = a.body_html || '';  // cleaned by the server when it was saved
+        readyVideos(content);
         content.querySelectorAll('a[href]').forEach(function (link) {
           link.target = '_blank';
           link.rel = 'noopener noreferrer';
@@ -2694,6 +2696,7 @@
         }
         var content = el('div', '');
         content.innerHTML = a.body_html || '';  // cleaned by the server when the article was saved
+        readyVideos(content);
         content.querySelectorAll('a[href]').forEach(function (link) {
           var href = link.getAttribute('href') || '';
           if (href.charAt(0) === '#') return;
@@ -3547,7 +3550,25 @@
     var typing = null;
     var activeView = 'home';
 
+    // YouTube refuses to play (error 153) when the page hides its address, as some websites do.
+    function readyVideos(box) {
+      box.querySelectorAll('iframe').forEach(function (video) {
+        video.referrerPolicy = 'strict-origin-when-cross-origin';
+        video.loading = 'lazy';
+        video.allow = 'fullscreen; encrypted-media; picture-in-picture';
+        if (!video.title) video.title = 'Video';
+      });
+    }
+
+    // A hidden video keeps talking. A fresh copy is silent, and loads only when it is seen again.
+    function stopVideos() {
+      [newsOneBody, helpArtBody].forEach(function (box) {
+        box.querySelectorAll('iframe').forEach(function (video) { video.replaceWith(video.cloneNode()); });
+      });
+    }
+
     function setView(name) {
+      if (name !== activeView) stopVideos();
       activeView = name;
       if (name !== 'chat') { setExpanded(false); stopVoice(true); }
       homeView.classList.toggle('active', name === 'home');
@@ -5141,7 +5162,7 @@
       return { background: getComputedStyle(bubble).background, html: bubble.innerHTML };
     }
     function toggle(open) {
-      if (!open) stopVoice(true);
+      if (!open) { stopVoice(true); stopVideos(); }
       var was = panel.classList.contains('open');
       var from = open && !was ? bubble.getBoundingClientRect() : null;
       var look = open && !was ? launcherLook() : null;

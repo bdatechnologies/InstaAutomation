@@ -1092,6 +1092,17 @@ def test_doodle_themes_match_everywhere() -> None:
     assert set(in_widget) == DOODLE_WALLPAPERS
 
 
+def test_videos_in_the_chat_play_on_any_site_and_stop_when_left() -> None:
+    """YouTube shows error 153 when the page hides its address, and a hidden video kept playing."""
+    root = Path(__file__).resolve().parents[1]
+    widget = (root / "app/widget/widget.js").read_text(encoding="utf-8")
+    assert "video.referrerPolicy = 'strict-origin-when-cross-origin'" in widget
+    shown = re.findall(r"a\.body_html \|\| ''.*\n\s*(.+)", widget)
+    assert shown == ["readyVideos(content);"] * 2  # an update and a help article
+    assert "if (name !== activeView) stopVideos();" in widget
+    assert "if (!open) { stopVoice(true); stopVideos(); }" in widget
+
+
 async def test_waiting_visitor_can_leave_an_email(
     api_client: AsyncClient,
     site_project: Project,

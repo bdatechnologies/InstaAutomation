@@ -64,24 +64,37 @@ export const Callout = Node.create({
   },
 });
 
+/** "90", "90s" or "1m30s" in a YouTube link: the second to start at. */
+function startSecond(url: URL): number {
+  const t = url.searchParams.get('t') || url.searchParams.get('start') || '';
+  const m = t.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$/);
+  return m ? Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0) : 0;
+}
+
 /** Turns a normal YouTube / Vimeo / Loom link into its embeddable address. */
 export function toEmbedUrl(raw: string): string | null {
+  const link = raw.trim();
   let url: URL;
   try {
-    url = new URL(raw.trim());
+    // Links are often copied without the https:// in front.
+    url = new URL(/^https?:\/\//i.test(link) ? link : `https://${link}`);
   } catch {
     return null;
   }
   const host = url.hostname.replace(/^www\./, '');
-  if (host === 'youtu.be') return `https://www.youtube.com/embed/${url.pathname.slice(1)}`;
-  if (host === 'youtube.com' || host === 'm.youtube.com') {
-    if (url.pathname.startsWith('/embed/')) return `https://www.youtube.com${url.pathname}`;
-    const id = url.searchParams.get('v') || url.pathname.match(/^\/shorts\/([\w-]+)/)?.[1];
-    return id ? `https://www.youtube.com/embed/${id}` : null;
+  if (['youtu.be', 'youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtube-nocookie.com'].includes(host)) {
+    const id =
+      host === 'youtu.be'
+        ? url.pathname.slice(1).split('/')[0]
+        : url.searchParams.get('v') || url.pathname.match(/^\/(?:embed|shorts|live)\/([\w-]+)/)?.[1];
+    if (!id || !/^[\w-]+$/.test(id)) return null;
+    const start = startSecond(url);
+    return `https://www.youtube.com/embed/${id}${start ? `?start=${start}` : ''}`;
   }
   if (host === 'vimeo.com') {
-    const id = url.pathname.match(/^\/(\d+)/)?.[1];
-    return id ? `https://player.vimeo.com/video/${id}` : null;
+    // An unlisted video has a second code after its number; without it the video won't play.
+    const [, id, code] = url.pathname.match(/^\/(\d+)(?:\/(\w+))?/) ?? [];
+    return id ? `https://player.vimeo.com/video/${id}${code ? `?h=${code}` : ''}` : null;
   }
   if (host === 'player.vimeo.com') return `https://player.vimeo.com${url.pathname}`;
   if (host === 'loom.com') {

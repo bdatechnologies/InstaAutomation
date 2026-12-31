@@ -166,6 +166,28 @@ async def test_known_contact_only_asks_for_the_video_and_can_cancel(
     assert ticket is not None and ticket.video_url == "https://loom.com/share/abc"
 
 
+async def test_always_ask_switch_is_for_the_website_form(
+    db_session: AsyncSession, shop: Project, sent: Sent, fake_redis: fakeredis.aioredis.FakeRedis
+) -> None:
+    """In a DM a known contact isn't asked again, so the ticket must not be refused for it."""
+    shop.widget_settings = {"always_ask_ticket_contact": True}
+    db_session.add(
+        Lead(
+            project_id=shop.id,
+            subscriber_id=FAN,
+            channel="instagram",
+            email="k@x.co",
+            metadata_json={"phone": "+919999999999"},
+        )
+    )
+    await db_session.commit()
+    await dm("Yes, raise a ticket", "TKT:raise")
+    await dm("Skip", "TKT:skip")
+    ticket = await db_session.scalar(select(Ticket))
+    assert ticket is not None, sent.last
+    assert ticket.contact_email == "k@x.co"
+
+
 async def test_resolved_dm_has_star_chips_and_reopen(
     db_session: AsyncSession, shop: Project, sent: Sent, fake_redis: fakeredis.aioredis.FakeRedis
 ) -> None:

@@ -190,7 +190,14 @@ async def run_bot(db: AsyncSession, project: Project, lead: Lead, text: str, now
         if lead.status == "paused":
             await person_owes_reply(db, project, lead)
         return
-    # A human replied recently: stay out of their conversation for 24h.
+    from app.services.bot.ticket_flow import ticket_request, ticket_status_reply
+    from app.services.bot.ticket_words import only_asks_for_ticket
+
+    # A human replied recently: stay out of their conversation for 24h. Except for a plain
+    # "raise a ticket": the teammate may be gone by now, and the form needs nobody.
+    if lead.bot_paused_at and lead.channel == "web" and only_asks_for_ticket(text):
+        await ticket_request(db, project, lead, text, now_ms)
+        return
     if lead.bot_paused_at:
         if now_ms - lead.bot_paused_at < BOT_PAUSE_MS:
             await person_owes_reply(db, project, lead)
@@ -217,8 +224,8 @@ async def run_bot(db: AsyncSession, project: Project, lead: Lead, text: str, now
             await person_owes_reply(db, project, lead)
             return
 
-    from app.services.bot.ticket_flow import ticket_status_reply
-
+    if await ticket_request(db, project, lead, text, now_ms):
+        return
     # "Where is my ticket?" / "TKT-10042": answered from the database, instantly.
     status_text = await ticket_status_reply(db, project, lead, text, now_ms)
     if status_text:

@@ -374,6 +374,12 @@ async def test_pre_chat_form_required_when_switched_on(
         headers={"Origin": SITE},
     )
     assert bad.status_code == 400
+    blank = await api_client.post(
+        "/api/widget/key123/session",
+        json={"token": anon["token"], "contact": {"name": "   ", "email": "ravi@example.com"}},
+        headers={"Origin": SITE},
+    )
+    assert (blank.status_code, blank.json()["detail"]) == (400, "Please enter your name.")
 
     filled = await _session(
         api_client, anon["token"], contact={"name": "Ravi", "email": "ravi@example.com"}

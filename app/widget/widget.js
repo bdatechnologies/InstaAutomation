@@ -1116,7 +1116,7 @@
       '.ask-mail-no:hover{background:var(--hover);color:var(--text)}',
       '.ask-mail-row{display:flex;gap:6px}',
       '.ask-mail .field{flex:1;min-width:0;padding:8px 11px}',
-      '@media (max-width:480px){.ask-mail .field{font-size:16px}}',  // smaller and iPhones zoom in
+      '@media (max-width:480px){.ask-mail .field,.tform .field{font-size:16px}}',  // smaller and iPhones zoom in
       '.ask-mail-save{border:0;border-radius:12px;padding:0 14px;background:var(--hover);color:var(--accent-fg);font-size:13.5px;font-weight:600;cursor:pointer}',
       '.ask-mail-save:disabled{opacity:.6}',
       '.ask-mail .tform-err:empty{display:none}',
@@ -1524,6 +1524,8 @@
       'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
     var END_ICON =
       '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-12 7.6L3 21l1.9-5.7A8.4 8.4 0 1 1 21 11.5z"/><path d="m10 9 5 5m0-5-5 5"/></svg>';
+    var TICKET_ICON =
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9V7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v2a3 3 0 0 0 0 6v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-2a3 3 0 0 0 0-6z"/><path d="M14 9.5v5"/></svg>';
     var DOWNLOAD_ICON =
       '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
       'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
@@ -2961,6 +2963,11 @@
     headMenu.appendChild(expandItem);
     headMenu.appendChild(searchMenuItem);
     headMenu.appendChild(transcriptMenuItem);
+    var ticketMenuItem = el('button', 'head-menu-item');
+    ticketMenuItem.type = 'button';
+    ticketMenuItem.setAttribute('role', 'menuitem');
+    ticketMenuItem.innerHTML = TICKET_ICON + '<span>Raise a ticket</span>';
+    headMenu.appendChild(ticketMenuItem);
     var endMenuItem = el('button', 'head-menu-item');
     endMenuItem.type = 'button';
     endMenuItem.setAttribute('role', 'menuitem');
@@ -4329,6 +4336,7 @@
     var CHOICES = {
       solved: [['Yes, that solved it', 'solved'], ['No, I still need help', 'not_solved']],
       raise_ticket: [['Yes, raise a ticket', 'raise'], ['No ticket, thanks', 'no_ticket']],
+      ticket_option: [['Raise a ticket', 'raise']],
     };
     // While they wait for a person: one small, optional line to get the reply by email too, for
     // when they close the page. It stays under the newest message, so nothing moves around it.
@@ -4429,15 +4437,17 @@
     }
     function renderChoices(kind, button) {
       if (kind === 'choices') { renderFlowChoices(button); return; }
-      var options = CHOICES[kind];
+      var options = CHOICES[button && button.open ? 'ticket_option' : kind];
       if (!options || state.closed) return;
+      // They asked for a ticket: straight to the form, no extra question.
+      if (button && button.open && !state.replaying) { openTicketForm(button); return; }
       var wrap = el('div', 'choices');
       options.forEach(function (opt) {
         var b = el('button', 'choice', opt[0]);
         b.type = 'button';
         b.addEventListener('click', function () {
           wrap.remove();
-          if (opt[1] === 'raise') { openTicketForm(); return; }
+          if (opt[1] === 'raise') { openTicketForm(button || { kind: kind }); return; }
           add('lead', opt[0]);
           sendAction(opt[1]);
         });
@@ -4495,12 +4505,27 @@
     }
     var STATUS_TEXT = { open: 'Open', pending: 'Waiting for you', resolved: 'Resolved', closed: 'Closed' };
 
+    function lastGroup() {
+      var groups = log.querySelectorAll('.msg-group');
+      return groups[groups.length - 1] || null;
+    }
+    // What a button or form said for the visitor. The bot's answer to it can arrive first: their
+    // own words belong above it. `before`: the last message when they pressed.
+    function addSaid(text, before) {
+      var answer = before ? before.nextElementSibling : null;
+      while (answer && !answer.classList.contains('msg-group')) answer = answer.nextElementSibling;
+      add('lead', text, null, Date.now());
+      var mine = lastGroup();
+      if (answer && answer !== mine && answer.parentNode === log) log.insertBefore(mine, answer);
+    }
+
     // Star rating card, shown under a resolved ticket or when a normal chat is closed.
     function renderRating(number) {
       var isChat = number === 'chat';
       if (isChat) {
         if (!state.closed || state.chatRated || !state.hasMessages) return;
-        if (state.lastTicket && state.lastTicket.status === 'resolved' && !state.lastTicket.rating) return;
+        // Closed because its ticket was resolved: the ticket asks for the stars, and only once.
+        if (state.lastTicket && state.lastTicket.status === 'resolved') return;
       } else {
         var last = state.lastTicket;
         if (!number || !last || last.number !== number || last.rating) return;
@@ -4551,13 +4576,16 @@
         if (!chosen) return;
         submit.disabled = true;
         var text = comment.value.trim();
+        var before = lastGroup();
+        var repliesBefore = state.replyCount || 0;
         postJson('/api/widget/rate', { token: state.token, ticket: number, rating: chosen, comment: text || null })
           .then(function (data) {
             card.remove();
             if (isChat) state.chatRated = true;
             else state.lastTicket = data.ticket;
-            add('lead', 'Rated ' + new Array(chosen + 1).join('⭐') + ' (' + chosen + '/5)' + (text ? ': ' + text : ''), null, Date.now());
-            if (!isChat) showTyping();
+            var answered = (state.replyCount || 0) !== repliesBefore;
+            addSaid('Rated ' + new Array(chosen + 1).join('⭐') + ' (' + chosen + '/5)' + (text ? ': ' + text : ''), before);
+            if (!isChat && !answered) showTyping();
           })
           .catch(function (error) { err.textContent = error.message; })
           .finally(function () { submit.disabled = false; });
@@ -4579,9 +4607,10 @@
       var t = state.lastTicket;
       if (!t) return;
       reopenBtn.disabled = true;
+      var before = lastGroup();
       postJson('/api/widget/reopen', { token: state.token, ticket: t.number })
         .then(function (data) {
-          add('lead', 'Reopen ticket');
+          addSaid('Reopen ticket', before);
           setLastTicket(data.ticket);
           setTicket(data.ticket);
           showClosed(false);
@@ -4634,7 +4663,12 @@
 
     function setTicket(t) {
       state.ticket = t && (t.status === 'open' || t.status === 'pending') ? t : null;
-      if (state.ticket) hideEmailAsk();
+      if (state.ticket) {
+        hideEmailAsk();
+        // Raised in another tab, or by the team: this form has nothing left to do.
+        var open = log.querySelector('.tform');
+        if (open && !open.sending) open.remove();
+      }
       if (t) {
         setTicketsTabVisible(true);
         loadMyTickets();
@@ -4647,15 +4681,30 @@
       ticketBanner.appendChild(el('span', 'tpill' + (pending ? ' pending' : ''), pending ? 'Waiting for you' : 'Open'));
       if (state.ticket.due_at_ms) ticketBanner.appendChild(el('span', null, 'Reply by ' + formatDue(state.ticket.due_at_ms)));
     }
-    function openTicketForm() {
+    // `from`: the bot's button that opened it (none: the menu). `from.ask`: the problem isn't known yet.
+    function openTicketForm(from) {
+      var already = log.querySelector('.tform');
+      if (already) { already.scrollIntoView({ block: 'nearest' }); already.querySelector('.field').focus({ preventScroll: true }); return; }
       if (state.ticket) { note('You already have ticket #' + state.ticket.number + '. Our team will reply soon.'); return; }
       hideEmailAsk();  // the form asks for the email itself
+      clearChoices();
       var f = el('form', 'tform');
       f.appendChild(el('div', 'tform-title', 'Raise a ticket'));
       var back = backText();
       f.appendChild(el('p', 'tform-hint', back
         ? back + ' and will reply then.'
         : customAwayText || 'Our team will reply within 24 hours.'));
+      var problemIn = null;
+      if (!from || from.ask) {
+        problemIn = el('textarea', 'field');
+        problemIn.rows = 2;
+        problemIn.placeholder = 'What do you need help with?';
+        problemIn.required = true;
+        problemIn.maxLength = 1000;
+        problemIn.style.resize = 'none';
+        problemIn.setAttribute('aria-label', 'What do you need help with?');
+        f.appendChild(problemIn);
+      }
       var emailIn = null;
       var phoneIn = null;
       var alwaysAsk = Boolean(config.always_ask_ticket_contact);
@@ -4697,30 +4746,46 @@
       row.appendChild(cancel);
       row.appendChild(submit);
       f.appendChild(row);
-      cancel.addEventListener('click', function () { f.remove(); renderChoices('raise_ticket'); scroll(); askEmailSoon(); });
+      cancel.addEventListener('click', function () {
+        f.remove();
+        if (from) renderChoices(from.open ? 'ticket_option' : from.kind, { kind: from.kind, ask: from.ask });
+        scroll();
+        askEmailSoon();
+      });
       f.addEventListener('submit', function (e) {
         e.preventDefault();
         err.textContent = '';
+        var digits = phoneIn ? phoneIn.value.replace(/\D/g, '').length : 10;
+        if (digits < 10 || digits > 15) { err.textContent = 'Please enter a valid phone number (10 to 15 digits).'; phoneIn.focus(); return; }
+        var problem = problemIn ? problemIn.value.trim() : '';
+        if (problemIn && !problem) { err.textContent = 'Please tell us what you need help with.'; problemIn.focus(); return; }
         submit.disabled = true;
+        f.sending = true;
+        var before = lastGroup();
         postJson('/api/widget/ticket', {
+          problem: problem || null,
           token: state.token,
           email: emailIn ? emailIn.value : null,
           phone: phoneIn ? phoneIn.value : null,
           video_url: videoIn.value.trim() || null,
         })
           .then(function (data) {
+            if (problem && !data.existing) addSaid(problem, before);
             f.remove();
             if (emailIn) state.knownEmail = true;
             if (phoneIn) state.knownPhone = true;
             setTicket(data.ticket);
             if (data.existing) note('You already have ticket #' + data.ticket.number + '.');
           })
-          .catch(function (error) { err.textContent = error.message; })
-          .finally(function () { submit.disabled = false; });
+          .catch(function (error) {
+            err.textContent = error instanceof TypeError ? 'Not sent. Check your connection and try again.' : error.message;
+            scroll();
+          })
+          .finally(function () { submit.disabled = false; f.sending = false; });
       });
       addLast(f);
       scroll();
-      setTimeout(function () { (emailIn || phoneIn || videoIn).focus(); }, 30);
+      setTimeout(function () { scroll(); if (isViewing()) (problemIn || emailIn || phoneIn || videoIn).focus({ preventScroll: true }); }, 30);
     }
     // "We're back tomorrow at 10 am", in the visitor's own time. Empty while the team's hours are on.
     function backText() {
@@ -4934,6 +4999,7 @@
           if (m && m.type === 'ticket') {
             setTicket(m.ticket);
             setLastTicket(m.ticket);
+            if (!m.ticket) loadMyTickets();  // deleted by the team
             if (m.ticket) {
               state.humanHandoff = true;
               renderHeadAvatar();
@@ -5028,6 +5094,8 @@
       renderHeadAvatar();
       renderHomeHeadline();
       syncCurrentThreadHandoff();
+      // Back online with new messages: a half-filled ticket form stays.
+      var openForm = changed ? null : log.querySelector('.tform');
       log.textContent = '';
       setLastTicket(data.last_ticket);
       state.replaying = true;
@@ -5058,6 +5126,7 @@
       syncPrivacy();
       showContactForm(Boolean(data.needs_contact));
       showClosed(data.conversation_status === 'closed' && !data.needs_contact);
+      if (openForm && !state.ticket) { clearChoices(); hideEmailAsk(); addLast(openForm); }
       setWaiting(data.waiting);
       scroll();  // the closed bar or contact form may have shrunk the message area
       if (changed || !state.socket) { disconnect(); connect(); }
@@ -5376,7 +5445,7 @@
       if (m.created_at_ms) state.latestAt = Math.max(state.latestAt || 0, m.created_at_ms);
       // Keep "Online / We reply within 24 hours" in step with what the bot just said: a
       // ticket offer means the team is away now; anything else, re-check right away.
-      var offersTicket = (m.sources || []).some(function (s) { return s && s.kind === 'raise_ticket'; });
+      var offersTicket = (m.sources || []).some(function (s) { return s && s.kind === 'raise_ticket' && !s.open; });
       if (m.role === 'bot' && offersTicket) setTeamLive(false);
       else if (m.role === 'bot') refreshPresence();
       if (isViewing()) { markSeen(); return; }
@@ -5444,7 +5513,14 @@
     moreBtn.addEventListener('click', function (e) {
       e.stopPropagation();
       endMenuItem.style.display = config.end_chat && state.hasMessages && !state.closed && !contact.classList.contains('show') ? '' : 'none';
+      ticketMenuItem.style.display = state.ready && !state.ticket && !state.closed && !contact.classList.contains('show') ? '' : 'none';
       setHeadMenu(!headMenu.classList.contains('open'));
+    });
+    ticketMenuItem.addEventListener('click', function () {
+      setHeadMenu(false);
+      // A new chat starts with their message; the bot then opens the form.
+      if (state.hasMessages) openTicketForm();
+      else sendChatText('I want to raise a ticket', false);
     });
     closeHeadBtn.addEventListener('click', function () {
       setHeadMenu(false);

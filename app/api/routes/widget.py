@@ -60,6 +60,7 @@ from app.services import banners as banner_svc
 from app.services import tickets as ticket_svc
 from app.services import updates as updates_svc
 from app.services.bot import ticket_flow
+from app.services.bot.ticket_words import asks_for_ticket
 from app.services.chat_settings import (
     CHAT_WALLPAPERS,
     HOME_COVERS,
@@ -185,6 +186,7 @@ class TicketIn(BaseModel):
     email: str | None = Field(default=None, max_length=256)
     phone: str | None = Field(default=None, max_length=32)
     video_url: str | None = Field(default=None, max_length=1000)
+    problem: str | None = Field(default=None, max_length=MAX_MESSAGE_CHARS)
 
 
 class EmailIn(BaseModel):
@@ -259,7 +261,12 @@ def _resolve_visitor(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="Please enter a valid email."
             )
-        return WidgetVisitor(project.id, anonymous_id, _clean_name(body.contact.name), email)
+        name = _clean_name(body.contact.name)
+        if not name:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="Please enter your name."
+            )
+        return WidgetVisitor(project.id, anonymous_id, name, email)
     if body.new_conversation and current is not None:
         return WidgetVisitor(
             project.id, anonymous_id, current.name, current.email, current.verified,
@@ -1085,6 +1092,16 @@ async def widget_session(
     }
 
 
+async def _ticket_left(
+    db: AsyncSession, project_id: int, subscriber_id: str
+) -> dict[str, Any] | None:
+    """The chat's ticket after one was deleted: the open one, else the latest."""
+    active = await ticket_svc.active_ticket(db, project_id, subscriber_id)
+    if active is not None:
+        return ticket_svc.public_view(active)
+    return await _last_ticket_view(db, project_id, subscriber_id)
+
+
 async def _last_ticket_view(
     db: AsyncSession, project_id: int, subscriber_id: str
 ) -> dict[str, Any] | None:
@@ -1224,6 +1241,7 @@ async def widget_ticket(
             email=body.email,
             phone=body.phone,
             video_url=body.video_url,
+            problem=body.problem,
         )
     except ticket_flow.TicketFormError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -1501,7 +1519,8 @@ async def widget_message(
         r_first = await apply_chatbot_rules(
             db, project, lead, trigger="first_message", text=text, now_ms=now_ms
         )
-        skip_ai = skip_ai or bool(r_first.get("skip_ai"))
+        # A welcome rule must not swallow "raise a ticket" (the chat menu sends it in a new chat).
+        skip_ai = bool(r_first.get("skip_ai")) and not asks_for_ticket(text)
     if text:
         r_kw = await apply_chatbot_rules(
             db, project, lead, trigger="message_contains", text=text, now_ms=now_ms
@@ -1639,6 +1658,14 @@ async def widget_socket(websocket: WebSocket) -> None:
                     },
                 }
             )
+            return
+        if event.get("type") == "ticket.deleted":
+            # What is left, if anything: their chat must not hold on to a ticket that is gone.
+            async with AsyncSessionLocal() as db:
+                left = await _ticket_left(
+                    db, visitor.project_id, _subscriber_id(visitor.visitor_id)
+                )
+            await websocket.send_json({"type": "ticket", "ticket": left})
             return
         if event.get("type") == "bot.resumed":
             await websocket.send_json(

@@ -2,8 +2,9 @@
 
 Bot answers ──▶ "Did this solve your issue?" [Yes] [No]
 No (or the bot can't answer):
-    team live ──▶ hand over to live chat
+    team live ──▶ hand over to live chat, with a small [Raise a ticket] for who prefers one
     team away ──▶ "Do you want to raise a ticket?" [Yes] [No]
+Asks for one ("I want to raise a ticket") ──▶ the form right away, team live or not
 Yes, raise a ticket ──▶ form: email + phone (if we don't have them), optional video link
 
 On Instagram the buttons are quick-reply chips, and the "form" is the bot asking for the
@@ -27,14 +28,18 @@ from app.services import tickets as svc
 from app.services.bot import ig_buttons
 from app.services.bot.misses import new_miss
 from app.services.bot.respond import deliver_bot_message
+from app.services.bot.ticket_words import asks_for_ticket, only_asks_for_ticket
 from app.services.chatbot_rules import apply_chatbot_rules
-from app.services.conversations import lock_lead
+from app.services.conversations import BLOCKED, lock_lead, publish_status, reopen_on_message
 from app.services.flow.engine import is_within_24h_window
 
 logger = logging.getLogger(__name__)
 
 SOLVED_BUTTONS: dict[str, Any] = {"type": "actions", "kind": "solved"}
 RAISE_BUTTONS: dict[str, Any] = {"type": "actions", "kind": "raise_ticket"}
+# The team is online and takes over, but the visitor may prefer a ticket: one small button.
+TICKET_OPTION: dict[str, Any] = {"type": "actions", "kind": "ticket_option"}
+FORM_REPLY = "Sure! Just fill in this short form."
 ACTIONS = ("solved", "not_solved", "no_ticket")
 
 # What the visitor "says" by pressing a button. The widget shows the same words.
@@ -101,13 +106,36 @@ async def handoff_reply(
         return (followup_ticket_reply(ticket) if already_handed_off else active_reply(ticket)), []
     if not await svc.team_live(project, at_ms):
         return AWAY_REPLY, [RAISE_BUTTONS]
-    return (FOLLOWUP_REPLY if already_handed_off else project.handoff_message), []
+    return (FOLLOWUP_REPLY if already_handed_off else project.handoff_message), [TICKET_OPTION]
+
+
+async def ticket_request(
+    db: AsyncSession, project: Project, lead: Lead, text: str, at_ms: int
+) -> bool:
+    """"I want to raise a ticket": open the form right away, whether the team is online or not.
+    False: the message doesn't ask for one (or this channel has no ticket form)."""
+    if lead.channel not in ("web", "instagram") or not asks_for_ticket(text):
+        return False
+    lead.needs_human = True  # they want a person, even if they never finish the form
+    await db.commit()
+    ticket = await svc.active_ticket(db, project.id, lead.subscriber_id)
+    if ticket is not None:
+        await deliver_bot_message(db, project, lead, active_reply(ticket), at_ms)
+    elif lead.channel == "instagram":
+        await start_dm_ticket(db, project, lead, at_ms)
+    else:
+        # `ask`: nothing said about the problem yet, so the form asks for it.
+        known = await last_question(db, project.id, lead.subscriber_id)
+        form = {**RAISE_BUTTONS, "open": True, "ask": not known or only_asks_for_ticket(text)}
+        await deliver_bot_message(db, project, lead, FORM_REPLY, at_ms, sources=[form])
+    await publish_inbox_event(project.id, lead.subscriber_id, "lead.updated", {"needs_human": True})
+    return True
 
 
 async def last_question(db: AsyncSession, project_id: int, *subscriber_ids: str) -> str:
-    """The visitor's latest typed message (button presses don't count), in one chat or in a
-    chat and the ones merged into it."""
-    text = await db.scalar(
+    """The visitor's latest typed message, in one chat or in a chat and the ones merged into it.
+    Button presses don't count, nor does "raise a ticket": it says nothing about the problem."""
+    texts = await db.scalars(
         select(Message.text)
         .where(
             Message.project_id == project_id,
@@ -116,9 +144,9 @@ async def last_question(db: AsyncSession, project_id: int, *subscriber_ids: str)
             Message.text.not_in([*CHOICE_LABELS.values(), *ig_buttons.CHIP_TITLES]),
         )
         .order_by(Message.created_at_ms.desc(), Message.id.desc())
-        .limit(1)
+        .limit(10)
     )
-    return text or ""
+    return next((t for t in texts if t and not only_asks_for_ticket(t)), "")
 
 
 async def _record_feedback(db: AsyncSession, project: Project, lead: Lead, action: str) -> None:
@@ -210,15 +238,22 @@ async def raise_ticket(
     phone: str | None,
     video_url: str | None,
     subject: str | None = None,
+    problem: str | None = None,
 ) -> Ticket:
-    """Create the visitor's ticket from the form. Email and phone are required unless known."""
+    """Create the visitor's ticket from the form. Email and phone are required unless known.
+    `problem` is what they typed in the form: it also goes into the chat for the team."""
+    if lead.status == BLOCKED:
+        raise TicketFormError("Sorry, a ticket can't be raised from this chat.")
     clean_email = svc.clean_email(email) if email else None
     clean_phone = svc.clean_phone(phone) if phone else None
     if email and clean_email is None:
         raise TicketFormError("Please enter a valid email.")
     if phone and clean_phone is None:
         raise TicketFormError("Please enter a valid phone number (10 to 15 digits).")
-    always_ask = bool((project.widget_settings or {}).get("always_ask_ticket_contact"))
+    # The website form's switch: in a DM the bot only asks for what is missing.
+    always_ask = lead.channel == "web" and bool(
+        (project.widget_settings or {}).get("always_ask_ticket_contact")
+    )
     if always_ask:
         if not clean_email:
             raise TicketFormError("Please enter your email.")
@@ -233,7 +268,18 @@ async def raise_ticket(
     if video_url and clean_video is None:
         raise TicketFormError("The video link should start with https://")
 
-    subject = subject or await last_question(db, project.id, lead.subscriber_id)
+    await lock_lead(db, lead)  # sent twice at once: one ticket, and the problem saved once
+    existing = await svc.active_ticket(db, project.id, lead.subscriber_id)
+    if existing is not None:
+        await db.commit()
+        raise svc.TicketExists(existing)
+    problem = (problem or "").strip()
+    subject = subject or problem or await last_question(db, project.id, lead.subscriber_id)
+    # The team may have closed the chat while the form was being filled in.
+    reopened = reopen_on_message(lead, at_ms)
+    if problem:
+        lead.last_inbound_at = at_ms
+        db.add(_said(project, lead, problem, at_ms))
     ticket = await svc.create_ticket(
         db,
         project,
@@ -246,6 +292,10 @@ async def raise_ticket(
         phone=clean_phone,
         video_url=clean_video,
     )
+    if problem:
+        await _publish_said(project, lead, problem, at_ms)
+    if reopened:
+        await publish_status(lead)
     await deliver_bot_message(
         db,
         project,
@@ -360,20 +410,26 @@ async def tell_customers(
     return told
 
 
+def _said(project: Project, lead: Lead, text: str, at_ms: int) -> Message:
+    return Message(
+        project_id=project.id,
+        subscriber_id=lead.subscriber_id,
+        role="lead",
+        text=text,
+        attachments=[],
+        created_at_ms=at_ms,
+    )
+
+
 async def _customer_says(
     db: AsyncSession, project: Project, lead: Lead, text: str, at_ms: int
 ) -> None:
-    db.add(
-        Message(
-            project_id=project.id,
-            subscriber_id=lead.subscriber_id,
-            role="lead",
-            text=text,
-            attachments=[],
-            created_at_ms=at_ms,
-        )
-    )
+    db.add(_said(project, lead, text, at_ms))
     await db.commit()
+    await _publish_said(project, lead, text, at_ms)
+
+
+async def _publish_said(project: Project, lead: Lead, text: str, at_ms: int) -> None:
     await publish_inbox_event(
         project.id,
         lead.subscriber_id,

@@ -105,6 +105,9 @@ async def test_web_answers_ask_if_solved_and_handoff_depends_on_team(
     texts = await _bot_texts(db_session)
     assert texts[-2:] == [shop.handoff_message, ticket_flow.FOLLOWUP_REPLY]
     assert texts.count(shop.handoff_message) == 1
+    # Someone may still prefer a ticket over waiting in the chat.
+    msg = await db_session.scalar(select(Message).order_by(Message.id.desc()))
+    assert msg is not None and msg.attachments == [ticket_flow.TICKET_OPTION]
 
 
 async def test_buttons_are_recorded_and_not_solved_offers_a_ticket(

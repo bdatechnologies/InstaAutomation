@@ -14,12 +14,17 @@ PREFIX = "TKT:"
 # Chip titles (Instagram allows 20 characters). A tap shows these words in the chat.
 SOLVED_CHIPS = [("Yes, solved it", "TKT:solved"), ("No, I need help", "TKT:not_solved")]
 RAISE_CHIPS = [("Yes, raise a ticket", "TKT:raise"), ("No, thanks", "TKT:no_ticket")]
+TICKET_CHIP = ("Raise a ticket", "TKT:raise")
 SKIP_CHIP = ("Skip", "TKT:skip")
 CANCEL_CHIP = ("Cancel", "TKT:cancel")
 REOPEN_TITLE = "Reopen ticket"
 
 # Taps are lead messages too, but they are not the customer's question.
-CHIP_TITLES = [t for t, _ in SOLVED_CHIPS + RAISE_CHIPS] + [SKIP_CHIP[0], CANCEL_CHIP[0]]
+CHIP_TITLES = [t for t, _ in SOLVED_CHIPS + RAISE_CHIPS] + [
+    TICKET_CHIP[0],
+    SKIP_CHIP[0],
+    CANCEL_CHIP[0],
+]
 
 
 def _rate_chips(number: str) -> list[tuple[str, str]]:
@@ -38,6 +43,8 @@ def chips_for(attachments: list[dict[str, Any]] | None) -> list[MetaQuickReply]:
             chips = SOLVED_CHIPS
         elif kind == "raise_ticket":
             chips = RAISE_CHIPS
+        elif kind == "ticket_option":
+            chips = [TICKET_CHIP]
         elif kind == "rate" and item.get("ticket"):
             chips = _rate_chips(str(item["ticket"]))
         elif kind == "skip":

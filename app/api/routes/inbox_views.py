@@ -6,10 +6,10 @@ server only stores and checks the conditions.
 """
 
 import time
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,7 +27,7 @@ Channel = Literal["web", "instagram", "email", "whatsapp", "telegram"]
 
 class ViewFilters(BaseModel):
     status: Literal["open", "snoozed", "closed", "any"] = "open"
-    channels: list[Channel] = Field(default_factory=list, max_length=4)  # empty: all
+    channels: list[Channel] = Field(default_factory=list, max_length=20)  # empty: all
     tags: list[str] = Field(default_factory=list, max_length=20)  # any of these
     # "" anyone, "__me__" whoever opens the view, "__none__" unassigned, else a username
     assignee: str = Field(default="", max_length=64)
@@ -60,14 +60,18 @@ class ViewFilters(BaseModel):
         return list(dict.fromkeys(channels))
 
 
+# Only spaces is nothing: it would be a view with no name to click on.
+ViewName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
+
+
 class ViewIn(BaseModel):
-    name: str = Field(min_length=1, max_length=60)
+    name: ViewName
     shared: bool = False
     filters: ViewFilters = Field(default_factory=ViewFilters)
 
 
 class ViewPatch(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=60)
+    name: ViewName | None = None
     shared: bool | None = None
     filters: ViewFilters | None = None
 

@@ -7,10 +7,11 @@ over, the bot being paused or switched off, a photo the bot can't read, and so o
 
 import logging
 import os
+import time
 from typing import Any
 from urllib.parse import urlencode
 
-from sqlalchemy import desc, func, select, text
+from sqlalchemy import desc, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.redis import get_redis, publish_inbox_event
@@ -33,6 +34,8 @@ from app.services.tickets import (
 logger = logging.getLogger(__name__)
 
 MAX_CHATS_PER_RUN = 500
+# The worker stops a job after 60 s, and its phone alerts go out last: the rest waits a minute.
+MAX_SECONDS_PER_RUN = 30
 
 
 def bot_paused_until(lead: Lead, now_ms: int) -> int | None:
@@ -216,35 +219,76 @@ async def route_project(db: AsyncSession, project: Project, now_ms: int) -> dict
             await db.scalars(select(InboxTeam).where(InboxTeam.project_id == project.id))
         ).all()
     }
-    leads = (
-        await db.scalars(
-            select(Lead)
-            .where(Lead.project_id == project.id, Lead.conversation_status == OPEN)
-            .order_by(Lead.last_inbound_at)
-            .limit(MAX_CHATS_PER_RUN)
-        )
-    ).all()
+    # Every chat that may be waiting for a person: thousands of older open ones, where the bot
+    # answered, must not stand in the way of the customer who is waiting now.
+    leads = list(
+        (
+            await db.scalars(
+                select(Lead)
+                .where(
+                    Lead.project_id == project.id,
+                    Lead.conversation_status == OPEN,
+                    Lead.status != BLOCKED,
+                    or_(Lead.needs_human.is_(True), Lead.bot_paused_at > now_ms - BOT_PAUSE_MS),
+                )
+                .order_by(Lead.last_inbound_at)
+            )
+        ).all()
+    )
+    waiting = await waiting_since_many(db, project, leads, now_ms)
     # Team-only teammates aren't handed chats outside their teams.
     team_only = await team_only_scopes(db, project.id)
-    pushes: list[tuple[str, list[str], str, str]] = []
-    for lead in leads:
-        since = await waiting_since(db, project, lead, now_ms)
+
+    def pool_for(meta: dict[str, Any]) -> list[str]:
+        members = team_members.get(meta.get("team_id"))  # type: ignore[arg-type]
+        if members is None:
+            return [u for u in candidates if u not in team_only]
+        return [u for u in candidates if u in members]
+
+    def needs_someone(lead: Lead) -> bool:
+        """Nobody has it, and somebody here can take it."""
+        meta = lead.metadata_json or {}
+        owner = meta.get("assigned_to")
+        return auto_assign and (not owner or owner in away) and bool(pool_for(meta))
+
+    def to_do(lead: Lead) -> bool:
+        """Is there anything to do for this chat now? One nobody can take waits for the next run."""
+        since = waiting.get(lead.subscriber_id)
         if since is None:
-            continue
+            return False
+        if needs_someone(lead):
+            return True
+        meta = lead.metadata_json or {}
+        return (
+            overdue_alert
+            and meta.get("overdue_alerted") != since
+            and working_ms_between(project, since, now_ms) // 60000 >= target
+        )
+
+    pushes: list[tuple[str, list[str], str, str]] = []
+    # Customers without anyone come before alerts about the rest; each longest waiting first.
+    todo = sorted(
+        (ld for ld in leads if to_do(ld)),
+        key=lambda ld: (not needs_someone(ld), waiting[ld.subscriber_id]),
+    )
+    stop_at = time.monotonic() + MAX_SECONDS_PER_RUN
+    for lead in todo[:MAX_CHATS_PER_RUN]:
+        if time.monotonic() > stop_at:
+            break
         await lock_lead(db, lead)
+        since = await waiting_since(db, project, lead, now_ms)
+        if since is None:  # answered or closed a moment ago
+            await db.commit()
+            continue
         meta: dict[str, Any] = dict(lead.metadata_json or {})
         name = contact_name(lead)
         members = team_members.get(meta.get("team_id"))  # type: ignore[arg-type]
+        assigned: str | None = None
 
         # A customer waiting on someone who went Away is handed to someone available.
         away_owner = meta.get("assigned_to") if meta.get("assigned_to") in away else None
         if auto_assign and (not meta.get("assigned_to") or away_owner):
-            pool = (
-                [u for u in candidates if u not in team_only]
-                if members is None
-                else [u for u in candidates if u in members]
-            )
-            pick = await next_assignee(project, pool)
+            pick = await next_assignee(project, pool_for(meta))
             if pick:
                 if away_owner:
                     meta["reassigned_from"] = away_owner
@@ -255,9 +299,7 @@ async def route_project(db: AsyncSession, project: Project, now_ms: int) -> dict
                     "New chat assigned to you", name,
                 )
                 pushes.append((lead.subscriber_id, [pick], "New chat assigned to you", name))
-                await publish_inbox_event(
-                    project.id, lead.subscriber_id, "lead.updated", {"assigned_to": pick}
-                )
+                assigned = pick
                 done["assigned"] += 1
 
         waited_min = working_ms_between(project, since, now_ms) // 60000
@@ -277,7 +319,13 @@ async def route_project(db: AsyncSession, project: Project, now_ms: int) -> dict
             lead.metadata_json = meta
             done["alerted"] += 1
 
-    await db.commit()
+        # One chat at a time: the customer can keep writing while the others are looked at.
+        await db.commit()
+        if assigned:
+            await publish_inbox_event(
+                project.id, lead.subscriber_id, "lead.updated", {"assigned_to": assigned}
+            )
+
     for sid, who, title, body in pushes:
         await _push(project, sid, who, title, body)
     return done

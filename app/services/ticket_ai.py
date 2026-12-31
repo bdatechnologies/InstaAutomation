@@ -17,12 +17,14 @@ from sqlalchemy import exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.models.lead import Lead
 from app.models.message import Message
 from app.models.project import Project
 from app.models.ticket import Ticket, TicketEvent
 from app.services import tickets as svc
 from app.services.ai.setter import generate_ai_reply
 from app.services.chat_access import tickets_seen
+from app.services.conversations import whole_chat
 
 # "Similar" needs the same category AND a close fingerprint. On short complaints the e5 score
 # alone overlaps too much (same problem 0.78-0.90, different problems up to 0.90), while the
@@ -498,7 +500,9 @@ async def suggest_reply(db: AsyncSession, project: Project, subscriber_id: str) 
     from app.services.bot.misses import suggest_answer
     from app.services.bot.ticket_flow import last_question
 
-    question = await last_question(db, project.id, subscriber_id)
+    lead = await db.get(Lead, (project.id, subscriber_id))
+    chats = whole_chat(lead) if lead else [subscriber_id]
+    question = await last_question(db, project.id, *chats)
     if not question or _is_chip(question):
         ticket = await svc.active_ticket(db, project.id, subscriber_id)
         question = ticket.subject if ticket else ""

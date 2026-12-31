@@ -16,7 +16,7 @@ from app.models.inbox_team import InboxTeam
 from app.models.lead import Lead, LeadTag
 from app.models.project import Project
 from app.services.bot.respond import BOT_PAUSE_MS, deliver_bot_message
-from app.services.conversations import lock_lead
+from app.services.conversations import keep_notes, lock_lead
 from app.services.notifications import add_notifications, contact_name
 
 _TRIGGERS = {"message_contains", "first_message", "ticket_raised"}
@@ -259,7 +259,7 @@ async def _apply_rules(
                 "created_at_ms": now_ms,
             }
             notes.insert(0, note)
-            meta["notes"] = notes[:100]
+            meta["notes"] = keep_notes(notes)
             new_notes.append(note)
             meta_changed = True
         if rule["auto_reply"] and not human_handling and not answered:

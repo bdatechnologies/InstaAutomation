@@ -16,7 +16,7 @@ from app.models.message import Message
 from app.models.project import Project
 from app.models.setting import ErrorLog
 from app.services import custom_fields as cf
-from app.services.conversations import give_tag, lock_lead
+from app.services.conversations import give_tag, keep_notes, lock_lead
 
 # Steps that do one thing and go straight on to the next step.
 SIMPLE_STEPS = frozenset({"action", "assign", "ticket", "note", "notify", "contact", "handoff"})
@@ -244,7 +244,7 @@ async def _note(db: AsyncSession, lead: Lead, flow: Flow, text: str, now_ms: int
         "text": text[:2000],
         "created_at_ms": now_ms,
     }
-    meta["notes"] = [note, *(meta.get("notes") or [])][:100]
+    meta["notes"] = keep_notes([note, *(meta.get("notes") or [])])
     lead.metadata_json = meta
     await db.commit()
     await publish_inbox_event(lead.project_id, lead.subscriber_id, "lead.updated", {})

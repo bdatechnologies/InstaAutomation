@@ -1522,6 +1522,12 @@ button:active > .pick-slot > .pick-mark {
   padding-right: 30px;
   transition: translate 320ms var(--glide), padding-right 0s;
 }
+/* The messages of a chat read far back. Only ones whose height is known: nothing can jump. */
+.chat-row { contain-intrinsic-height: auto 60px; }
+.chat-row.is-settled:not(:has([role='menu'])) {
+  content-visibility: auto;
+  overflow-clip-margin: 8px; /* the ring around a found message */
+}
 .contact-row {
   display: grid;
   grid-template-rows: 1fr;

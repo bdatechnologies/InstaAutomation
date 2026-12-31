@@ -24,6 +24,7 @@ from sqlalchemy import (
     text,
     update,
 )
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -39,7 +40,7 @@ from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, get_db
 from app.core.guards import same_site
 from app.core.live import tell_after_commit
-from app.core.realtime import relay_channel
+from app.core.realtime import LiveEvent, relay_channel
 from app.core.redis import get_redis, inbox_project_channel, publish_inbox_event
 from app.core.security import verify_session_token
 from app.core.text import contains
@@ -60,7 +61,7 @@ from app.services.bot.respond import BOT_PAUSE_MS
 from app.services.chat_access import (
     SCOPE_MANAGER,
     lead_visible,
-    scope_for,
+    team_only_scopes,
     ticket_visible,
     visible_clause,
 )
@@ -68,15 +69,18 @@ from app.services.chat_routing import waiting_since_many
 from app.services.chat_summary import rewrite_reply, summarize_chat
 from app.services.conversations import (
     BLOCKED,
+    MAX_NOTES,
     SNOOZED,
     STATUSES,
     apply_status,
     delete_conversation,
     give_tag,
+    keep_notes,
     lock_lead,
     publish_status,
     reopen_on_message,
     schedule_media_cleanup,
+    written_notes,
 )
 from app.services.email import email_configured
 from app.services.flow.engine import WINDOW_24H_MS, is_within_24h_window
@@ -106,6 +110,10 @@ router = APIRouter(tags=["inbox"])
 MAX_ID = 2**31 - 1
 MAX_MS = 8_640_000_000_000_000  # the last date a browser knows
 BodyId = Annotated[int, Field(ge=1, le=MAX_ID)]
+
+MAX_REPLY_CHARS = 20_000  # as for scheduled replies
+MAX_NOTE_CHARS = 10_000
+MAX_PHONE_CHARS = 40
 
 MAX_SNOOZE_MS = 90 * 24 * 60 * 60 * 1000
 
@@ -254,7 +262,7 @@ def _normalize_attachments(
     return normalized
 
 
-def _preview(message: Message) -> str:
+def _preview(message: Any) -> str:
     """The thread list's last-message line: the text, or what was attached."""
     if (message.text or "").strip():
         return message.text
@@ -575,8 +583,10 @@ async def _thread_rows(
     only those chats: the screen asks for the ones that just changed instead of the whole list."""
     only = [Lead.subscriber_id.in_(ids)] if ids else []
     order = (desc(Lead.last_inbound_at).nulls_last(), desc(Lead.created_at))
+    # Plain rows, not Lead objects: the list is thousands long and only read from.
+    lead_row = select(*Lead.__table__.c)
     not_closed = (
-        select(Lead)
+        lead_row
         .where(
             Lead.project_id == project.id,
             Lead.conversation_status != "closed",
@@ -586,15 +596,14 @@ async def _thread_rows(
         .order_by(*order)
     )
     first = open_limit or MAX_ACTIVE_THREADS
-    active = list((await db.scalars(not_closed.limit(first))).all())
+    active: list[Any] = list((await db.execute(not_closed.limit(first))).all())
     if len(active) == first:  # there may be older ones
         have = {ld.subscriber_id for ld in active}
         must_see = not_closed.where(_must_see(user)).limit(MAX_MUST_SEE)
-        active += [ld for ld in (await db.scalars(must_see)).all() if ld.subscriber_id not in have]
+        active += [ld for ld in (await db.execute(must_see)).all() if ld.subscriber_id not in have]
     closed = (
-        await db.scalars(
-            select(Lead)
-            .where(
+        await db.execute(
+            lead_row.where(
                 Lead.project_id == project.id,
                 Lead.conversation_status == "closed",
                 *visible_clause(project),
@@ -604,7 +613,7 @@ async def _thread_rows(
             .limit(closed_limit or MAX_CLOSED_THREADS)
         )
     ).all()
-    leads = sorted(
+    leads: list[Any] = sorted(
         [*active, *closed],
         key=lambda ld: (
             ld.last_inbound_at is not None,
@@ -615,34 +624,28 @@ async def _thread_rows(
     )
     now_ms = int(time.time() * 1000)
     subs = [ld.subscriber_id for ld in leads]
-    last_msgs: dict[str, Message] = {}
+    last_msgs: dict[str, Any] = {}
+    last_row = select(
+        Message.subscriber_id, Message.role, Message.text, Message.attachments,
+        Message.created_at_ms,
+    )
     if subs:
         if db.get_bind().dialect.name == "postgresql":
-            last_id_rows = (
-                await db.scalars(
-                    text(
-                        """
-                        SELECT lm.id
-                        FROM unnest(CAST(:subs AS text[])) AS c(subscriber_id)
-                        CROSS JOIN LATERAL (
-                            SELECT id
-                            FROM messages
-                            WHERE project_id = :pid AND subscriber_id = c.subscriber_id
-                            ORDER BY id DESC
-                            LIMIT 1
-                        ) lm
-                        """
-                    ),
-                    {"pid": project.id, "subs": subs},
-                )
-            ).all()
-            if last_id_rows:
-                last_msgs = {
-                    m.subscriber_id: m
-                    for m in (
-                        await db.scalars(select(Message).where(Message.id.in_(last_id_rows)))
-                    ).all()
-                }
+            newest = text(
+                """
+                SELECT lm.subscriber_id, lm.role, lm.text, lm.attachments, lm.created_at_ms
+                FROM unnest(CAST(:subs AS text[])) AS c(subscriber_id)
+                CROSS JOIN LATERAL (
+                    SELECT subscriber_id, role, text, attachments, created_at_ms
+                    FROM messages
+                    WHERE project_id = :pid AND subscriber_id = c.subscriber_id
+                    ORDER BY id DESC
+                    LIMIT 1
+                ) lm
+                """
+            ).columns(*last_row.selected_columns)
+            found = await db.execute(newest, {"pid": project.id, "subs": subs})
+            last_msgs = {m.subscriber_id: m for m in found.all()}
         else:
             last_ids = (
                 select(func.max(Message.id))
@@ -651,7 +654,7 @@ async def _thread_rows(
             )
             last_msgs = {
                 m.subscriber_id: m
-                for m in (await db.scalars(select(Message).where(Message.id.in_(last_ids)))).all()
+                for m in (await db.execute(last_row.where(Message.id.in_(last_ids)))).all()
             }
     on_email = await _now_on_email(db, project.id, leads)
     waiting = await waiting_since_many(db, project, leads, now_ms)
@@ -1403,6 +1406,9 @@ async def _linked_tickets(
     ]
 
 
+MAX_MERGED = 50
+
+
 class MergeRequest(BaseModel):
     from_subscriber_id: str = Field(min_length=1, max_length=128)
 
@@ -1436,10 +1442,14 @@ async def merge_chats(
     now_ms = int(time.time() * 1000)
     merged = [s for s in main_meta.get("merged_from") or [] if s != other_id]
     merged += [other_id, *[s for s in other_meta.get("merged_from") or [] if s not in merged]]
-    main_meta["merged_from"] = merged[:50]
+    if len(merged) > MAX_MERGED:
+        raise HTTPException(
+            status_code=400, detail=f"A chat can have up to {MAX_MERGED} others merged into it."
+        )
+    main_meta["merged_from"] = merged
     notes = [*(main_meta.get("notes") or []), *(other_meta.get("notes") or [])]
     notes.sort(key=lambda n: int(n.get("created_at_ms") or 0), reverse=True)
-    main_meta["notes"] = notes[:100]
+    main_meta["notes"] = keep_notes(notes)
     main.metadata_json = main_meta
     other_meta["merged_into"] = subscriber_id
     other_meta.pop("merged_from", None)
@@ -1603,6 +1613,12 @@ async def _inbox_agent_profile(db: AsyncSession, username: str) -> dict[str, Any
     return profile
 
 
+async def _name_for_team(db: AsyncSession, user: dict[str, Any]) -> str:
+    """Who did this, in notes and bells: the admin is "Admin" there, not "Team" as visitors see."""
+    known = await _inbox_agent_profile(db, str(user.get("sub") or ""))
+    return str((known or await _agent_profile_from_user(db, user))["name"])
+
+
 # A reply that got no answer counts as under way for this long; a sent one is remembered a day.
 REPLY_PENDING_SECONDS = 120
 REPLY_SENT_SECONDS = 86_400
@@ -1654,6 +1670,14 @@ async def send_manual_reply(
     text = body.text.strip()
     if not text and not body.attachment_url and body.article_id is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Message is empty")
+    if len(text) > MAX_REPLY_CHARS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"A message can have up to {MAX_REPLY_CHARS:,} characters. Send it in parts.",
+        )
+    if body.attachment_url and not body.attachment_url.startswith(("https://", "http://")):
+        # It becomes a link the customer can press.
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Not a web address")
     article_card = (
         await _article_card(db, project, body.article_id) if body.article_id is not None else None
     )
@@ -1950,7 +1974,7 @@ async def _notify_assigned(
     """Bell entry for the teammate a chat was just given to (not when you take it yourself)."""
     if assignee == user.get("sub"):
         return
-    actor = (await _agent_profile_from_user(db, user))["name"]
+    actor = await _name_for_team(db, user)
     await add_notifications(
         db,
         project.id,
@@ -1969,7 +1993,7 @@ async def _notify_team(
     members = [m for m in (team.members or []) if m != user.get("sub")]
     if not members:
         return
-    actor = (await _agent_profile_from_user(db, user))["name"]
+    actor = await _name_for_team(db, user)
     await add_notifications(
         db,
         project.id,
@@ -2000,7 +2024,7 @@ def _append_assign_event(
             "created_at_ms": at_ms,
         },
     )
-    meta["notes"] = notes[:100]
+    meta["notes"] = keep_notes(notes)
 
 
 @router.post("/api/inbox/threads/bulk")
@@ -2077,8 +2101,9 @@ async def bulk_update_threads(
             next_assignee = assignee if body.action == "assign" else None
             meta["assigned_to"] = next_assignee
             if previous != next_assignee:
-                actor = (await _agent_profile_from_user(db, user))["name"]
-                target_name = assigned_agent["name"] if assigned_agent and next_assignee else None
+                actor = await _name_for_team(db, user)
+                target = await _inbox_agent_profile(db, next_assignee) if next_assignee else None
+                target_name = target["name"] if target else next_assignee
                 _append_assign_event(meta, target_name, actor, str(user.get("sub") or ""), now_ms)
             lead.metadata_json = meta
             assign_events.append(lead.subscriber_id)
@@ -2258,12 +2283,19 @@ async def add_tag(
     await _get_lead(db, project, subscriber_id)
     tag = body.tag.strip()
     if tag:
-        await give_tag(db, project.id, subscriber_id, tag)
-        await db.commit()
+        try:
+            await give_tag(db, project.id, subscriber_id, tag)
+            await db.commit()
+        except IntegrityError as exc:  # somebody deleted the chat this very moment
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found"
+            ) from exc
     return {"status": "ok"}
 
 
-@router.delete("/api/inbox/threads/{subscriber_id}/tags/{tag}")
+@router.delete("/api/inbox/threads/{subscriber_id}/tags")  # ?tag=: any name, "a/b" and ".." too
+@router.delete("/api/inbox/threads/{subscriber_id}/tags/{tag}")  # pages opened before that
 async def remove_tag(
     subscriber_id: str,
     tag: str,
@@ -2304,6 +2336,10 @@ async def update_lead_details(
     meta_changed = False
     if body.phone is not None:
         cleaned = body.phone.strip()
+        if len(cleaned) > MAX_PHONE_CHARS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="That phone number is too long."
+            )
         if cleaned:
             meta["phone"] = cleaned
         else:
@@ -2315,7 +2351,7 @@ async def update_lead_details(
         if not assignee:
             meta.pop("assigned_to", None)
             if previous:
-                actor = (await _agent_profile_from_user(db, user))["name"]
+                actor = await _name_for_team(db, user)
                 _append_assign_event(
                     meta, None, actor, str(user.get("sub") or ""), int(time.time() * 1000)
                 )
@@ -2337,8 +2373,9 @@ async def update_lead_details(
                     )
             if previous != assignee:
                 await _notify_assigned(db, project, lead, assignee, user)
-                actor = (await _agent_profile_from_user(db, user))["name"]
-                target_name = (await _agent_profile_by_username(db, assignee))["name"]
+                actor = await _name_for_team(db, user)
+                target = await _inbox_agent_profile(db, assignee)
+                target_name = target["name"] if target else assignee
                 _append_assign_event(
                     meta, target_name, actor, str(user.get("sub") or ""), int(time.time() * 1000)
                 )
@@ -2399,6 +2436,18 @@ async def update_lead_details(
     }
 
 
+def _note_text(body: NoteRequest) -> str:
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Note cannot be empty")
+    if len(text) > MAX_NOTE_CHARS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"A note can have up to {MAX_NOTE_CHARS:,} characters.",
+        )
+    return text
+
+
 @router.post("/api/inbox/threads/{subscriber_id}/notes")
 async def add_note(
     subscriber_id: str,
@@ -2409,13 +2458,16 @@ async def add_note(
 ) -> dict[str, Any]:
     """Add a private internal note to a conversation."""
     lead = await _get_lead(db, project, subscriber_id)
-    text = body.text.strip()
-    if not text:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Note cannot be empty")
+    text = _note_text(body)
     await lock_lead(db, lead)
     meta = dict(lead.metadata_json or {})
     notes = list(meta.get("notes") or [])
-    author = (await _agent_profile_from_user(db, user))["name"]
+    if written_notes(notes) >= MAX_NOTES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"This chat has {MAX_NOTES} notes already. Delete one you no longer need first.",
+        )
+    author = await _name_for_team(db, user)
     mentions = await _mentioned_usernames(db, project, text, exclude=str(user.get("sub") or ""))
     note = {
         "id": uuid.uuid4().hex[:12],
@@ -2426,7 +2478,7 @@ async def add_note(
         "created_at_ms": int(time.time() * 1000),
     }
     notes.insert(0, note)
-    meta["notes"] = notes[:100]
+    meta["notes"] = keep_notes(notes)
     if mentions:
         meta["unread_mentions"] = sorted({*(meta.get("unread_mentions") or []), *mentions})
         await add_notifications(
@@ -2484,9 +2536,7 @@ async def edit_note(
     """Fix a note's text. Only its writer can (like Intercom); it's marked as edited, and
     anyone newly @mentioned is told."""
     lead = await _get_lead(db, project, subscriber_id)
-    text = body.text.strip()
-    if not text:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Note cannot be empty")
+    text = _note_text(body)
     await lock_lead(db, lead)
     meta = dict(lead.metadata_json or {})
     notes = [dict(n) for n in (meta.get("notes") or [])]
@@ -2963,19 +3013,21 @@ async def notify_agent_typing(
     return {"status": "ok"}
 
 
-async def _agent_may_see(project_id: int, username: str, event: dict[str, Any]) -> bool:
-    """Live updates for a team-only teammate skip chats outside their teams."""
+async def _hidden_from(project_id: int, event: dict[str, Any]) -> frozenset[str]:
+    """The team-only teammates who don't get this live update: the chat is outside their teams."""
     sid = event.get("subscriber_id")
     async with AsyncSessionLocal() as db:
-        scope = await scope_for(db, project_id, username)
-        if scope is None:
-            return True
-        if not isinstance(sid, str):
-            return False
-        lead = await db.scalar(
-            select(Lead).where(Lead.project_id == project_id, Lead.subscriber_id == sid)
+        scopes = await team_only_scopes(db, project_id)
+        if not scopes:
+            return frozenset()
+        lead = (
+            await db.scalar(
+                select(Lead).where(Lead.project_id == project_id, Lead.subscriber_id == sid)
+            )
+            if isinstance(sid, str)
+            else None
         )
-        return scope.allows(lead)
+        return frozenset(name for name, scope in scopes.items() if not scope.allows(lead))
 
 
 async def _ws_access(session: str, pid: int) -> int | None:
@@ -3007,7 +3059,7 @@ async def inbox_websocket(websocket: WebSocket) -> None:
         return
     session = websocket.cookies.get(SESSION_COOKIE_NAME)
     project_id = websocket.query_params.get("project_id", "")
-    if not session or not project_id.isdigit():
+    if not session or not (project_id.isascii() and project_id.isdigit() and len(project_id) < 10):
         await websocket.close(code=4401)
         return
     pid = int(project_id)
@@ -3021,10 +3073,11 @@ async def inbox_websocket(websocket: WebSocket) -> None:
 
     agent_name = str(payload.get("sub") or "") if payload.get("role") == "agent" else None
 
-    async def forward(event: dict[str, Any]) -> None:
-        if agent_name and not await _agent_may_see(pid, agent_name, event):
+    async def forward(event: LiveEvent) -> None:
+        # Asked once per update, not once per open tab: with 80 tabs, updates came seconds late.
+        if agent_name and agent_name in await event.once(lambda: _hidden_from(pid, event)):
             return
-        await websocket.send_text(json.dumps(event))
+        await websocket.send_text(event.raw)
 
     # While a teammate has the Inbox open, website visitors see the team as online.
     # "username|random": the widget can show who is online, one entry per open tab.

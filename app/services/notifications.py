@@ -119,7 +119,7 @@ async def notify_new_message(project_id: int, subscriber_id: str, text: str) -> 
             lead = await db.scalar(
                 select(Lead)
                 .where(Lead.project_id == project_id, Lead.subscriber_id == subscriber_id)
-                .with_for_update()
+                .with_for_update(key_share=True)
             )
             await add_notifications(
                 db,

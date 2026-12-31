@@ -27,13 +27,12 @@ from app.models.setting import AppSetting
 from app.models.team import TeamUser
 from app.models.ticket import Ticket, TicketEvent
 from app.services import tickets as ticket_svc
-from app.services.conversations import BLOCKED, CLOSED
+from app.services.conversations import BLOCKED, CLOSED, keep_notes
 from app.services.notifications import project_usernames
 
 UNDO_SECONDS = 300
 DEADLOCK = "40P01"
 ATTEMPTS = 5
-MAX_NOTES = 100
 
 Key = tuple[str, int]  # (subscriber_id, ticket_id); ticket_id 0 is the chat itself
 T = TypeVar("T")
@@ -267,7 +266,7 @@ def _note(meta: dict[str, Any], text: str, actor: str, actor_name: str, at_ms: i
         "text": text,
         "created_at_ms": at_ms,
     }
-    meta["notes"] = [entry, *(meta.get("notes") or [])][:MAX_NOTES]
+    meta["notes"] = keep_notes([entry, *(meta.get("notes") or [])])
 
 
 def _set_chat(

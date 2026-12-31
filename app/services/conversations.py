@@ -52,12 +52,50 @@ async def lock_lead(db: AsyncSession, lead: Lead) -> None:
     note while the Inbox marks the chat as seen. Without the lock the later write would put back
     an older copy and erase the other one's change. Pending changes are flushed first, so
     nothing the caller already set is lost. (SQLite, used in tests, ignores the lock.)
+
+    `key_share`: the full lock also waits for everyone who has just added a message to this chat
+    and not saved it yet. Two teammates replying at once then waited for each other, and one of
+    the two replies failed (after an email had already gone out).
     """
     await db.flush()
     try:
-        await db.refresh(lead, with_for_update=True)
+        await db.refresh(lead, with_for_update={"key_share": True})
     except InvalidRequestError as exc:
         raise ContactGone from exc
+
+
+# What teammates write in a chat is never dropped to make room; there can be this many notes.
+MAX_NOTES = 500
+# Lines the app adds itself ("Assigned to …", rules, automations): only the newest are kept.
+MAX_AUTO_NOTES = 100
+
+
+def _by_the_app(note: dict[str, Any]) -> bool:
+    author = str(note.get("author") or "")
+    return note.get("kind") == "system" or author.startswith(("Rule · ", "Automation · "))
+
+
+def written_notes(notes: list[dict[str, Any]]) -> int:
+    """How many of a chat's notes were written by a person."""
+    return sum(not _by_the_app(n) for n in notes)
+
+
+def keep_notes(notes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A chat's notes (newest first) without the oldest lines the app added itself."""
+    kept, lines = [], 0
+    for note in notes:
+        if _by_the_app(note):
+            lines += 1
+            if lines > MAX_AUTO_NOTES:
+                continue
+        kept.append(note)
+    return kept
+
+
+def whole_chat(lead: Lead) -> list[str]:
+    """This chat and the chats merged into it: their messages show as one conversation."""
+    merged = (lead.metadata_json or {}).get("merged_from") or []
+    return [lead.subscriber_id, *(s for s in merged if isinstance(s, str))]
 
 
 async def give_tag(db: AsyncSession, project_id: int, subscriber_id: str, tag: str) -> None:

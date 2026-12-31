@@ -11,6 +11,7 @@ from app.core.config import get_settings
 from app.models.lead import Lead
 from app.models.message import Message
 from app.services.ai.setter import generate_ai_reply
+from app.services.conversations import whole_chat
 
 MAX_MESSAGES = 80
 MAX_CHARS = 12000
@@ -34,9 +35,9 @@ async def _transcript(db: AsyncSession, lead: Lead) -> tuple[str, int]:
             select(Message)
             .where(
                 Message.project_id == lead.project_id,
-                Message.subscriber_id == lead.subscriber_id,
+                Message.subscriber_id.in_(whole_chat(lead)),
             )
-            .order_by(Message.id.desc())
+            .order_by(Message.created_at_ms.desc(), Message.id.desc())
             .limit(MAX_MESSAGES)
         )
     ).all()

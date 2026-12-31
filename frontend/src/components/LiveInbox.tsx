@@ -124,6 +124,7 @@ import { useKeepInView } from './revealScroll';
 import { MobileBottomSheet, SheetGroup, SheetRow } from './MobileBottomSheet';
 import { ListBlocks } from './ListBlocks';
 import { Bones } from './Skeleton';
+import { Toast } from './Toast';
 import OverlayScrollbar from './OverlayScrollbar';
 import { JumpToLatest, type LatestHandle } from './JumpToLatest';
 import { InstagramGlyph, TelegramGlyph, WhatsAppGlyph } from './brandIcons';
@@ -860,6 +861,9 @@ const REWRITE_STYLES = [
 const CLOCK = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
 /** Messages of a long chat drawn at first, and added each time its top comes near. */
 const DRAWN = 100;
+/** Messages this far below the top one drawn were measured long ago: away from the screen the
+    browser may skip them (index.css), or every older page would lay out all the others again. */
+const SETTLED_AFTER = 150;
 /** This close to the top, older ones are added at the next pause in scrolling, or at once. */
 const OLDER_SOON_PX = 3500;
 const OLDER_NOW_PX = 1200;
@@ -983,6 +987,13 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const [pinIdx, setPinIdx] = useState(0);
   const [pinBusy, setPinBusy] = useState(false);
   const [pinNotice, setPinNotice] = useState<string | null>(null);
+  /** Why something that was pressed didn't happen. */
+  const [failed, setFailed] = useState<string | null>(null);
+  useEffect(() => {
+    if (!failed) return;
+    const t = window.setTimeout(() => setFailed(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [failed]);
   const [pinHighlightId, setPinHighlightId] = useState<number | null>(null);
   // Starred messages, quote/reply, copy feedback, unread divider, jump-to-date.
   const [starBusy, setStarBusy] = useState(false);
@@ -2161,10 +2172,14 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     let retries = 0;
     let retryTimer = 0;
     let everOpen = false;
+    let catchUpTimer = 0;
+    // After a server restart every tab is back in the same second. The open chat catches up at
+    // once; the long lists take turns, or the whole team would wait for all of them together.
     const catchUp = () => {
-      void loadThreadsRef.current();
       const sub = activeSubRef.current;
       if (sub) void openThreadRef.current(sub);
+      window.clearTimeout(catchUpTimer);
+      catchUpTimer = window.setTimeout(() => void loadThreadsRef.current(), Math.random() * 3000);
     };
     const connect = () => {
       ws = new WebSocket(`${proto}//${window.location.host}/ws/inbox?project_id=${projectId}`);
@@ -2179,7 +2194,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         if (stopped) return;
         if (e.code === 4401 || e.code === 4403 || e.code === 4404) return; // signed out / no access
         retries += 1;
-        retryTimer = window.setTimeout(connect, Math.min(30_000, 1000 * 2 ** Math.min(retries, 5)));
+        retryTimer = window.setTimeout(connect, Math.min(30_000, 1000 * 2 ** Math.min(retries, 5)) * (0.5 + Math.random() / 2));
       };
     };
     connect();
@@ -2200,6 +2215,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     return () => {
       stopped = true;
       window.clearTimeout(retryTimer);
+      window.clearTimeout(catchUpTimer);
       window.clearTimeout(refreshTimerRef.current);
       refreshTimerRef.current = 0;
       document.removeEventListener('visibilitychange', onVisible);
@@ -2709,9 +2725,12 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         setScheduleError(typeof err?.detail === 'string' ? err.detail : 'Could not schedule it.');
         return;
       }
+      if (activeSubRef.current !== activeSubId) return;
       setScheduleOpen(false);
       clearEmailComposer();
-      await openThread(activeSubId);
+      await showChange(activeSubId);
+    } catch {
+      setScheduleError("Couldn't reach the server. Check your internet and try again.");
     } finally {
       setScheduleBusy(false);
     }
@@ -2721,18 +2740,19 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     if (!activeSubId || scheduledBusyId !== null) return;
     setScheduledBusyId(item.id);
     try {
-      const res = await api(
+      const res = await change(
         action === 'send' ? `/api/inbox/scheduled/${item.id}/send` : `/api/inbox/scheduled/${item.id}`,
         { method: action === 'send' ? 'POST' : 'DELETE' },
+        action === 'send' ? "Couldn't send it." : "Couldn't cancel it.",
       );
-      if (res.ok && action === 'edit') {
+      if (res && action === 'edit' && activeSubRef.current === activeSubId) {
         // Back into the composer, ready to change and send or schedule again.
         setIsInternalNote(false);
         setReplyText((cur) => (cur.trim() ? `${cur.trimEnd()}\n\n${item.text}` : item.text));
         if (item.bcc.length) setBccList(item.bcc);
         requestAnimationFrame(() => textareaRef.current?.focus());
       }
-      await openThread(activeSubId);
+      await showChange(activeSubId);
     } finally {
       setScheduledBusyId(null);
     }
@@ -2776,23 +2796,26 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const handleAddTag = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeSubId || !newTag.trim()) return;
-    const res = await api(`/api/inbox/threads/${activeSubId}/tags`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tag: newTag.trim() }),
-    });
-    if (res.ok) {
+    const res = await change(
+      `/api/inbox/threads/${activeSubId}/tags`,
+      { method: 'POST', ...jsonBody({ tag: newTag.trim() }) },
+      "Couldn't add the tag.",
+    );
+    if (res) {
       setNewTag('');
-      await openThread(activeSubId);
+      await showChange(activeSubId);
     }
   };
 
   const removeTag = async (tag: string) => {
     if (!activeSubId) return;
-    const res = await api(`/api/inbox/threads/${activeSubId}/tags/${encodeURIComponent(tag)}`, {
-      method: 'DELETE',
-    });
-    if (res.ok) await openThread(activeSubId);
+    // Not in the path: a tag can have a "/" in it, or be "..".
+    const res = await change(
+      `/api/inbox/threads/${activeSubId}/tags?tag=${encodeURIComponent(tag)}`,
+      { method: 'DELETE' },
+      "Couldn't remove the tag.",
+    );
+    if (res) await showChange(activeSubId);
   };
 
   const startEditContact = () => {
@@ -2808,19 +2831,14 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     if (!activeSubId || savingContact) return;
     setSavingContact(true);
     try {
-      const res = await api(`/api/inbox/threads/${activeSubId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          first_name: editName,
-          email: editEmail,
-          phone: editPhone,
-        }),
-      });
-      if (res.ok) {
+      const res = await change(
+        `/api/inbox/threads/${activeSubId}`,
+        { method: 'PATCH', ...jsonBody({ first_name: editName, email: editEmail, phone: editPhone }) },
+        "Couldn't save the contact.",
+      );
+      if (res) {
         setEditingContact(false);
-        await loadThreads();
-        await openThread(activeSubId);
+        await showChange(activeSubId);
       }
     } finally {
       setSavingContact(false);
@@ -2829,27 +2847,24 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
 
   const saveStage = async (stage: string) => {
     if (!activeSubId) return;
-    const res = await api(`/api/inbox/threads/${activeSubId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ stage }),
-    });
-    if (res.ok) {
-      await loadThreads();
-      await openThread(activeSubId);
-    }
+    const res = await change(
+      `/api/inbox/threads/${activeSubId}`,
+      { method: 'PATCH', ...jsonBody({ stage }) },
+      "Couldn't change the stage.",
+    );
+    if (res) await showChange(activeSubId);
   };
 
   /** Give the open chat to a team (or to no team). */
   const saveTeam = async (teamId: number | null) => {
     if (!activeSubId) return;
     const sid = activeSubId;
-    const res = await api(`/api/inbox/threads/${encodeURIComponent(sid)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ team_id: teamId }),
-    });
-    if (!res.ok) return;
+    const res = await change(
+      `/api/inbox/threads/${encodeURIComponent(sid)}`,
+      { method: 'PATCH', ...jsonBody({ team_id: teamId }) },
+      "Couldn't change the team.",
+    );
+    if (!res) return;
     setThreads((cur) => cur.map((t) => (t.subscriber_id === sid ? { ...t, team_id: teamId } : t)));
     setLeadDetails((cur) => (cur && cur.subscriber_id === sid ? { ...cur, team_id: teamId } : cur));
   };
@@ -2869,6 +2884,23 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     setThreads((cur) => cur.map((t) => (t.subscriber_id === sid ? { ...t, fields: values } : t)));
     setLeadDetails((cur) => (cur && cur.subscriber_id === sid ? { ...cur, fields: values } : cur));
     return null;
+  };
+
+  /** Sends a change. When it didn't work (also without internet) it says so, and gives null. */
+  const change = async (path: string, init: RequestInit, sorry: string): Promise<Response | null> => {
+    try {
+      const res = await api(path, init);
+      if (res.ok) return res;
+      setFailed(await refusal(res, sorry));
+    } catch {
+      setFailed("Couldn't reach the server. Check your internet and try again.");
+    }
+    return null;
+  };
+  /** After a change to a chat: its row, and the chat itself unless another one was opened meanwhile. */
+  const showChange = async (sub: string) => {
+    void loadChats([sub]);
+    if (activeSubRef.current === sub) await openThreadRef.current(sub);
   };
 
   /** Star or unstar the open chat as priority. Shows at once; undone if the server says no. */
@@ -2933,7 +2965,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       return;
     }
     setEditingNote(null);
-    await openThread(activeSubId);
+    await showChange(activeSubId);
   };
 
   /** The note text, or the box to change it while it's being edited. */
@@ -3165,8 +3197,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         return;
       }
       setPicker(null);
-      await loadThreads();
-      await openThread(targetSub);
+      void loadChats([from, targetSub]);
+      if (activeSubRef.current === from) await openThread(targetSub);
     } catch {
       setPickerError("Couldn't reach the server.");
     } finally {
@@ -3231,15 +3263,12 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
 
   const saveAssignedTo = async (assignedTo: string) => {
     if (!activeSubId) return;
-    const res = await api(`/api/inbox/threads/${activeSubId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ assigned_to: assignedTo || null }),
-    });
-    if (res.ok) {
-      await loadThreads();
-      await openThread(activeSubId);
-    }
+    const res = await change(
+      `/api/inbox/threads/${activeSubId}`,
+      { method: 'PATCH', ...jsonBody({ assigned_to: assignedTo || null }) },
+      "Couldn't assign the chat.",
+    );
+    if (res) await showChange(activeSubId);
   };
 
   const handleAddNote = async (e: React.FormEvent) => {
@@ -3247,15 +3276,15 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     if (!activeSubId || !noteText.trim() || savingNote) return;
     setSavingNote(true);
     try {
-      const res = await api(`/api/inbox/threads/${activeSubId}/notes`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: noteText.trim() }),
-      });
-      if (res.ok) {
+      const res = await change(
+        `/api/inbox/threads/${activeSubId}/notes`,
+        { method: 'POST', ...jsonBody({ text: noteText.trim() }) },
+        "Couldn't save the note.",
+      );
+      if (res) {
         setNoteText('');
         setAddingNote(false);
-        await openThread(activeSubId);
+        await showChange(activeSubId);
       }
     } finally {
       setSavingNote(false);
@@ -3264,11 +3293,12 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
 
   const handleDeleteNote = async (noteId: string) => {
     if (!activeSubId) return;
-    const res = await api(`/api/inbox/threads/${activeSubId}/notes/${noteId}`, {
-      method: 'DELETE',
-    });
-    if (res.ok) await openThread(activeSubId);
-    else setSuggestNote(await refusal(res, "Couldn't delete this note."));
+    const res = await change(
+      `/api/inbox/threads/${activeSubId}/notes/${noteId}`,
+      { method: 'DELETE' },
+      "Couldn't delete this note.",
+    );
+    if (res) await showChange(activeSubId);
   };
 
   const copyValue = (key: string, val: string) => {
@@ -3321,18 +3351,17 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const setConversationStatus = async (next: ConversationStatus, snoozedUntil?: number) => {
     if (!activeSubId) return;
     setSnoozeOpen(false);
-    const res = await api(`/api/inbox/threads/${activeSubId}/status`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status: next, snoozed_until: snoozedUntil ?? null }),
-    });
-    if (res.ok) {
+    const res = await change(
+      `/api/inbox/threads/${activeSubId}/status`,
+      { method: 'POST', ...jsonBody({ status: next, snoozed_until: snoozedUntil ?? null }) },
+      "Couldn't change the chat.",
+    );
+    if (res) {
       // Shown at once; the reload below brings the rest.
       setThreads((cur) =>
         cur.map((t) => (t.subscriber_id === activeSubId ? { ...t, conversation_status: next } : t)),
       );
-      await loadThreads();
-      await openThread(activeSubId);
+      await showChange(activeSubId);
     }
   };
 
@@ -3370,11 +3399,14 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const deleteConversation = async () => {
     if (!activeSubId) return;
     setConfirmBusy(true);
-    const res = await api(`/api/inbox/threads/${activeSubId}`, { method: 'DELETE' });
+    const res = await change(
+      `/api/inbox/threads/${activeSubId}`,
+      { method: 'DELETE' },
+      "Couldn't delete this conversation.",
+    );
     setConfirmBusy(false);
     setConfirmAction(null);
-    if (!res.ok) setSuggestNote(await refusal(res, "Couldn't delete this conversation."));
-    if (res.ok) {
+    if (res) {
       leadDetailsCacheRef.current.delete(activeSubId);
       messagesCacheRef.current.delete(activeSubId);
       cardsWillMove();
@@ -3397,8 +3429,12 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     let lastError: string | null = null;
     const deleted: string[] = [];
     for (const sid of targets) {
-      const res = await api(`/api/inbox/threads/${sid}`, { method: 'DELETE' });
-      if (res.ok) {
+      const res = await api(`/api/inbox/threads/${sid}`, { method: 'DELETE' }).catch(() => null);
+      if (!res) {
+        lastError = "Couldn't reach the server. Check your internet and try again.";
+        break;
+      }
+      if (res.ok || res.status === 404) {
         deleted.push(sid);
       } else {
         lastError = await refusal(res, "Couldn't delete one or more conversations.");
@@ -3407,7 +3443,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     }
     setConfirmBusy(false);
     setConfirmAction(null);
-    if (lastError) setSuggestNote(lastError);
+    if (lastError) setFailed(lastError);
     if (deleted.length > 0) {
       deleted.forEach((id) => {
         leadDetailsCacheRef.current.delete(id);
@@ -3430,23 +3466,24 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const setBlocked = async (blocked: boolean) => {
     if (!activeSubId) return;
     setConfirmBusy(true);
-    const res = await api(`/api/inbox/threads/${activeSubId}/block`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ blocked }),
-    });
+    const res = await change(
+      `/api/inbox/threads/${activeSubId}/block`,
+      { method: 'POST', ...jsonBody({ blocked }) },
+      blocked ? "Couldn't block this contact." : "Couldn't unblock this contact.",
+    );
     setConfirmBusy(false);
     setConfirmAction(null);
-    if (res.ok) {
-      await loadThreads();
-      await openThread(activeSubId);
-    }
+    if (res) await showChange(activeSubId);
   };
 
   const resumeBot = async () => {
     if (!activeSubId) return;
-    const res = await api(`/api/inbox/threads/${activeSubId}/resume-bot`, { method: 'POST' });
-    if (res.ok) await openThread(activeSubId);
+    const res = await change(
+      `/api/inbox/threads/${activeSubId}/resume-bot`,
+      { method: 'POST' },
+      "Couldn't switch the bot back on.",
+    );
+    if (res) await showChange(activeSubId);
   };
 
   const downloadTranscript = () => {
@@ -3718,6 +3755,9 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   // every batch of rows while scrolling would redraw all the others too. What a row does is looked
   // up when it is used, so a kept row never works with old values.
   const madeRows = useRef(new Map<string, { of: unknown[]; row: ReactNode }>());
+  /** The same for the messages of the open chat: after reading far back there can be thousands. */
+  const madeBubbles = useRef({ chat: activeSubId, rows: new Map<string, { of: unknown[]; row: ReactNode }>() });
+  if (madeBubbles.current.chat !== activeSubId) madeBubbles.current = { chat: activeSubId, rows: new Map() };
   useListEntry(threadListRef, threadsLoaded || topOnly, Boolean(initialSubscriberId));
   // Opened with a chat, as after a refresh: no fades either (index.css) until it is there.
   const chatThere = leadDetails !== null || missingChat;
@@ -3765,24 +3805,34 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   ) => {
     if (selectedSubs.length === 0 || bulkBusy) return;
     setBulkBusy(true);
+    const all = selectedSubs;
+    let done = 0;
     try {
-      const res = await api('/api/inbox/threads/bulk', {
-        method: 'POST',
-        ...jsonBody({
-          subscriber_ids: selectedSubs,
-          action,
-          ...(assignedTo ? { assigned_to: assignedTo } : {}),
-          ...(action === 'team' ? { team_id: teamId ?? null } : {}),
-        }),
-      });
-      if (res.ok) {
+      // The server takes up to 100 at a time.
+      while (done < all.length) {
+        const res = await change(
+          '/api/inbox/threads/bulk',
+          {
+            method: 'POST',
+            ...jsonBody({
+              subscriber_ids: all.slice(done, done + 100),
+              action,
+              ...(assignedTo ? { assigned_to: assignedTo } : {}),
+              ...(action === 'team' ? { team_id: teamId ?? null } : {}),
+            }),
+          },
+          "Couldn't change these chats.",
+        );
+        if (!res) break;
+        done += 100;
+        setSelectedSubs(all.slice(done)); // the count goes down; what failed stays picked
+      }
+      if (done >= all.length) setSelectMode(false);
+      if (done > 0) {
         if (action === 'team') void reloadTeams();
-        setSelectedSubs([]);
-        setSelectMode(false);
         await loadThreads();
-        if (activeSubId && selectedSubs.includes(activeSubId)) {
-          await openThread(activeSubId);
-        }
+        const open = activeSubRef.current;
+        if (open && all.slice(0, done).includes(open)) await openThreadRef.current(open);
       }
     } finally {
       setBulkBusy(false);
@@ -3995,34 +4045,23 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     const firstName = fullName.split(/\s+/)[0] || 'there';
     const email = leadDetails?.email?.trim() || '';
     return raw
-      .replace(/\{\{\s*first_name\s*\}\}/gi, firstName)
-      .replace(/\{\{\s*name\s*\}\}/gi, fullName)
-      .replace(/\{\{\s*email\s*\}\}/gi, email);
+      .replace(/\{\{\s*first_name\s*\}\}/gi, () => firstName)
+      .replace(/\{\{\s*name\s*\}\}/gi, () => fullName)
+      .replace(/\{\{\s*email\s*\}\}/gi, () => email);
   };
 
   const executeMacroActions = async (subId: string, macro: QuickReplyMacro) => {
-    const existingTags = new Set(leadDetails?.tags ?? []);
+    const sorry = 'The reply was sent, but not everything else this quick reply does worked.';
     const ops: Promise<unknown>[] = [];
+    // All of them: another chat, with other tags, can be on screen by now.
     for (const tag of macro.add_tags ?? []) {
-      if (!existingTags.has(tag)) {
-        ops.push(
-          api(`/api/inbox/threads/${subId}/tags`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ tag }),
-          }),
-        );
-      }
+      ops.push(change(`/api/inbox/threads/${subId}/tags`, { method: 'POST', ...jsonBody({ tag }) }, sorry));
     }
     if (macro.assign_to !== undefined && macro.assign_to !== null) {
       const targetUser =
         macro.assign_to === '__me__' ? effectiveCurrentUser || null : macro.assign_to || null;
       ops.push(
-        api(`/api/inbox/threads/${subId}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ assigned_to: targetUser }),
-        }),
+        change(`/api/inbox/threads/${subId}`, { method: 'PATCH', ...jsonBody({ assigned_to: targetUser }) }, sorry),
       );
     }
     if (macro.set_status) {
@@ -4034,16 +4073,11 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       };
       const payload = statusMap[macro.set_status];
       ops.push(
-        api(`/api/inbox/threads/${subId}/status`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        }),
+        change(`/api/inbox/threads/${subId}/status`, { method: 'POST', ...jsonBody(payload) }, sorry),
       );
     }
     if (ops.length > 0) await Promise.all(ops);
-    await loadThreads();
-    if (activeSubRef.current === subId) await openThread(subId);
+    await showChange(subId);
   };
 
   const hasMacroActions = (q: QuickReplyMacro) =>
@@ -5497,6 +5531,16 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                           <div className="px-3 py-1 text-[10px] font-medium uppercase tracking-wider text-zinc-500 flex items-center gap-1.5">
                             <AlarmClock className="w-3 h-3 text-sky-400" /> Snooze
                           </div>
+                          {activeStatus === 'snoozed' && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => setConversationStatus('open')}
+                              className="w-full text-left px-3 py-1.5 text-xs text-zinc-200 hover:bg-white/[0.06]"
+                            >
+                              Wake up now
+                            </button>
+                          )}
                           {snoozeOptions().map((o) => (
                             <button
                               key={o.label}
@@ -5616,6 +5660,16 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                     </SheetGroup>
                     {activeStatus !== 'closed' && (
                       <SheetGroup title="Snooze">
+                        {activeStatus === 'snoozed' && (
+                          <SheetRow
+                            icon={<RotateCcw className="w-[18px] h-[18px] text-sky-400" />}
+                            label="Wake up now"
+                            onClick={() => {
+                              setSnoozeOpen(false);
+                              void setConversationStatus('open');
+                            }}
+                          />
+                        )}
                         {snoozeOptions().map((o) => (
                           <SheetRow
                             key={o.label}
@@ -5981,8 +6035,19 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       />
                     );
                   };
+                  const seenAt = [
+                    openRow?.channel, openRow?.visitor_seen_at_ms, openRow?.visitor_delivered_at_ms,
+                    openRow?.email_clicked_at_ms, openRow?.email_bounce?.at_ms,
+                  ].join();
+                  const firstUnread =
+                    unreadDividerMs === null
+                      ? null
+                      : timelineItems.find(
+                          (t) => t.kind === 'message' && t.message.role === 'lead' && t.created_at_ms > unreadDividerMs,
+                        );
                   const mergedName = (sub: string) =>
                     leadDetails?.merged_from?.find((x) => x.subscriber_id === sub)?.name || 'another chat';
+                  const top = timelineItems.findIndex((t) => t.created_at_ms >= drawFrom);
                   return [olderButton, ...timelineItems.map((item, idx) => {
                     if (item.created_at_ms < drawFrom) return null;
                     const prev = idx > 0 ? timelineItems[idx - 1] : null;
@@ -6115,15 +6180,24 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
 
                     const prevMerged = prev?.kind === 'message' ? prev.message.merged_from || null : null;
                     const mergedStart = (m.merged_from || null) !== prevMerged;
-                    const showUnreadDivider =
-                      unreadDividerMs !== null &&
-                      m.role === 'lead' &&
-                      m.created_at_ms > unreadDividerMs &&
-                      !timelineItems
-                        .slice(0, idx)
-                        .some((t) => t.kind === 'message' && t.message.role === 'lead' && t.message.created_at_ms > unreadDividerMs);
-                    return (
-                      <div key={item.key} data-item={item.key} className={`space-y-4 ${cont && !mergedStart ? '-mt-3' : ''}`}>
+                    const showUnreadDivider = item === firstUnread;
+                    const settled = idx - top > SETTLED_AFTER;
+                    // Everything below that can change how it looks or what its buttons do.
+                    const of = [
+                      m, settled, leadDetails, dayLabel, showDay, showGap, cont, hasNext, mergedStart, showUnreadDivider, senderLabel,
+                      isLead ? '' : seenAt, !isLead && m.id === lastOutgoingId, activeChatMatchId === m.id, pinHighlightId === m.id,
+                      isLead && chatSearchOpen ? chatSearchQuery : '', starredIds.has(m.id), pinnedIds.has(m.id), starBusy, pinBusy,
+                      pinMenuMsgId === m.id && pinMenuAlign, copiedMsgId === m.id,
+                      getMessageAttachments(m).length ? chatImages.length : 0,
+                    ];
+                    const made = madeBubbles.current.rows.get(item.key);
+                    if (made && made.of.every((v, i) => v === of[i])) return made.row;
+                    const row = (
+                      <div
+                        key={item.key}
+                        data-item={item.key}
+                        className={`chat-row space-y-4 ${settled ? 'is-settled' : ''} ${cont && !mergedStart ? '-mt-3' : ''}`}
+                      >
                         {showUnreadDivider && (
                           <div className="flex items-center gap-3 py-1" role="separator" aria-label="New messages">
                             <div className="h-px flex-1 bg-rose-400/35" />
@@ -6573,6 +6647,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                         </div>
                       </div>
                     );
+                    madeBubbles.current.rows.set(item.key, { of, row });
+                    return row;
                   })];
                 })()}
                 {scheduled.map((item) => {
@@ -7525,12 +7601,13 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                                 await resumeBot();
                                 return;
                               }
-                              const res = await api(`/api/inbox/threads/${activeSubId}/toggle-pause`, {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ paused: !botPaused }),
-                              });
-                              if (res.ok && activeSubId) await openThread(activeSubId);
+                              if (!activeSubId) return;
+                              const res = await change(
+                                `/api/inbox/threads/${activeSubId}/toggle-pause`,
+                                { method: 'POST', ...jsonBody({ paused: !botPaused }) },
+                                botPaused ? "Couldn't switch the bot on." : "Couldn't pause the bot.",
+                              );
+                              if (res) await showChange(activeSubId);
                             }}
                           >
                             <span className="relative">
@@ -8903,6 +8980,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         />
       )}
       {shortcutsOpen && <ShortcutsHelp onClose={() => setShortcutsOpen(false)} />}
+      {failed && <Toast text={failed} />}
 
       <PopUp
         open={confirmAction !== null}

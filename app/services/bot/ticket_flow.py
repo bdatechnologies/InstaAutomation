@@ -104,17 +104,18 @@ async def handoff_reply(
     return (FOLLOWUP_REPLY if already_handed_off else project.handoff_message), []
 
 
-async def last_question(db: AsyncSession, project_id: int, subscriber_id: str) -> str:
-    """The visitor's latest typed message (button presses don't count)."""
+async def last_question(db: AsyncSession, project_id: int, *subscriber_ids: str) -> str:
+    """The visitor's latest typed message (button presses don't count), in one chat or in a
+    chat and the ones merged into it."""
     text = await db.scalar(
         select(Message.text)
         .where(
             Message.project_id == project_id,
-            Message.subscriber_id == subscriber_id,
+            Message.subscriber_id.in_(subscriber_ids),
             Message.role == "lead",
             Message.text.not_in([*CHOICE_LABELS.values(), *ig_buttons.CHIP_TITLES]),
         )
-        .order_by(Message.id.desc())
+        .order_by(Message.created_at_ms.desc(), Message.id.desc())
         .limit(1)
     )
     return text or ""

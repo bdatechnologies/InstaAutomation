@@ -3,6 +3,60 @@
  * nothing jumps when it does. Only a slow connection shows them: see .bones in index.css.
  */
 
+import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
+import { lookOf, lookParts, pageLook, wholeLook } from '../shapes';
+
+const HIDDEN_MS = 800; // as in shapes.css
+const SHOWN_MS = HIDDEN_MS + 260; // and faded in
+
+/* Loading often goes in steps, each with its own shapes. They act as one: the wait before they show,
+   and their slow breathing, go on where the ones before were, without a gap or a jump. */
+let began = 0;
+let still = 0; // moving shapes would slow the app's start down
+let up = 0;
+let downAt = -Infinity;
+// The ones that came with the page itself (shell.ts), from before this file was here. After a refresh
+// they are the first thing there is, without a wait.
+const shell = document.getElementById('shell');
+const running = [...(shell?.querySelectorAll('.w') ?? [])].flatMap((w) => w.getAnimations())[0];
+if (running) {
+  began = performance.now() - Number(running.currentTime ?? 0) - SHOWN_MS;
+  still = 1500;
+}
+
+/** How long shapes have been up already, for the ones that come now. */
+function upFor(): number {
+  const now = performance.now();
+  const gap = up > 0 || shell?.isConnected ? 0 : now - downAt;
+  // A page that was quick showed none: the next page waits from the start again.
+  const seen = downAt - began > HIDDEN_MS;
+  if (gap > (seen ? 300 : 100)) {
+    began = now;
+    still = 0;
+  }
+  return now - began;
+}
+
+function useStep(): CSSProperties {
+  const [ms] = useState(upFor);
+  useEffect(() => {
+    up += 1;
+    return () => {
+      up -= 1;
+      downAt = performance.now();
+    };
+  }, []);
+  return { '--in': `${Math.round(HIDDEN_MS - ms)}ms`, '--breathe': `${Math.round(SHOWN_MS + still - ms)}ms` } as CSSProperties;
+}
+
+export function Bones({ className = '', label, children }: { className?: string; label?: string; children: ReactNode }) {
+  return (
+    <div role={label && 'status'} aria-label={label} className={`bones ${className}`} style={useStep()}>
+      {children}
+    </div>
+  );
+}
+
 const card = 'bg-white/[0.04] border border-white/[0.03] rounded-[22px]';
 const WIDTHS = ['w-2/5', 'w-1/2', 'w-1/3', 'w-3/5', 'w-2/5', 'w-1/2'];
 
@@ -23,7 +77,7 @@ export function BoneRows({
   label?: string;
 }) {
   return (
-    <div role="status" aria-label={label} className={`bones ${boxed ? card : ''} overflow-hidden`}>
+    <Bones label={label} className={`${boxed ? card : ''} overflow-hidden`}>
       {Array.from({ length: count }, (_, i) => (
         <div key={i} className="flex items-center gap-3 px-4 py-3 border-t border-white/[0.05] first:border-t-0">
           {lead !== 'none' && <Bone className={`w-9 h-9 shrink-0 ${lead === 'circle' ? 'rounded-full' : 'rounded-xl'}`} />}
@@ -34,14 +88,14 @@ export function BoneRows({
           <Bone className="h-5 w-16 rounded-full max-md:hidden" />
         </div>
       ))}
-    </div>
+    </Bones>
   );
 }
 
 /** A title, then small number cards and two larger ones: Dashboard, or any page of cards. */
 export function BonePage({ tiles = 4, title = true, label = 'Loading' }: { tiles?: number; title?: boolean; label?: string }) {
   return (
-    <div role="status" aria-label={label} className="bones space-y-5">
+    <Bones label={label} className="space-y-5">
       {title && <Bone className="h-7 w-40 rounded-lg" />}
       {tiles > 0 && (
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
@@ -69,27 +123,46 @@ export function BonePage({ tiles = 4, title = true, label = 'Loading' }: { tiles
           </div>
         ))}
       </div>
-    </div>
+    </Bones>
   );
 }
 
-/** The whole app, for the moment before it knows who is signed in. */
-export function BoneApp() {
-  const box = 'bg-[#141416] border border-[#262629] rounded-xl';
+/** A page's own shapes (shapes.ts), below its title, or with it when the title isn't there yet either. */
+export function PageShapes({ look, title = false, label = 'Loading' }: { look?: string; title?: boolean; label?: string }) {
+  const [html] = useState(() => {
+    const { head, body } = lookParts(look ?? lookOf(window.location.pathname));
+    return title ? head + body : body;
+  });
   return (
-    <div className="h-dvh w-full flex flex-col md:flex-row bg-[#0a0a0a] p-1.5 gap-1.5 overflow-hidden">
-      <div className={`${box} hidden md:flex w-[60px] shrink-0 flex-col items-center gap-4 py-3`}>
-        <div className="bones flex flex-col items-center gap-4">
-          {Array.from({ length: 10 }, (_, i) => (
-            <Bone key={i} className="w-6 h-6 rounded-lg" />
-          ))}
-        </div>
-      </div>
-      <div className={`${box} md:hidden h-[50px] shrink-0`} />
-      <div className={`${box} flex-1 min-w-0 min-h-0 p-4 md:p-6 overflow-hidden`}>
-        <BonePage />
-      </div>
-      <div className={`${box} md:hidden h-[56px] shrink-0`} />
-    </div>
+    <Bones label={label}>
+      <div className="sk-in" dangerouslySetInnerHTML={{ __html: html }} />
+    </Bones>
+  );
+}
+
+/** What takes the place of the whole app's shapes is simply there: fading in, it would blink. */
+let steadyOver = 0;
+function steady() {
+  window.clearTimeout(steadyOver);
+  const { dataset } = document.documentElement;
+  dataset.steady = '';
+  return () => {
+    steadyOver = window.setTimeout(() => delete dataset.steady, 600);
+  };
+}
+
+/** The whole app, for the moment before it knows who is signed in. With `beside`, only what is beside the menu. */
+export function BoneApp({ beside }: { beside?: string }) {
+  const step = useStep();
+  useEffect(steady, []);
+  const [html] = useState(() => (beside ? pageLook(beside) : wholeLook(lookOf(window.location.pathname))));
+  return (
+    <div
+      role="status"
+      aria-label="Loading"
+      className={beside ? 'sk-in contents' : 'sk'}
+      style={step}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
   );
 }

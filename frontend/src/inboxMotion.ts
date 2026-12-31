@@ -85,8 +85,8 @@ const ENTER_WAIT_MS = 120;
  * Not while a page zooms in: that already moves the card.
  */
 export function useListEntry(listRef: RefObject<HTMLElement | null>, loaded: boolean, withChat: boolean) {
-  /** Opened with a chat, as after a refresh: list, chat and Details are simply there together. */
-  const plain = useRef(withChat);
+  /** Opened with a chat, or after a refresh (Skeleton.tsx): everything is simply there, together. */
+  const plain = useRef(withChat || 'steady' in document.documentElement.dataset);
   const startCard = useRef<() => void>(() => undefined);
   const rowsToCome = useRef(false);
 

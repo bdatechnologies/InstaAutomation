@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { EmptyState } from './EmptyState';
 import { SlidingPill } from './SlidingPill';
 import { smallBtn, useHandOver, workText } from './HandOver';
-import { BoneRows } from './Skeleton';
+import { PageShapes } from './Skeleton';
 import { KeyRound, Mail, Pencil, Plus, ShieldOff, Trash2, Upload, UsersRound, X } from 'lucide-react';
 import { jsonBody, problemText, tryApi as api, type ProjectSummary } from '../api';
 import { useLiveReload } from '../live';
@@ -805,7 +805,7 @@ export function TeamPage({
       ))}
 
       {!loaded ? (
-        <BoneRows count={4} label="Loading teammates" />
+        <PageShapes look="team" label="Loading teammates" />
       ) : (
         <div className={TEAM_GRID}>
           {mainAdmin && (

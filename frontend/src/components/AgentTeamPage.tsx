@@ -1,5 +1,5 @@
 import { useHandOver } from './HandOver';
-import { BoneRows } from './Skeleton';
+import { PageShapes } from './Skeleton';
 import { TEAM_GRID, TeamCount, TeammateCard, statusOf, useProjectPeople, type OpenWork } from './TeammateCard';
 
 /** What teammates see: the same cards as admins. Agents can only hand over their own work, the
@@ -58,7 +58,7 @@ export function AgentTeamPage({
           ))}
         </div>
       ) : (
-        !failed && <BoneRows count={4} label="Loading team" />
+        !failed && <PageShapes look="team" label="Loading team" />
       )}
       {handOver.ui}
     </div>

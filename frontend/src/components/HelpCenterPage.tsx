@@ -949,7 +949,7 @@ export function HelpCenterPage({
       ) : !data ? (
         <div className="grid md:grid-cols-[240px_1fr] gap-5 items-start">
           <BoneRows count={4} lead="none" label="Loading collections" />
-          <BoneRows count={7} lead="square" label="Loading articles" />
+          <BoneRows count={7} lead="none" label="Loading articles" />
         </div>
       ) : (
         <div className="grid md:grid-cols-[240px_1fr] gap-5 items-start">

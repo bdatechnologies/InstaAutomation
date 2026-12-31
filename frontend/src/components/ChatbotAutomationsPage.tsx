@@ -14,7 +14,7 @@ import {
   Users,
   Workflow,
 } from 'lucide-react';
-import { BonePage } from './Skeleton';
+import { PageShapes } from './Skeleton';
 import {
   api,
   jsonBody,
@@ -376,7 +376,7 @@ export function ChatbotAutomationsPage({
         {error}
       </div>
     ) : (
-      <BonePage tiles={0} label="Loading chatbot automations" />
+      <PageShapes look="chatbot" title label="Loading chatbot automations" />
     );
   }
 

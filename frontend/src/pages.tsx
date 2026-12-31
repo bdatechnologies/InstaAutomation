@@ -1,5 +1,5 @@
 import { Component, Suspense, lazy, useState, type ComponentType, type ReactNode } from 'react';
-import { BonePage } from './components/Skeleton';
+import { BoneApp, PageShapes } from './components/Skeleton';
 
 /* The pages that bring something large along: the flow editor (its diagram) and the article editor.
    Everything else is in the app itself. These come beside it when their page is the one being
@@ -72,7 +72,7 @@ function laterPage<P extends object>(load: () => Promise<ComponentType<P>>) {
     const [Shown] = useState<ComponentType<P>>(() => ready ?? Waiting);
     return (
       <ChunkErrorBoundary>
-        <Suspense fallback={<BonePage tiles={0} />}>
+        <Suspense fallback={window.location.pathname.startsWith('/flows/') ? <BoneApp /> : <PageShapes title />}>
           <Shown {...props} />
         </Suspense>
       </ChunkErrorBoundary>

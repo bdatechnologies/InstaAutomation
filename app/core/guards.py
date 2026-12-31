@@ -2,6 +2,8 @@
 
 import json
 import re
+from base64 import b64encode
+from hashlib import sha256
 from urllib.parse import urlsplit
 
 from starlette.responses import JSONResponse
@@ -182,11 +184,19 @@ def same_site(origin: str | None, host: str | None) -> bool:
     return name in _LOCAL and asked in _LOCAL  # the developer's page on another port
 
 
-def app_csp(host: str) -> str:
+def own_scripts(page: str) -> str:
+    """The fingerprints of the scripts written into one of our pages, for app_csp."""
+    return "".join(
+        f" 'sha256-{b64encode(sha256(code.encode()).digest()).decode()}'"
+        for code in re.findall(r"<script>(.*?)</script>", page, re.S)
+    )
+
+
+def app_csp(host: str, scripts: str = "") -> str:
     """The dashboard: only our own scripts may run."""
     return "; ".join((
         "default-src 'self'",
-        "script-src 'self'",
+        f"script-src 'self'{scripts}",
         "style-src 'self' 'unsafe-inline'",
         "img-src 'self' data: blob: https: http:",
         "media-src 'self' data: blob: https:",

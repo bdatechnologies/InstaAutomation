@@ -38,7 +38,7 @@ import { MobileBottomSheet, SheetGroup, SheetRow } from './MobileBottomSheet';
 import { PageTour, TourButton, useTour, type TourStep } from './PageTour';
 import { SettingsTabs, type SettingsSection } from './ProjectSettings';
 import { InfoTip, Switch } from './SettingsUi';
-import { BoneRows } from './Skeleton';
+import { PageShapes } from './Skeleton';
 
 /* Updates: news posts (new features, offers, announcements) shown in the chatbot's own tab. */
 
@@ -1042,7 +1042,7 @@ export function UpdatesPage({
       {error && <ErrorLine text={error} onClose={() => setError(null)} />}
 
       {posts === null || !look ? (
-        <BoneRows count={3} lead="square" label="Loading updates" />
+        <PageShapes look="updates" label="Loading updates" />
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] 2xl:grid-cols-[minmax(0,1fr)_420px] gap-4 items-start">
           {/* The list scrolls inside its card and ends where the options end. */}

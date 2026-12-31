@@ -34,7 +34,7 @@ import {
   ListChecks,
   UsersRound,
 } from 'lucide-react';
-import { BonePage } from './Skeleton';
+import { BoneApp, PageShapes } from './Skeleton';
 import { SlidingPill } from './SlidingPill';
 import { AiSettings, type AiKey } from './AiSettings';
 import { InfoTip, SectionTitle, Switch } from './SettingsUi';
@@ -233,10 +233,11 @@ export function ProjectSettings({
   };
 
   if (!project) {
-    return (
-      <div className="flex-1 min-w-0 min-h-0 bg-[#141416] border border-[#262629] rounded-xl p-4 md:p-6 overflow-hidden">
-        <BonePage tiles={0} label="Loading settings" />
-      </div>
+    // The Chat Editor has its own two cards; the rest is inside the page's.
+    return role === 'admin' && section !== 'chat-editor' ? (
+      <PageShapes look="general" title label="Loading settings" />
+    ) : (
+      <BoneApp beside="editor" />
     );
   }
 

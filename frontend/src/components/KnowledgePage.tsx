@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useKeptState } from '../reloadMemory';
-import { BoneRows } from './Skeleton';
+import { PageShapes } from './Skeleton';
 import { ListBlocks } from './ListBlocks';
 import { Check, ChevronDown, ClipboardPaste, Clock, FileText, Globe, LayoutTemplate, Loader2, Lock, MessageCircleQuestion, Pencil, Plus, RefreshCw, Search, ThumbsDown, ThumbsUp, Trash2, Upload, Users, X } from 'lucide-react';
 import { useAi } from '../aiSwitches';
@@ -610,7 +610,9 @@ export function KnowledgePage({
     </form>
   );
 
-  const ready = waitedEnough || ((project !== null || loadFailed) && rulesIn && missesIn);
+  // Never before the Q&As and documents are here: "Q&A (0)" looked as if they were gone.
+  const loaded = project !== null;
+  const ready = (loaded || loadFailed) && ((rulesIn && missesIn) || waitedEnough);
   const isOpen = qasExpanded || typeof editingId === 'number';
   const unhelpfulCount = qas.filter(isUnhelpful).length;
   const staleCount = qas.filter((q) => q.stale).length;
@@ -643,7 +645,7 @@ export function KnowledgePage({
 
       {loadFailed && (
         <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 p-2.5 rounded-lg flex justify-between gap-3">
-          <span>Couldn't load your knowledge. What you see may be out of date.</span>
+          <span>{loaded ? "Couldn't load your knowledge. What you see may be out of date." : "Couldn't load your knowledge. It is still saved: check your internet and try again."}</span>
           <button onClick={() => void load()} className="font-medium underline underline-offset-2">
             Try again
           </button>
@@ -670,11 +672,8 @@ export function KnowledgePage({
 
       <div className="relative">
       {!ready && (
-        <div className="absolute inset-x-0 top-0 grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-          <BoneRows count={5} lead="none" label="Loading knowledge" />
-          <div className="max-lg:hidden">
-            <BoneRows count={5} lead="none" label="Loading bot rules" />
-          </div>
+        <div className="absolute inset-x-0 top-0">
+          <PageShapes look="knowledge" label="Loading knowledge" />
         </div>
       )}
       <div className={`grid grid-cols-1 lg:grid-cols-2 gap-4 items-start ${ready ? '' : 'invisible'}`}>
@@ -710,7 +709,7 @@ export function KnowledgePage({
               </span>
             </button>
           ) : (
-            <div className="text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 truncate">Q&amp;A ({qas.length})</div>
+            <div className="text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 truncate">Q&amp;A{loaded && ` (${qas.length})`}</div>
           )}
           {hasSearch && (
             /* Beside the buttons; only on a phone on a line of its own. */
@@ -972,7 +971,7 @@ export function KnowledgePage({
             </div>
           );
         })()}
-        {(project !== null || loadFailed) && qas.length === 0 && editingId === null && !templatesOpen && (
+        {loaded && qas.length === 0 && editingId === null && !templatesOpen && (
           <EmptyState
             small
             icon={MessageCircleQuestion}
@@ -987,7 +986,7 @@ export function KnowledgePage({
       <section ref={docsRef} className={card} data-tour="docs">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
-            <div className="text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 truncate">Documents &amp; URLs ({docs.length.toLocaleString()})</div>
+            <div className="text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 truncate">Documents &amp; URLs{loaded && ` (${docs.length.toLocaleString()})`}</div>
             <InfoTip text="Upload PDF, Word, Excel, PowerPoint, CSV, text or web page files (.pdf, .docx, .xlsx, .pptx, .csv, .txt, .md, .html), up to 10 MB each, or add a public URL. Use Update file or Sync now whenever you edit them." />
           </div>
           <label

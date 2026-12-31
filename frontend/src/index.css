@@ -3,6 +3,7 @@
 /* The quiet grey for small text, a little lighter than Tailwind's: that was hard to read on the dark cards. */
 @theme { --color-zinc-500: #8d8d97; }
 @import "@xyflow/react/dist/style.css";
+@import "./shapes.css";
 
 .react-flow__node {
   border-radius: 12px;
@@ -1585,7 +1586,7 @@ html[data-at-once] :is(.chat-late, .details-card, .details-card > *, .apple-back
 }
 
 /* Loading shapes (Skeleton.tsx): only for a slow connection. Nobody else should ever see them,
-   so they stay out of sight for the first 800ms. */
+   so they stay out of sight for the first 800ms (after a refresh they show at once). Whole pages of them, and the movement: shapes.css. */
 @layer base { /* so rounded-full and the like still win */
   .bone {
     display: block;
@@ -1594,9 +1595,6 @@ html[data-at-once] :is(.chat-late, .details-card, .details-card > *, .apple-back
   }
 }
 :root[data-theme='light'] .bone { background: rgb(15 23 42 / 0.075); }
-.bones { animation: bones-in 260ms ease 800ms both, bones-breathe 900ms ease-in-out 1060ms infinite alternate; }
-@keyframes bones-in { from { opacity: 0; } }
-@keyframes bones-breathe { to { opacity: 0.5; } }
 /* A page opened from the menu: a short, still fade. Sliding a whole page up looked restless. */
 .page-enter { transition: opacity 160ms ease-out; }
 @starting-style {
@@ -1607,8 +1605,8 @@ html[data-at-once] :is(.chat-late, .details-card, .details-card > *, .apple-back
 @starting-style {
   .arrive { opacity: 0; }
 }
+html[data-steady] :is(.arrive, .page-enter, .apple-enter:not([aria-modal])) { transition: none; }
 @media (prefers-reduced-motion: reduce) {
-  .bones { animation: bones-in 1ms 800ms both; }
   .arrive, .page-enter { transition: none; }
 }
 

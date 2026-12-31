@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { growIn, Rolling } from '../reportMotion';
 import { CardTrend, type PickedDay } from './CardTrend';
-import { Bone } from './Skeleton';
+import { Bone, Bones } from './Skeleton';
 
 /** One number at the top of Reports, with its days beside it. Pointing at a day shows that day's number instead. */
 export function ReportCard({
@@ -74,7 +74,7 @@ export function ReportCard({
         )}
       </div>
       <div className="mt-1 min-h-[17px] text-[11px] leading-[17px] text-zinc-500">
-        {under ? (day && underDay ? underDay(day.at) : under) : <span className="bones block"><Bone className="h-2.5 w-28 my-1" /></span>}
+        {under ? (day && underDay ? underDay(day.at) : under) : <Bones><Bone className="h-2.5 w-28 my-1" /></Bones>}
       </div>
     </div>
   );

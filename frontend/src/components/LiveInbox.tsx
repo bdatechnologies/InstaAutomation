@@ -123,6 +123,7 @@ import { openChatThemePicker, useChatThemeStyle } from './chatThemes';
 import { useKeepInView } from './revealScroll';
 import { MobileBottomSheet, SheetGroup, SheetRow } from './MobileBottomSheet';
 import { ListBlocks } from './ListBlocks';
+import { Bones } from './Skeleton';
 import OverlayScrollbar from './OverlayScrollbar';
 import { JumpToLatest, type LatestHandle } from './JumpToLatest';
 import { InstagramGlyph, TelegramGlyph, WhatsAppGlyph } from './brandIcons';
@@ -5163,7 +5164,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
             />
           )}
           {searchResults === null && filteredThreads.length === 0 && loadingThreads && (
-            <div className="bones p-3 space-y-2.5" aria-label="Loading conversations">
+            <Bones className="p-3 space-y-2.5" label="Loading conversations">
               {[0, 1, 2, 3].map((n) => (
                 <div key={n} className="flex items-start gap-2.5 p-2 rounded-lg">
                   <div className="w-8 h-8 rounded-full bg-zinc-800 shrink-0" />
@@ -5173,7 +5174,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                   </div>
                 </div>
               ))}
-            </div>
+            </Bones>
           )}
           {!olderOnTop && olderRow}
           {searchResults === null && filteredThreads.length === 0 && !loadingThreads && !olderRow && (

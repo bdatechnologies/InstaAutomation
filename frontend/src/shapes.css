@@ -1,0 +1,61 @@
+/* Loading shapes (shapes.ts). After a refresh they are the first thing there is; a page opened from
+   the menu shows them only when it takes longer than 800ms. Also written into the page itself, by shell.ts: nothing in
+   here may need another file. */
+.sk{display:flex;gap:6px;height:100dvh;padding:6px;background:#0a0a0a;overflow:hidden}
+.sk,.sk *,.sk-in *{box-sizing:border-box}
+.sk i,.sk-in i{display:block;flex:none;max-width:100%;height:10px;border-radius:6px;background:rgb(255 255 255/.075)}
+:is(.sk,.sk-in) .b{flex:none;min-width:0;overflow:hidden;background:#141416;border:1px solid #262629;border-radius:12px}
+:is(.sk,.sk-in) .m{flex:1;padding:24px}
+.bones,:is(.sk,.sk-in) .w{animation:bones-in 260ms ease var(--in,800ms) both,bones-breathe 900ms ease-in-out var(--breathe,1060ms) infinite alternate}
+@keyframes bones-in{from{opacity:0}}
+@keyframes bones-breathe{to{opacity:.5}}
+.sk .s{width:56px;padding:21px 18px}
+.sk .s i{width:18px;height:18px;margin-bottom:22px}
+.sk .s i:nth-child(-n+2){margin-bottom:30px}
+:root[data-side=open] .sk .s{width:208px}
+.sk .t,.sk .f{display:none}
+.k-c{min-width:0;overflow:hidden;padding:16px;background:rgb(255 255 255/.04);border:1px solid rgb(255 255 255/.03);border-radius:22px}
+.k-h{display:flex;align-items:center;gap:8px;height:40px;margin-bottom:16px}
+.k-h i:first-child{margin-right:auto}
+.k-g{display:grid;gap:12px;align-items:start;grid-template-columns:repeat(var(--n),minmax(0,1fr))}
+.k-g+*,.k-c+*{margin-top:16px}
+.k-g>*,.k-x>*{margin-top:0}
+.k-x{display:flex;gap:20px;align-items:flex-start}
+.k-x>:last-child{flex:1}
+.k-a{flex:none;width:240px}
+.k-r{min-height:61px;display:flex;align-items:center;gap:12px;padding:12px 0;border-top:1px solid rgb(255 255 255/.05)}
+.k-r:first-child{border-top:0;padding-top:0;min-height:49px}
+.k-r div{flex:1;min-width:0}
+.k-r div i+i{margin-top:8px}
+.k-p{display:none}
+:root[data-tickets=reports] .k-l,.k-v{display:none}
+:root[data-tickets=reports] .k-v{display:block}
+:root[data-theme=light] .sk{background:#f3f4f6}
+:root[data-theme=light] :is(.sk,.sk-in) i{background:rgb(15 23 42/.075)}
+:root[data-theme=light] :is(.sk,.sk-in) .b{background:#fff;border-color:rgb(15 23 42/.1)}
+:root[data-theme=light] .k-c{background:rgb(15 23 42/.04);border-color:rgb(15 23 42/.1)}
+:root[data-theme=light] .k-r{border-color:rgb(15 23 42/.08)}
+@media(max-width:1279.9px){
+:is(.sk,.sk-in) .k-wide{display:none}
+}
+@media(max-width:1023.9px){
+.k-two{grid-template-columns:minmax(0,1fr)}
+:is(.sk,.sk-in) .k-pre{display:none}
+}
+@media(max-width:767.9px){
+.sk{flex-direction:column}
+.sk .s,.k-d{display:none}
+.sk .t,.sk .f,.k-p{display:block}
+.sk .t{height:50px}
+.sk .f{height:53px}
+:is(.sk,.sk-in) .m{padding:16px}
+.k-g{gap:10px;grid-template-columns:repeat(var(--p),minmax(0,1fr))}
+.k-x{display:block}
+.k-a{width:auto}
+.k-x>*+*{margin-top:16px}
+}
+@media(prefers-reduced-motion:reduce){
+.bones,:is(.sk,.sk-in) .w{animation:bones-in 1ms var(--in,800ms) both}
+}
+@media(min-width:1024px){.k-side{grid-template-columns:minmax(0,1fr) 360px}}
+@media(min-width:1536px){.k-side{grid-template-columns:minmax(0,1fr) 420px}}

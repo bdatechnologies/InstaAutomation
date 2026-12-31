@@ -60,9 +60,17 @@ from app.api.routes import (
 )
 from app.core.config import get_settings
 from app.core.database import engine
-from app.core.guards import EndOnTime, LimitBody, StorableText, app_csp, page_csp, same_site
+from app.core.guards import (
+    EndOnTime,
+    LimitBody,
+    StorableText,
+    app_csp,
+    page_csp,
+    same_site,
+)
 from app.core.realtime import close_hub
 from app.core.redis import close_redis
+from app.core.shell import Shells
 from app.core.telemetry import start_telemetry, stop_telemetry
 from app.services.conversations import ContactGone
 from app.services.flow.engine import set_default_schedule
@@ -268,12 +276,13 @@ def create_app() -> FastAPI:
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
         static_root = STATIC_DIR.resolve()
+        shells = Shells(static_root)
 
         @app.get("/{full_path:path}", include_in_schema=False)
         async def serve_spa(full_path: str, request: Request) -> FileResponse:
             # Never serve anything outside the built site, e.g. "/..%2f..%2fapp/core/config.py".
             target = (static_root / full_path).resolve()
-            is_page = target.name == "index.html"
+            is_page = target.suffix == ".html"
             if target.is_relative_to(static_root) and target.is_file() and not is_page:
                 return FileResponse(target)
             # Programs look here for files we don't have; the page would only confuse them.
@@ -281,11 +290,12 @@ def create_app() -> FastAPI:
                 raise HTTPException(status_code=404, detail="Not found")
             # The page must be checked again on every visit, or browsers keep showing the
             # old app for hours after a deploy. Its files in /assets have unique names.
+            shell = shells.at(full_path)
             return FileResponse(
-                static_root / "index.html",
+                shell.page,
                 headers={
                     "Cache-Control": "no-cache",
-                    "Content-Security-Policy": app_csp(request.url.netloc),
+                    "Content-Security-Policy": app_csp(request.url.netloc, shell.scripts),
                 },
             )
 

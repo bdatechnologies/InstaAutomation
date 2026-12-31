@@ -19,35 +19,65 @@ import {
 } from 'lucide-react';
 import { EmptyState } from './EmptyState';
 import { BoneRows } from './Skeleton';
-import { downloadFile, jsonBody, problemText, tryApi as api } from '../api';
+import { downloadFile, jsonBody, problemText, tryApi as api, type ProjectDetail } from '../api';
 import { MobileBottomSheet, SheetGroup, SheetRow } from './MobileBottomSheet';
 import { InfoTip, Switch } from './SettingsUi';
+import { ButtonPicture, StripPicture, SwitchesPicture, WherePicture } from './BannerPictures';
 import { PageTour, TourButton, useTour, type TourStep } from './PageTour';
 
-const BANNERS_TOUR: TourStep[] = [
-  {
-    title: 'What website banners are for',
-    body: 'A banner is a slim message bar at the top or bottom of your website, like “20% off until Sunday” or “Deliveries are delayed this week”. Every visitor sees it, not only people who open the chat. It is shown by the chat script you already installed, so there is nothing new to add to your website.',
-  },
-  {
-    title: 'Why use one',
-    body: 'Three common reasons: announce an offer or sale, share important news (holidays, delays, new products), or grow your email list. Each banner can have a button that opens a link, starts a chat with your team, or collects the visitor’s email.',
-  },
-  {
-    target: 'new-banner',
-    title: 'Make a banner',
-    body: 'New banner opens the editor with a live preview. A new banner starts switched off, so you can design it safely before anyone sees it.',
-  },
-  {
-    target: 'banner-list',
-    title: 'Your banners',
-    body: 'Each row shows the banner, its status (Live, Scheduled, Off…), views and how many people clicked. The switch turns it on or off on your real website straight away. Use the arrows to set the order: if two banners fit the same page, the higher one wins the top or bottom spot.',
-  },
-  {
-    title: 'Before switching one on',
-    body: 'Turning a banner on shows it to everyone visiting your website, so check the text and the preview first. Tip: set an End date so a sale banner hides itself when the sale finishes.',
-  },
-];
+/** The websites a project's chat is allowed on, as people say them: no https:// or www., and no
+    developer's own computer when there is a real one. */
+function siteNames(origins: string[]): string[] {
+  const names = [...new Set(origins.map((o) => o.replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/$/, '')))];
+  const real = names.filter((n) => !/^(localhost|127\.|0\.0\.0\.0|\[::1\]|10\.|192\.168\.)/.test(n));
+  return real.length ? real : names;
+}
+
+/** "a.com", "a.com and b.com", "a.com, b.com and 2 more". */
+function siteList(sites: string[]): string {
+  if (sites.length <= 2) return sites.join(' and ');
+  return `${sites[0]}, ${sites[1]} and ${sites.length - 2} more`;
+}
+
+/** `sites`: null when they couldn't be loaded. */
+function bannersTour(sites: string[] | null): TourStep[] {
+  const site = sites?.[0] ?? 'yourwebsite.com';
+  return [
+    {
+      title: 'A message strip on your website',
+      picture: <StripPicture site={site} />,
+      body: 'Every visitor sees it, without opening the chat. Your chatbot’s code shows it, so there is nothing new to install.',
+    },
+    {
+      title: sites?.length ? `It shows on ${siteList(sites)}` : 'It shows on this project’s website',
+      picture: <WherePicture site={site} />,
+      body:
+        sites?.length === 0
+          ? 'Banners belong to one project and show only on that project’s website. This project has no website yet: add it in General & Setup, under Website chatbot.'
+          : 'Banners belong to one project. The ones you make here show only on this project’s website, never on another project’s.',
+    },
+    {
+      title: 'Top or bottom, with a button',
+      picture: <ButtonPicture site={site} />,
+      body: 'The button can open a page, start a chat with your team, or collect the visitor’s email. You can also leave it out.',
+    },
+    {
+      title: 'There are two switches',
+      picture: <SwitchesPicture />,
+      body: 'The first turns the feature on for this project. It is already on, but that alone shows nothing. The second puts one banner on your real website.',
+    },
+    {
+      target: 'new-banner',
+      title: 'Make a banner here',
+      body: 'Write the message, see the preview, then save. It stays off until you switch it on, so nobody sees it by mistake.',
+    },
+    {
+      target: 'banner-list',
+      title: 'Then switch it on',
+      body: 'Each banner has its own switch. Turn it on and visitors see it straight away. If two want the same spot, the higher one in this list shows.',
+    },
+  ];
+}
 
 const EDITOR_TOUR: TourStep[] = [
   {
@@ -838,6 +868,8 @@ export function BannersPage({
   onSectionChange: (s: SettingsSection) => void;
 }) {
   const [banners, setBanners] = useState<Banner[] | null>(null);
+  /** Where this project's banners show. undefined: still loading, null: couldn't be loaded. */
+  const [sites, setSites] = useState<string[] | null | undefined>(undefined);
   const [editing, setEditing] = useState<Banner | 'new' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [bannerSavedNotice, setBannerSavedNotice] = useState(false);
@@ -868,6 +900,21 @@ export function BannersPage({
     setEditing(null);
     void load();
   }, [load, projectId]);
+
+  // Asked for once the list is here, so the list never waits behind it.
+  const listed = banners !== null;
+  useEffect(() => {
+    if (!listed) return;
+    let left = false;
+    setSites(undefined);
+    void api(`/api/projects/${projectId}`).then(async (res) => {
+      const found = res.ok ? siteNames(((await res.json()) as ProjectDetail).widget_origins ?? []) : null;
+      if (!left) setSites(found);
+    });
+    return () => {
+      left = true;
+    };
+  }, [projectId, listed]);
 
   const toggle = async (b: Banner) => {
     setError(null);
@@ -914,7 +961,8 @@ export function BannersPage({
     await load();
   };
 
-  const tour = useTour('banners', banners !== null && !editing);
+  const tour = useTour('banners', banners !== null && sites !== undefined && !editing);
+  const steps = useMemo(() => bannersTour(sites ?? null), [sites]);
   const liveCount = useMemo(() => (banners ?? []).filter((b) => b.status === 'live').length, [banners]);
 
   if (editing) {
@@ -941,7 +989,7 @@ export function BannersPage({
 
   return (
     <div className="w-full space-y-6 max-md:space-y-5">
-      <PageTour steps={BANNERS_TOUR} open={tour.open} onClose={tour.close} />
+      <PageTour steps={steps} open={tour.open} onClose={tour.close} />
       <SettingsTabs section="banners" onChange={onSectionChange} showBanners />
       <div className="flex flex-wrap items-center justify-between gap-y-3 gap-x-1.5 md:gap-3">
         <div>
@@ -950,6 +998,21 @@ export function BannersPage({
             <TourButton compact={tour.seen} onClick={tour.start} />
             <InfoTip text="A message bar on your website, like “Sale ends Sunday” or “Delivery delays this week”. It's shown by your chat script, so there's nothing new to install. At most one banner shows at the top and one at the bottom: the first in this list that fits the page and the visitor." />
           </h2>
+          {/* One line high from the start, so nothing moves when the answer comes. */}
+          <p className="mt-1 min-h-5 text-[13px] leading-5 text-zinc-400" title={sites && sites.length > 2 ? sites.join(', ') : undefined}>
+            {sites?.length === 0 ? (
+              <>
+                Not on a website yet.{' '}
+                <button type="button" onClick={() => onSectionChange('general')} className="apple-blue-text hover:underline">
+                  Add your website
+                </button>
+              </>
+            ) : sites ? (
+              <>
+                Shows on <span className="text-zinc-200">{siteList(sites)}</span>
+              </>
+            ) : null}
+          </p>
         </div>
         <button
           type="button"
@@ -1017,11 +1080,11 @@ export function BannersPage({
               {liveCount} live now. The first live banner that fits a page wins its spot (top or bottom); use the arrows to change the order.
             </p>
           )}
-          <ul className="space-y-3" data-tour="banner-list">
+          <ul className="space-y-3">
             {banners.map((b, i) => {
               const rate = b.views ? Math.min(100, Math.round((b.clicks / b.views) * 1000) / 10) : 0;
               return (
-                <li key={b.id} className={`${card} !p-0 overflow-hidden`}>
+                <li key={b.id} data-tour={i === 0 ? 'banner-list' : undefined} className={`${card} !p-0 overflow-hidden`}>
                   <button type="button" onClick={() => setEditing(b)} className="block w-full text-left" aria-label={`Edit ${b.name}`}>
                     <div
                       className="px-4 py-2.5 text-[13px] truncate"

@@ -1,7 +1,8 @@
 import { Component, Suspense, lazy, useState, type ComponentType, type ReactNode } from 'react';
 import { BoneApp, PageShapes } from './components/Skeleton';
 
-/* The pages that bring something large along: the flow editor (its diagram) and the article editor.
+/* The pages that bring something large along (the flow editor's diagram, the article editor) or that few
+   people open (banners).
    Everything else is in the app itself. These come beside it when their page is the one being
    opened, and otherwise when the browser has nothing to do, so a click never waits for them. */
 
@@ -82,6 +83,7 @@ function laterPage<P extends object>(load: () => Promise<ComponentType<P>>) {
 }
 
 export const AutomationsPage = laterPage(() => import('./components/AutomationsPage').then((m) => m.AutomationsPage));
+export const BannersPage = laterPage(() => import('./components/BannersPage').then((m) => m.BannersPage));
 export const FlowEditor = laterPage(() => import('./components/FlowEditor').then((m) => m.FlowEditor));
 export const HelpCenterPage = laterPage(() => import('./components/HelpCenterPage').then((m) => m.HelpCenterPage));
 export const UpdatesPage = laterPage(() => import('./components/UpdatesPage').then((m) => m.UpdatesPage));
@@ -91,6 +93,7 @@ const LATER: [path: string, page: { preload: () => Promise<unknown> }][] = [
   ['/flows/', FlowEditor],
   ['/help-center', HelpCenterPage],
   ['/settings/updates', UpdatesPage],
+  ['/settings/banners', BannersPage],
 ];
 
 /** The page being opened starts downloading together with the app, not after it. */

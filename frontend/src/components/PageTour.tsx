@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Compass, X } from 'lucide-react';
 import { api } from '../api';
@@ -11,6 +11,8 @@ export interface TourStep {
   target?: string;
   title: string;
   body: string;
+  /** A small drawing shown above the words. */
+  picture?: ReactNode;
 }
 
 const seenKey = (id: string) => `instaflow:tour:${id}`;
@@ -228,6 +230,7 @@ export function PageTour({ steps, open, onClose }: { steps: TourStep[]; open: bo
             <X size={15} />
           </button>
         </div>
+        {step.picture && <div className="mt-3 mb-3">{step.picture}</div>}
         <p className="mt-1.5 text-[13px] leading-relaxed text-zinc-300">{step.body}</p>
         <div className="mt-4 flex items-center gap-2">
           <span className="text-[11px] text-zinc-500 mr-auto">

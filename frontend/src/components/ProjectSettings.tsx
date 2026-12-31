@@ -580,7 +580,7 @@ export function ProjectSettings({
                       <p className="text-sm text-white">Use website banners</p>
                       <p className="text-xs text-zinc-500 mt-0.5">
                         {bannersOn
-                          ? 'On: “Website banners” is in the Settings menu.'
+                          ? 'On for this project. Each banner also has its own switch.'
                           : 'Off: no banners show on your website, and the page is hidden from the menu.'}
                       </p>
                     </div>

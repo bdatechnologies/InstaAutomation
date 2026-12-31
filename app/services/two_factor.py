@@ -39,7 +39,7 @@ async def load(db: AsyncSession, uid: int | None) -> TwoFactor:
         data = json.loads(raw) if raw else {}
         secret, enabled, backup = data.get("secret"), data.get("enabled"), data.get("backup")
     else:
-        user = await db.get(TeamUser, uid)
+        user = await db.get(TeamUser, uid, populate_existing=True)
         if user is None:
             return TwoFactor()
         secret, enabled, backup = user.totp_secret, user.totp_enabled, user.totp_backup

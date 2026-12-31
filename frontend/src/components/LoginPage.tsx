@@ -163,7 +163,11 @@ export default function LoginPage({ username, setUsername, password, setPassword
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ login: username.trim() }),
-    });
+    }).catch(() => null);
+    if (!res) {
+      setForgotMsg({ ok: false, text: 'Couldn’t reach the server. Check your internet and try again.' });
+      return;
+    }
     if (res.ok) {
       setForgotMsg({
         ok: true,
@@ -430,6 +434,9 @@ export default function LoginPage({ username, setUsername, password, setPassword
               }}
               onSelect={(e) => readAlong(e.currentTarget)}
               autoComplete="username"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               className={field}
               style={fieldStyle}
             />

@@ -148,6 +148,8 @@ export default function Gate() {
     } else if (res.status === 400 && typeof answer?.detail === 'string') {
       setError(answer.detail); // the phone code
       setCode('');
+    } else if (res.status >= 500) {
+      setError('The server is busy or restarting. Try again in a minute.');
     } else {
       setError('Invalid credentials');
     }

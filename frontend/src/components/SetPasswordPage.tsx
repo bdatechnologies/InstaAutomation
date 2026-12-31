@@ -7,19 +7,27 @@ type LinkInfo = { username: string; display_name: string; purpose: 'invite' | 'r
 
 function readToken(): string {
   const match = window.location.hash.match(/[#&]t=([^&]+)/);
-  return match ? decodeURIComponent(match[1]) : '';
+  try {
+    return match ? decodeURIComponent(match[1]) : '';
+  } catch {
+    return ''; // cut off while copying
+  }
 }
+
+const OFFLINE = 'Couldn’t reach the server. Check your internet and try again.';
 
 export default function SetPasswordPage() {
   const [token] = useState(readToken);
   const [info, setInfo] = useState<LinkInfo | null>(null);
   const [linkError, setLinkError] = useState('');
+  const [offline, setOffline] = useState(false);
   const [next, setNext] = useState('');
   const [again, setAgain] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
 
+  const [tries, setTries] = useState(0);
   useEffect(() => {
     // Keep the token out of the address bar and browser history.
     window.history.replaceState(null, '', '/set-password');
@@ -32,12 +40,14 @@ export default function SetPasswordPage() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token }),
-      });
+      }).catch(() => null);
+      setOffline(!res || res.status >= 500);
+      if (!res || res.status >= 500) return;
       const data = await res.json().catch(() => null);
       if (res.ok) setInfo(data);
       else setLinkError(typeof data?.detail === 'string' ? data.detail : 'This link isn’t valid.');
     })();
-  }, [token]);
+  }, [token, tries]);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,8 +59,9 @@ export default function SetPasswordPage() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token, new_password: next }),
-    });
+    }).catch(() => null);
     setBusy(false);
+    if (!res) return setError(OFFLINE);
     if (res.ok) {
       setDone(true);
       return;
@@ -103,6 +114,23 @@ export default function SetPasswordPage() {
             </p>
             <button type="button" onClick={goToSignIn} className={button} style={buttonStyle}>
               Sign in
+            </button>
+          </>
+        ) : !info && offline ? (
+          <>
+            <p className="mt-6 text-center text-[14px] text-zinc-400" role="alert">
+              {OFFLINE}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setOffline(false);
+                setTries((n) => n + 1);
+              }}
+              className={button}
+              style={buttonStyle}
+            >
+              Try again
             </button>
           </>
         ) : !info ? (

@@ -1,8 +1,10 @@
 """Security utilities: Meta HMAC-SHA256 webhook verification, bcrypt, and signed sessions."""
 
+import asyncio
 import hashlib
 import hmac
 import secrets
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -48,6 +50,22 @@ def verify_password(plain_password: str, stored_password: str) -> bool:
             stored_password.encode("utf-8"),
         )
     return hmac.compare_digest(plain_password.encode(), stored_password.encode())
+
+
+# Working out a password takes about a quarter of a second on purpose. On a thread of its own, so
+# live chats and pages don't stand still while people sign in; one, so that many of them at once
+# can't take the whole processor.
+_hashing = ThreadPoolExecutor(1, thread_name_prefix="password")
+
+
+async def make_hash(password: str) -> str:
+    return await asyncio.get_running_loop().run_in_executor(_hashing, hash_password, password)
+
+
+async def check_password(plain_password: str, stored_password: str) -> bool:
+    return await asyncio.get_running_loop().run_in_executor(
+        _hashing, verify_password, plain_password, stored_password
+    )
 
 
 def _get_serializer() -> URLSafeTimedSerializer:

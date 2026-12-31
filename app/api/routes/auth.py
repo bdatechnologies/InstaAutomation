@@ -22,7 +22,8 @@ from fastapi import (
 )
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -42,14 +43,14 @@ from app.core.database import get_db
 from app.core.redis import end_session, get_redis
 from app.core.security import (
     SESSION_MAX_AGE_SECONDS,
+    check_password,
     create_oauth_state,
     create_session_token,
-    hash_password,
+    make_hash,
     oauth_state_via,
     password_link_matches,
     read_password_link_token,
     verify_oauth_state,
-    verify_password,
     verify_session_token,
 )
 from app.models.project import Project
@@ -66,6 +67,17 @@ from app.services.account_email import (
 )
 from app.services.audit import record
 from app.services.email import domain_accepts_mail, email_configured
+from app.services.login_limits import (
+    LOCKOUT_SECONDS,
+    check_codes_left,
+    check_lockout,
+    code_was_right,
+    forgive,
+    record_failure,
+    record_wrong_code,
+    signed_in,
+)
+from app.services.project_lock import lock_accounts
 from app.services.tickets import EMAIL_RE
 from app.services.two_factor import TwoFactor
 
@@ -84,81 +96,39 @@ class LoginRequest(BaseModel):
 
 
 ADMIN_HASH_KEY = "admin_password_hash"  # same key app/cli.py resets
-MAX_FAILED_LOGINS = 5  # per username from one IP, before that IP is locked out of it
-MAX_FAILED_LOGINS_PER_IP = 30  # stops one machine guessing across many usernames
-# Across all IPs: only a large spread-out attack locks the account itself, so a stranger
-# can't keep the real admin out with a few wrong guesses.
-MAX_FAILED_LOGINS_PER_USER = 100
-LOCKOUT_SECONDS = 15 * 60
 _DUMMY_HASH = "$2b$12$C6UzMDM.H6dfI/f/IKcEeO7l2wGHsJmFxHXV8HfI4nRcT6c5Su/hS"
-
-
-def _fail_limits(uname: str, ip: str) -> tuple[tuple[str, int], ...]:
-    user = uname.lower()
-    return (
-        (f"instaflow:login-fail:user-ip:{user}:{ip}", MAX_FAILED_LOGINS),
-        (f"instaflow:login-fail:ip:{ip}", MAX_FAILED_LOGINS_PER_IP),
-        (f"instaflow:login-fail:user:{user}", MAX_FAILED_LOGINS_PER_USER),
-    )
-
-
-async def _check_lockout(uname: str, ip: str) -> None:
-    r = get_redis()
-    for key, limit in _fail_limits(uname, ip):
-        if int(await r.get(key) or 0) >= limit:
-            wait = max(int(await r.ttl(key)), 60)
-            minutes = (wait + 59) // 60
-            unit = "minute" if minutes == 1 else "minutes"
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Too many attempts. Try again in {minutes} {unit}.",
-            )
-
-
-async def _record_failure(uname: str, ip: str) -> bool:
-    """True when this try was the one that locked the username for this address."""
-    r = get_redis()
-    counts = []
-    for key, _limit in _fail_limits(uname, ip):
-        counts.append(int(await r.incr(key)))
-        if counts[-1] == 1:
-            await r.expire(key, LOCKOUT_SECONDS)
-    return counts[0] == MAX_FAILED_LOGINS
-
-
-# Wrong phone codes for one account, from anywhere. Whoever gets here knows the password, so
-# this is stricter than for passwords.
-MAX_WRONG_CODES = 10
-
-
-def _codes_key(uname: str) -> str:
-    return f"instaflow:2fa:fail:{uname.lower()}"
 
 
 async def _phone_code_ok(
     db: AsyncSession, request: Request, uname: str, uid: int | None, tf: TwoFactor, code: str
 ) -> None:
     """Accept the code, or raise. Wrong ones count towards the same lockout as passwords."""
-    r = get_redis()
-    if int(await r.get(_codes_key(uname)) or 0) >= MAX_WRONG_CODES:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many wrong codes. Try again in 15 minutes.",
-        )
+    ip = client_ip(request)
+    await check_codes_left(uname)
     kind = await two_factor.check(uid, tf, code)
+    if kind == "backup":
+        # Read again, one at a time: the same code sent twice at once opened the account twice.
+        await lock_accounts(db)
+        tf.backup = (await two_factor.load(db, uid)).backup
+        kind = await two_factor.check(uid, tf, code)
     if kind is None:
-        if int(await r.incr(_codes_key(uname))) == 1:
-            await r.expire(_codes_key(uname), LOCKOUT_SECONDS)
-        if await _record_failure(uname, client_ip(request)):
+        await record_wrong_code(uname)
+        if await record_failure(uname, ip):
             await record(db, request, uname, "Locked for 15 minutes", "Too many wrong codes")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="That code isn't right. Type the newest one from your phone.",
         )
+    await check_codes_left(uname)
+    await check_lockout(uname, ip)
     if kind == "backup":
         await two_factor.save(db, uid, tf)
         await record(db, request, uname, "Used a backup code", f"{len(tf.backup)} left")
-    await r.delete(_codes_key(uname))
+    await code_was_right(uname)
+
+
+async def _admin_hash(db: AsyncSession) -> str:
+    return await db.scalar(select(AppSetting.value).where(AppSetting.key == ADMIN_HASH_KEY)) or ""
 
 
 async def _admin_password_ok(db: AsyncSession, password: str) -> bool:
@@ -167,18 +137,34 @@ async def _admin_password_ok(db: AsyncSession, password: str) -> bool:
     The first successful sign-in with the password from the environment saves its hash; from
     then on only the database copy counts, so the environment variable can be removed.
     """
-    row = await db.scalar(select(AppSetting).where(AppSetting.key == ADMIN_HASH_KEY))
-    if row is not None and row.value:
-        return verify_password(password, row.value)
+    if saved := await _admin_hash(db):
+        await db.commit()  # don't keep a database line busy while the password is worked out
+        return await check_password(password, saved)
     settings = get_settings()
     env_password = settings.ADMIN_PASSWORD
     if settings.is_public and env_password == DEFAULT_ADMIN_PASSWORD:
         return False  # the well-known default never opens a live site
-    if not env_password or not verify_password(password, env_password):
+    if not env_password or not await check_password(password, env_password):
         return False
-    db.add(AppSetting(key=ADMIN_HASH_KEY, value=hash_password(password)))
-    await db.commit()
+    db.add(AppSetting(key=ADMIN_HASH_KEY, value=await make_hash(password)))
+    try:
+        await db.commit()
+    except IntegrityError:  # signed in from two places at the same moment: the other one saved it
+        await db.rollback()
     return True
+
+
+async def _find_member(db: AsyncSession, name: str) -> TeamUser | None:
+    """By username, whatever the capitals: phones like to write "Priya" for "priya"."""
+    found = (
+        await db.scalars(
+            select(TeamUser).where(
+                func.lower(TeamUser.username) == name.lower(), TeamUser.is_active.is_(True)
+            )
+        )
+    ).all()
+    exact = [m for m in found if m.username == name]
+    return exact[0] if exact else found[0] if len(found) == 1 else None
 
 
 @router.post("/api/auth/login")
@@ -192,22 +178,24 @@ async def login(
     settings = get_settings()
     uname = body.username.strip()
     ip = client_ip(request)
-    await _check_lockout(uname, ip)
+    await check_lockout(uname, ip)
     role = "admin"
     user_id: int | None = None
     password_hash: str | None = None
 
-    if uname == settings.ADMIN_USERNAME and await _admin_password_ok(db, body.password):
-        row = await db.scalar(select(AppSetting).where(AppSetting.key == ADMIN_HASH_KEY))
-        password_hash = row.value if row is not None else None
+    is_admin = uname.lower() == settings.ADMIN_USERNAME.lower()
+    if is_admin and await _admin_password_ok(db, body.password):
+        uname = settings.ADMIN_USERNAME
+        password_hash = await _admin_hash(db) or None
     else:
-        member = await db.scalar(
-            select(TeamUser).where(TeamUser.username == uname, TeamUser.is_active.is_(True))
-        )
-        # Check a dummy hash for unknown usernames so both cases take the same time.
+        member = await _find_member(db, uname)
+        # Check a dummy hash for unknown usernames so both cases take the same time (the admin's
+        # was already checked above: twice as slow would give the name away).
         stored = member.password_hash if member is not None else _DUMMY_HASH
-        if not verify_password(body.password, stored) or member is None:
-            if await _record_failure(uname, ip):
+        checked = member is None and is_admin and bool(await _admin_hash(db))
+        await db.commit()
+        if checked or not await check_password(body.password, stored) or member is None:
+            if await record_failure(uname, ip):
                 await record(
                     db, request, uname, "Locked for 15 minutes", "Too many wrong passwords"
                 )
@@ -215,17 +203,19 @@ async def login(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid username or password",
             )
+        uname = member.username
         role = "admin" if member.is_admin else "agent"
         user_id = member.id
         password_hash = member.password_hash
 
+    await check_lockout(uname, ip)
     tf = await two_factor.load(db, user_id)
     if tf.enabled:
         if not body.code.strip():
             return {"status": "code"}  # the password is right: now ask for the phone code
         await _phone_code_ok(db, request, uname, user_id, tf, body.code)
 
-    await get_redis().delete(_fail_limits(uname, ip)[0][0])
+    await signed_in(uname, ip)
     _set_session_cookie(response, uname, role, user_id, password_hash)
     await record(db, request, uname, "Signed in")
     return {"status": "ok", "username": uname, "role": role}
@@ -263,13 +253,25 @@ async def logout(
 # ---- the main admin's recovery email ----
 
 
-async def _save_admin_hash(db: AsyncSession, new_hash: str) -> None:
-    row = await db.scalar(select(AppSetting).where(AppSetting.key == ADMIN_HASH_KEY))
-    if row is None:
-        db.add(AppSetting(key=ADMIN_HASH_KEY, value=new_hash))
+async def _save_new_hash(
+    db: AsyncSession, member: TeamUser | None, old_hash: str, new_hash: str
+) -> bool:
+    """Save a new password (None: the main admin's), unless it was changed a moment ago: then the
+    link or the old password this one came with no longer counts."""
+    if member is None:
+        saved = await db.execute(
+            update(AppSetting)
+            .where(AppSetting.key == ADMIN_HASH_KEY, AppSetting.value == old_hash)
+            .values(value=new_hash)
+        )
     else:
-        row.value = new_hash
+        saved = await db.execute(
+            update(TeamUser)
+            .where(TeamUser.id == member.id, TeamUser.password_hash == old_hash)
+            .values(password_hash=new_hash)
+        )
     await db.commit()
+    return bool(getattr(saved, "rowcount", 0))
 
 
 async def _alert_admin(db: AsyncSession, request: Request, what: str, to: str = "") -> None:
@@ -416,19 +418,22 @@ async def change_password(
     """Change your own password (the main admin's is kept hashed in the database)."""
     username = str(user["sub"])
     ip = client_ip(request)
-    await _check_lockout(username, ip)
+    await check_lockout(username, ip)
     uid = user.get("uid")
     if uid is None:
         ok = await _admin_password_ok(db, body.current_password)
         member = None
+        old_hash = await _admin_hash(db)
     else:
         member = await db.scalar(select(TeamUser).where(TeamUser.id == uid))
-        ok = member is not None and verify_password(body.current_password, member.password_hash)
+        old_hash = member.password_hash if member is not None else ""
+        ok = member is not None and await check_password(body.current_password, old_hash)
     if not ok:
-        await _record_failure(username, ip)
+        await record_failure(username, ip)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Your current password isn't right."
         )
+    await check_lockout(username, ip)
     if body.new_password == body.current_password:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -438,12 +443,13 @@ async def change_password(
         asked := await _mail_code_step(db, "password", body.email_code, "change the password")
     ):
         return asked
-    new_hash = hash_password(body.new_password)
-    if member is not None:
-        member.password_hash = new_hash
-        await db.commit()
-    else:
-        await _save_admin_hash(db, new_hash)
+    new_hash = await make_hash(body.new_password)
+    if not await _save_new_hash(db, member, old_hash, new_hash):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Your password was just changed somewhere else. Sign in again.",
+        )
+    if member is None:
         await _alert_admin(db, request, "The password was changed")
     await record(db, request, username, "Changed their password")
     # Every other device is now signed out; keep this one signed in with the new password.
@@ -476,18 +482,19 @@ async def _check_own_password(
     db: AsyncSession, request: Request, user: dict[str, Any], password: str
 ) -> None:
     username, ip = str(user["sub"]), client_ip(request)
-    await _check_lockout(username, ip)
+    await check_lockout(username, ip)
     uid = user.get("uid")
     if uid is None:
         ok = await _admin_password_ok(db, password)
     else:
         member = await db.get(TeamUser, uid)
-        ok = member is not None and verify_password(password, member.password_hash)
+        ok = member is not None and await check_password(password, member.password_hash)
     if not ok:
-        await _record_failure(username, ip)
+        await record_failure(username, ip)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Your password isn't right."
         )
+    await check_lockout(username, ip)
 
 
 def _setup_key(user: dict[str, Any]) -> str:
@@ -641,7 +648,7 @@ async def forgot_password(
         )
     admin_email = await recovery.get_email(db)
     if admin_email and (
-        login == get_settings().ADMIN_USERNAME or login.lower() == admin_email
+        login.lower() in (get_settings().ADMIN_USERNAME.lower(), admin_email)
     ):
         saved = await db.scalar(select(AppSetting.value).where(AppSetting.key == ADMIN_HASH_KEY))
         if saved and await _under_limit("instaflow:forgot:user:admin", FORGOT_LIMIT_PER_ACCOUNT):
@@ -649,8 +656,10 @@ async def forgot_password(
     user = await db.scalar(
         select(TeamUser).where(
             TeamUser.is_active.is_(True),
-            or_(TeamUser.username == login, TeamUser.email == login.lower()),
-        )
+            or_(
+                func.lower(TeamUser.username) == login.lower(), TeamUser.email == login.lower()
+            ),
+        ).order_by(TeamUser.username != login).limit(1)
     )
     if (
         user is not None
@@ -669,8 +678,9 @@ class SetPassword(LinkCheck):
     new_password: str = Field(min_length=8, max_length=128)
 
 
-async def _user_for_link(db: AsyncSession, token: str) -> tuple[TeamUser | None, str]:
-    """The teammate a link belongs to; None is the main admin."""
+async def _user_for_link(db: AsyncSession, token: str) -> tuple[TeamUser | None, str, str]:
+    """The teammate a link belongs to (None is the main admin), what it is for, and the password
+    hash it replaces."""
     parsed = read_password_link_token(token)
     user = None
     if parsed is not None:
@@ -683,12 +693,12 @@ async def _user_for_link(db: AsyncSession, token: str) -> tuple[TeamUser | None,
             if saved and email and password_link_matches(
                 fingerprint, admin_link_secret(saved, email)
             ):
-                return None, purpose
+                return None, purpose, saved
         user = await db.scalar(
             select(TeamUser).where(TeamUser.id == uid, TeamUser.is_active.is_(True))
         )
         if user is not None and password_link_matches(fingerprint, user.password_hash):
-            return user, purpose
+            return user, purpose, user.password_hash
     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=LINK_INVALID)
 
 
@@ -697,7 +707,7 @@ async def check_password_link(
     body: LinkCheck, db: AsyncSession = Depends(get_db)
 ) -> dict[str, str]:
     """Tell the set-password page whose link this is, before they type anything."""
-    user, purpose = await _user_for_link(db, body.token)
+    user, purpose, _old = await _user_for_link(db, body.token)
     if user is None:
         name = get_settings().ADMIN_USERNAME
         return {"username": name, "display_name": name, "purpose": purpose}
@@ -709,17 +719,18 @@ async def set_password_from_link(
     body: SetPassword, request: Request, db: AsyncSession = Depends(get_db)
 ) -> dict[str, str]:
     """Set a password from an invite or reset link. The link stops working afterwards."""
-    user, _purpose = await _user_for_link(db, body.token)
+    user, _purpose, old_hash = await _user_for_link(db, body.token)
+    new_hash = await make_hash(body.new_password)
+    if user is not None:
+        user.invite_pending = False
+    if not await _save_new_hash(db, user, old_hash, new_hash):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=LINK_INVALID)
     if user is None:
         username = get_settings().ADMIN_USERNAME
-        await _save_admin_hash(db, hash_password(body.new_password))
         await _alert_admin(db, request, "The password was reset from an email link")
     else:
         username = user.username
-        user.password_hash = hash_password(body.new_password)
-        user.invite_pending = False
-        await db.commit()
-    await get_redis().delete(f"instaflow:login-fail:user:{username.lower()}")
+    await forgive(username)
     await record(db, request, username, "Set a password from an email link")
     return {"status": "ok", "username": username}
 

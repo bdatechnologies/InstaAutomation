@@ -13,7 +13,7 @@ from app.api.deps import get_current_admin
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.live import tell_after_commit
-from app.core.security import hash_password
+from app.core.security import make_hash
 from app.models.handover import HandedOver
 from app.models.inbox_team import InboxTeam
 from app.models.notification import Notification
@@ -22,6 +22,7 @@ from app.models.team import ProjectMember, TeamUser
 from app.services.account_email import send_invite, send_reset
 from app.services.audit import audit_note, audited
 from app.services.email import domain_accepts_mail, email_configured
+from app.services.login_limits import forgive
 from app.services.project_lock import lock_accounts
 from app.services.tickets import EMAIL_RE
 
@@ -170,7 +171,7 @@ async def create_teammate(
     avatar_url = clean_avatar_url(body.avatar_url)
     invite = not body.password
     # An invited teammate gets an unguessable placeholder until they pick a password.
-    password_hash = hash_password(body.password or secrets.token_urlsafe(32))
+    password_hash = await make_hash(body.password or secrets.token_urlsafe(32))
     email = await _clean_email(db, body.email or "")
     if invite:
         if email is None:
@@ -236,6 +237,7 @@ async def update_teammate(
     db: AsyncSession = Depends(get_db),
     admin: dict[str, Any] = Depends(get_current_admin),
 ) -> dict[str, Any]:
+    new_hash = await make_hash(body.password) if body.password is not None else ""
     await lock_accounts(db)
     user = await db.scalar(select(TeamUser).where(TeamUser.id == user_id))
     if user is None:
@@ -260,7 +262,7 @@ async def update_teammate(
     if body.email is not None:
         user.email = await _clean_email(db, body.email, user.id)
     if body.password is not None:
-        user.password_hash = hash_password(body.password)
+        user.password_hash = new_hash
         user.invite_pending = False
     if body.is_active is not None:
         user.is_active = body.is_active
@@ -296,6 +298,8 @@ async def update_teammate(
     tell_after_commit(db, "account", [user.username])
     tell_after_commit(db, "team")
     await db.commit()
+    if new_hash:
+        await forgive(user.username)
     audit_note(user.display_name)
     await db.refresh(user)
     return await _member_out(db, user)

@@ -84,13 +84,15 @@ const ENTER_WAIT_MS = 120;
  * further down than the one above. They all start at once, so nobody waits for the last one.
  * Not while a page zooms in: that already moves the card.
  */
-export function useListEntry(listRef: RefObject<HTMLElement | null>, loaded: boolean) {
+export function useListEntry(listRef: RefObject<HTMLElement | null>, loaded: boolean, withChat: boolean) {
+  /** Opened with a chat, as after a refresh: list, chat and Details are simply there together. */
+  const plain = useRef(withChat);
   const startCard = useRef<() => void>(() => undefined);
   const rowsToCome = useRef(false);
 
   useLayoutEffect(() => {
     const el = listRef.current?.closest<HTMLElement>('[data-vt="list"]');
-    if (!el || still()) return;
+    if (!el || plain.current || still()) return;
     const move = el.animate({ translate: ['0 18px', '0 0'] }, { duration: ENTER_MS, easing: spring('glide') });
     const fade = el.animate({ opacity: [0, 1] }, { duration: 130, easing: 'ease-out' });
     move.pause();

@@ -4,7 +4,9 @@ import { useAi } from '../aiSwitches';
 import { tryApi as api, jsonBody, problemText } from '../api';
 import { useLiveReload } from '../live';
 import { MobileBottomSheet, SheetGroup, SheetRow } from './MobileBottomSheet';
+import { ListBlocks, useNearEnd } from './ListBlocks';
 import OverlayScrollbar from './OverlayScrollbar';
+import { HoverTips } from './HoverTips';
 import { SearchHints } from './SearchHints';
 import { InfoTip } from './SettingsUi';
 
@@ -32,8 +34,12 @@ const field =
   'w-full bg-black/20 border border-white/[0.08] rounded-xl px-3 py-2 text-base md:text-sm text-white placeholder-zinc-600 focus:outline-none focus:border-white/[0.2]';
 const smallBtn =
   'inline-flex items-center gap-1 text-xs px-2.5 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100';
-const iconBtn = 'p-1.5 rounded-full text-zinc-400 hover:text-white hover:bg-white/[0.07]';
+const iconBtn =
+  'w-8 h-8 inline-flex items-center justify-center rounded-full text-zinc-400 hover:text-white hover:bg-white/[0.13] active:bg-white/[0.18] transition-colors duration-150';
 
+/** Asked for at a time; more come while scrolling. */
+const PAGE = 100;
+const groupId = (g: MissGroup) => g.key;
 const SEARCH_HINTS = ['Questions', 'Other wordings'];
 /** Fewer than this can be read at a glance. */
 const SEARCH_FROM = 6;
@@ -91,16 +97,22 @@ function uniqueAlts(question: string, candidates: string[]): string[] {
 export function UnansweredQuestions({
   learned,
   onAdded,
+  onReady,
   onOpenHelpArticle,
 }: {
-  /** How many Q&As the bot has learned: a new one may answer some of these. */
-  learned: number;
+  /** How many Q&As the bot has learned: a new one may answer some of these. null: not known yet. */
+  learned: number | null;
   onAdded: () => Promise<void>;
+  /** The questions are in, or won't come. */
+  onReady: () => void;
   /** Admins only: set when the Help Center is available, to start an article from a question. */
   onOpenHelpArticle?: (articleId: number) => void;
 }) {
   const ai = useAi();
   const [groups, setGroups] = useState<MissGroup[]>([]);
+  /** All there are, and how many the search found. null: not loaded yet. */
+  const [counts, setCounts] = useState<{ total: number; found: number } | null>(null);
+  const [want, setWant] = useState(PAGE);
   const [articleKey, setArticleKey] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [saving, setSaving] = useState(false);
@@ -109,8 +121,17 @@ export function UnansweredQuestions({
   /** Phone: whose dots were tapped. */
   const [menuKey, setMenuKey] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const words = query.trim().toLowerCase();
-  const shown = words ? groups.filter((g) => [g.question, ...g.phrasings].some((q) => q.toLowerCase().includes(words))) : groups;
+  const [words, setWords] = useState('');
+  useEffect(() => {
+    const typed = query.trim().toLowerCase();
+    if (typed === words) return;
+    const t = window.setTimeout(() => {
+      setWords(typed);
+      setWant(PAGE);
+      listRef.current?.scrollTo({ top: 0 }); // the most asked are at the top
+    }, typed ? 200 : 0);
+    return () => window.clearTimeout(t);
+  }, [query, words]);
   const menuGroup = groups.find((g) => g.key === menuKey);
   const fromMenu = (run: () => void) => {
     setMenuKey(null);
@@ -124,18 +145,44 @@ export function UnansweredQuestions({
     const row = draftKey ? list?.querySelector<HTMLElement>('[data-answering]') : null;
     if (!list || !row) return;
     const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    list.scrollTo({ top: row.offsetTop, behavior: calm ? 'auto' : 'smooth' });
+    const top = list.scrollTop + row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    list.scrollTo({ top, behavior: calm ? 'auto' : 'smooth' });
   }, [draftKey, draft?.status]);
 
+  const asked = useRef(0);
   const load = useCallback(async () => {
-    const res = await api('/api/knowledge/misses/groups');
-    if (res.ok) setGroups(await res.json());
-  }, []);
+    const mine = ++asked.current;
+    const res = await api(`/api/knowledge/misses/groups?limit=${want}&q=${encodeURIComponent(words)}`);
+    if (!res.ok) {
+      onReady();
+      return;
+    }
+    const next: MissGroup[] = await res.json();
+    if (mine !== asked.current) return; // a newer search or a change overtook it
+    setGroups(next);
+    setCounts({
+      total: Number(res.headers.get('X-Total-Count') ?? next.length),
+      found: Number(res.headers.get('X-Found-Count') ?? next.length),
+    });
+    onReady();
+  }, [want, words, onReady]);
 
   const answering = draft !== null;
+  const loadedWords = useRef(words);
+  const knownLearned = useRef(learned);
   useEffect(() => {
-    if (!answering) void load();
-  }, [load, learned, answering]);
+    const firstCount = knownLearned.current === null && learned !== null;
+    knownLearned.current = learned;
+    if (firstCount) return; // the page's Q&As came in: these were asked for at the same time
+    if (answering && loadedWords.current === words) return;
+    loadedWords.current = words;
+    void load();
+  }, [load, learned, answering, words]);
+  const endRef = useNearEnd<HTMLDivElement>(
+    () => setWant((n) => Math.max(n, groups.length + PAGE)),
+    (counts?.found ?? 0) > groups.length,
+    groups.length,
+  );
   useLiveReload(load, { gap: 5000, on: draft === null }); // the question being answered stays put
 
   const groupAction = async (g: MissGroup, action: 'dismiss' | 'ignore') => {
@@ -145,7 +192,9 @@ export function UnansweredQuestions({
       return;
     }
     if (draft?.key === g.key) setDraft(null);
+    asked.current++; // a list asked for before this would bring it back
     setGroups((prev) => prev.filter((x) => x.key !== g.key));
+    setCounts((c) => c && { total: Math.max(0, c.total - 1), found: Math.max(0, c.found - 1) });
   };
 
   const startDraft = async (g: MissGroup, suggest: boolean) => {
@@ -246,10 +295,10 @@ export function UnansweredQuestions({
     <section className={card}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2.5 md:min-h-[34px]">
         <div className="flex-1 flex items-center gap-1.5 whitespace-nowrap">
-        <div className="text-[15px] font-semibold tracking-[-0.015em] text-white">Unanswered questions ({groups.length})</div>
+        <div className="text-[15px] font-semibold tracking-[-0.015em] text-white">Unanswered questions{counts && ` (${counts.total.toLocaleString()})`}</div>
         <InfoTip text="Questions the bot handed to your team, most-asked first. Answer them once and the bot knows them next time." />
         </div>
-        {(groups.length >= SEARCH_FROM || query) && (
+        {((counts?.total ?? 0) >= SEARCH_FROM || query) && (
           <div className="relative max-md:w-full">
             <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
             <input
@@ -268,11 +317,12 @@ export function UnansweredQuestions({
       <div
         ref={listRef}
         data-tall={draft ? '' : undefined}
+        data-zoom-scroll
         className="unanswered-list relative overflow-y-auto no-scrollbar -mr-3 pr-3"
       >
-        <div className="divide-y divide-[#262629]">
-        {shown.map((g) => (
-          <div key={g.key} data-answering={draft?.key === g.key || undefined} className="group py-2.5 space-y-2">
+        <div className="lined">
+        <ListBlocks name="unanswered" items={groups} idOf={groupId} list={words} row={(g) => (
+          <div key={g.key} data-answering={draft?.key === g.key || undefined} className="group py-2.5 space-y-2 border-t border-[#262629]">
             <div className="flex items-start gap-3 justify-between">
               <div className="min-w-0">
                 <div className="text-sm text-white break-words">
@@ -297,7 +347,7 @@ export function UnansweredQuestions({
                 {/* The rest shows when the row is pointed at; on a phone it is behind the dots. */}
                 <span className="max-md:hidden flex items-center opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity duration-150">
                   {ai.writing && (
-                    <button type="button" onClick={() => void startDraft(g, false)} title="Write answer" aria-label="Write answer" className={iconBtn}>
+                    <button type="button" onClick={() => void startDraft(g, false)} data-tip="Write answer" aria-label="Write answer" className={iconBtn}>
                       <Pencil className="w-4 h-4" />
                     </button>
                   )}
@@ -306,7 +356,7 @@ export function UnansweredQuestions({
                       type="button"
                       onClick={() => void startArticle(g)}
                       disabled={articleKey !== null}
-                      title="Start a help article for this question (opens it as a draft in the Help Center)"
+                      data-tip="Start a help article"
                       aria-label="Start a help article"
                       className={`${iconBtn} disabled:opacity-50`}
                     >
@@ -316,7 +366,7 @@ export function UnansweredQuestions({
                   <button
                     type="button"
                     onClick={() => void groupAction(g, 'ignore')}
-                    title="Not relevant: hide this question now and if it’s asked again"
+                    data-tip="Not relevant: hide it for good"
                     aria-label="Mark as not relevant"
                     className={iconBtn}
                   >
@@ -325,7 +375,7 @@ export function UnansweredQuestions({
                   <button
                     type="button"
                     onClick={() => void groupAction(g, 'dismiss')}
-                    title="Clear: remove from the list (it comes back if asked again)"
+                    data-tip="Clear: comes back if asked again"
                     aria-label="Clear"
                     className={iconBtn}
                   >
@@ -336,7 +386,7 @@ export function UnansweredQuestions({
                   type="button"
                   onClick={() => void startDraft(g, ai.writing)}
                   disabled={articleKey === g.key}
-                  title={ai.writing ? 'Suggest answer' : 'Write answer'}
+                  data-tip={ai.writing ? 'Draft an answer from your knowledge' : 'Write answer'}
                   aria-label={ai.writing ? 'Suggest answer' : 'Write answer'}
                   className={`${smallBtn} ml-1.5 max-md:w-9 max-md:h-9 max-md:justify-center max-md:px-0`}
                 >
@@ -415,13 +465,15 @@ export function UnansweredQuestions({
               </form>
             )}
           </div>
-        ))}
-        {groups.length === 0 && <div className="py-4 text-xs text-zinc-500">Nothing to answer. Nice!</div>}
-        {groups.length > 0 && shown.length === 0 && (
-          <div className="py-4 text-xs text-zinc-500">No question matches “{query.trim()}”.</div>
+        )} />
+        {counts?.total === 0 && <div className="py-4 text-xs text-zinc-500">Nothing to answer. Nice!</div>}
+        {counts !== null && counts.total > 0 && counts.found === 0 && (
+          <div className="py-4 text-xs text-zinc-500">No question matches “{words}”.</div>
         )}
         </div>
+        <div ref={endRef} />
         <OverlayScrollbar topInset={2} bottomInset={2} />
+        <HoverTips within={listRef} />
       </div>
       <MobileBottomSheet open={menuKey !== null} onClose={() => setMenuKey(null)} title={menuGroup?.question}>
         {menuGroup && (

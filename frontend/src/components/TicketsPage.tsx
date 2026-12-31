@@ -41,6 +41,7 @@ import { useListMotion } from '../inboxMotion';
 import { PickCard } from './PickCard';
 import { PickMark } from './PickMark';
 import { MAX_PICKED, TicketBulkBar, useBulkTickets } from './TicketBulk';
+import { HoverTips } from './HoverTips';
 import { SearchHints } from './SearchHints';
 
 const SEARCH_HINTS = ['Ticket numbers', 'Subjects', 'Customer names', 'Email addresses'];
@@ -120,6 +121,7 @@ interface Left {
   q: string;
   counts: Counts | null;
   tickets: Ticket[] | null;
+  loadedFor: string;
   teams: ReturnType<typeof useInboxTeams>['teams'];
   person: PersonRef | null;
   me: string | null;
@@ -170,13 +172,13 @@ const TicketRow = memo(function TicketRow({
     </span>
   );
   const rating = t.rating != null && (
-    <span className="shrink-0 text-[11px] text-amber-300" title={t.rating_comment || `Rated ${t.rating}/5`}>
+    <span className="shrink-0 text-[11px] text-amber-300" data-tip={t.rating_comment || `Rated ${t.rating}/5`}>
       ★ {t.rating}/5
     </span>
   );
   const from = (
     <span className={`${phone ? 'pick-move pick-room ' : ''}flex items-center gap-1.5 text-[11.5px] text-zinc-500 min-w-0`}>
-      <ChannelLogo channel={channelId(t.channel)} />
+      <ChannelLogo channel={channelId(t.channel)} tip />
       <span className="truncate">
         {who} · {capital(t.category)}
       </span>
@@ -333,13 +335,13 @@ export function TicketsPage({
   const [q, setQ] = useKeptState('tickets.q', was?.q ?? '');
   const [tickets, setTickets] = useState<Ticket[] | null>(was?.tickets ?? null);
   /** The filters `tickets` was loaded with: another filter shows another list, nothing slides. */
-  const [loadedFor, setLoadedFor] = useState('');
+  const [loadedFor, setLoadedFor] = useState(was?.loadedFor ?? ''); // or its refresh counts as another list, and every row is built again
   const [teamLive, setTeamLive] = useState<boolean | null>(was?.teamLive ?? null);
   const [trending, setTrending] = useState<TrendingGroup[]>(was?.trending ?? []);
   const [openGroup, setOpenGroup] = useState<number | null>(was?.openGroup ?? null);
   const openChat = (t: Pick<Ticket, 'id' | 'subscriber_id'> & Partial<Ticket>, row: string) => {
     left = {
-      projectId, filter, overdue, folder, category, q, counts, tickets, teams, person, me, teamLive, trending, openGroup,
+      projectId, filter, overdue, folder, category, q, counts, tickets, loadedFor, teams, person, me, teamLive, trending, openGroup,
     };
     onOpenChat(
       {
@@ -597,6 +599,7 @@ export function TicketsPage({
   };
   // A different filter starts at the top of its list.
   const scrollRef = useRef<HTMLDivElement>(null);
+  const pageRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: 0 });
   }, [folder, filter, category, overdue, q, view]);
@@ -654,7 +657,8 @@ export function TicketsPage({
 
   return (
     // Same shape as the Inbox: a full-height side card and a card whose list scrolls on its own.
-    <div className="flex-1 flex min-w-0 min-h-0 h-full gap-1.5 overflow-hidden">
+    <div ref={pageRef} className="flex-1 flex min-w-0 min-h-0 h-full gap-1.5 overflow-hidden">
+      <HoverTips within={pageRef} />
       <nav
         aria-label="Ticket folders"
         data-vt="side"
@@ -687,7 +691,7 @@ export function TicketsPage({
               if (view !== 'list') chooseView('list');
             }}
             aria-pressed={view === 'list' && overdue}
-            title={overdue ? 'Show all of them again' : 'Only tickets waiting too long for a first reply'}
+            data-tip={overdue ? 'Show all of them again' : 'Only tickets waiting too long for a first reply'}
             className={sideRow(view === 'list' && overdue)}
           >
             <span className="flex items-center gap-2.5 min-w-0">
@@ -723,7 +727,7 @@ export function TicketsPage({
                 type="button"
                 onClick={toggleHideEmpty}
                 aria-pressed={hideEmpty}
-                title="Hide teams with no tickets in this view"
+                data-tip={hideEmpty ? 'Show every team' : 'Hide teams with no tickets in this view'}
                 className={`text-[11px] ${hideEmpty ? 'text-sky-300' : 'text-zinc-500 hover:text-zinc-300'}`}
               >
                 {hideEmpty ? 'Show all' : 'Hide empty'}
@@ -830,7 +834,7 @@ export function TicketsPage({
               {teamLive !== null && (
                 <span
                   className="hidden lg:inline-flex items-center gap-1.5 text-[11px] text-zinc-400"
-                  title="What visitors see in the chatbot right now"
+                  data-tip="What visitors see in the chatbot right now"
                 >
                   <span className={`w-1.5 h-1.5 rounded-full ${teamLive ? 'bg-emerald-400' : 'bg-zinc-500'}`} />
                   {teamLive ? 'Team online' : 'Team away'}
@@ -860,7 +864,7 @@ export function TicketsPage({
             <div key={i} className="bg-amber-500/[0.08] border border-amber-400/20 rounded-xl px-3 py-2 text-xs">
               <div className="flex items-center gap-2 text-amber-100">
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                <span className="flex-1 min-w-0 truncate" title={g.subject}>
+                <span className="flex-1 min-w-0 truncate" data-tip={g.subject}>
                   <span className="font-semibold">{g.count} similar tickets today:</span>{' '}
                   <span className="text-amber-100/80">“{g.subject}”</span>
                 </span>
@@ -881,7 +885,7 @@ export function TicketsPage({
                       data-zoom-id={`g:${t.id}`}
                       onPointerDown={(e) => e.button === 0 && preloadChat(t.subscriber_id)}
                       onClick={() => openChat(t, `g:${t.id}`)}
-                      title={t.subject}
+                      data-tip={t.subject}
                       className="px-2 py-1 rounded-lg bg-black/20 border border-amber-400/20 text-amber-100 hover:border-amber-300/50"
                     >
                       #{t.number} · {STATUS_LABEL[t.status]}

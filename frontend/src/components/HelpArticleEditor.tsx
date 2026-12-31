@@ -58,6 +58,7 @@ import { MobileBottomSheet } from './MobileBottomSheet';
 import { useSlideAway } from './PopUp';
 import { DarkSelect } from './DarkSelect';
 import { Callout, VideoEmbed, insertBlock, toEmbedUrl } from './helpEditorExtensions';
+import { HoverTips } from './HoverTips';
 import OverlayScrollbar from './OverlayScrollbar';
 import { BonePage } from './Skeleton';
 import { imageTooBig } from '../smallPhoto';
@@ -149,7 +150,7 @@ function when(ms: number | null): string {
 
 const toolBtn = (active: boolean) =>
   `h-8 min-w-8 px-1.5 inline-flex items-center justify-center rounded-lg transition-colors ${
-    active ? 'bg-white/[0.14] text-white' : 'text-zinc-400 hover:text-white hover:bg-white/[0.07]'
+    active ? 'bg-white/[0.14] text-white' : 'text-zinc-400 hover:text-white hover:bg-white/[0.1]'
   }`;
 
 export function Toolbar({
@@ -190,41 +191,44 @@ export function Toolbar({
       canRedo: e.can().redo(),
     }),
   });
+  const ref = useRef<HTMLDivElement>(null);
   const c = () => editor.chain().focus();
   const sep = <span className="w-px h-5 bg-white/[0.08] mx-1 shrink-0" />;
   return (
-    <div className={`flex flex-wrap items-center gap-0.5 px-2 py-1.5 [&>*]:shrink-0 ${SWIPE_ROW}`}>
+    <div ref={ref} className={`flex flex-wrap items-center gap-0.5 px-2 py-1.5 [&>*]:shrink-0 ${SWIPE_ROW}`}>
+      <HoverTips within={ref} />
       {ai}
       {ai && sep}
-      <button type="button" title="Undo" disabled={!s.canUndo} className={`${toolBtn(false)} disabled:opacity-30`} onClick={() => c().undo().run()}><Undo2 size={15} /></button>
-      <button type="button" title="Redo" disabled={!s.canRedo} className={`${toolBtn(false)} disabled:opacity-30`} onClick={() => c().redo().run()}><Redo2 size={15} /></button>
+      <button type="button" data-tip="Undo" aria-label="Undo" disabled={!s.canUndo} className={`${toolBtn(false)} disabled:opacity-30`} onClick={() => c().undo().run()}><Undo2 size={15} /></button>
+      <button type="button" data-tip="Redo" aria-label="Redo" disabled={!s.canRedo} className={`${toolBtn(false)} disabled:opacity-30`} onClick={() => c().redo().run()}><Redo2 size={15} /></button>
       {sep}
-      <button type="button" title="Heading" className={toolBtn(s.h2)} onClick={() => c().toggleHeading({ level: 2 }).run()}><Heading2 size={16} /></button>
-      <button type="button" title="Subheading" className={toolBtn(s.h3)} onClick={() => c().toggleHeading({ level: 3 }).run()}><Heading3 size={16} /></button>
+      <button type="button" data-tip="Heading" aria-label="Heading" className={toolBtn(s.h2)} onClick={() => c().toggleHeading({ level: 2 }).run()}><Heading2 size={16} /></button>
+      <button type="button" data-tip="Subheading" aria-label="Subheading" className={toolBtn(s.h3)} onClick={() => c().toggleHeading({ level: 3 }).run()}><Heading3 size={16} /></button>
       {sep}
-      <button type="button" title="Bold (Ctrl+B)" className={toolBtn(s.bold)} onClick={() => c().toggleBold().run()}><Bold size={15} /></button>
-      <button type="button" title="Italic (Ctrl+I)" className={toolBtn(s.italic)} onClick={() => c().toggleItalic().run()}><Italic size={15} /></button>
-      <button type="button" title="Underline (Ctrl+U)" className={toolBtn(s.underline)} onClick={() => c().toggleUnderline().run()}><UnderlineIcon size={15} /></button>
-      <button type="button" title="Strikethrough" className={toolBtn(s.strike)} onClick={() => c().toggleStrike().run()}><Strikethrough size={15} /></button>
-      <button type="button" title="Inline code" className={toolBtn(s.code)} onClick={() => c().toggleCode().run()}><Code size={15} /></button>
-      <button type="button" title="Link (Ctrl+K)" className={toolBtn(s.link)} onClick={onLink}><Link2 size={15} /></button>
+      <button type="button" data-tip="Bold (Ctrl+B)" aria-label="Bold (Ctrl+B)" className={toolBtn(s.bold)} onClick={() => c().toggleBold().run()}><Bold size={15} /></button>
+      <button type="button" data-tip="Italic (Ctrl+I)" aria-label="Italic (Ctrl+I)" className={toolBtn(s.italic)} onClick={() => c().toggleItalic().run()}><Italic size={15} /></button>
+      <button type="button" data-tip="Underline (Ctrl+U)" aria-label="Underline (Ctrl+U)" className={toolBtn(s.underline)} onClick={() => c().toggleUnderline().run()}><UnderlineIcon size={15} /></button>
+      <button type="button" data-tip="Strikethrough" aria-label="Strikethrough" className={toolBtn(s.strike)} onClick={() => c().toggleStrike().run()}><Strikethrough size={15} /></button>
+      <button type="button" data-tip="Inline code" aria-label="Inline code" className={toolBtn(s.code)} onClick={() => c().toggleCode().run()}><Code size={15} /></button>
+      <button type="button" data-tip="Link (Ctrl+K)" aria-label="Link (Ctrl+K)" className={toolBtn(s.link)} onClick={onLink}><Link2 size={15} /></button>
       {sep}
-      <button type="button" title="Bulleted list" className={toolBtn(s.bullet)} onClick={() => c().toggleBulletList().run()}><List size={16} /></button>
-      <button type="button" title="Numbered list" className={toolBtn(s.ordered)} onClick={() => c().toggleOrderedList().run()}><ListOrdered size={16} /></button>
-      <button type="button" title="Quote" className={toolBtn(s.quote)} onClick={() => c().toggleBlockquote().run()}><Quote size={15} /></button>
-      <button type="button" title="Code block" className={toolBtn(s.codeBlock)} onClick={() => c().toggleCodeBlock().run()}><SquareCode size={15} /></button>
+      <button type="button" data-tip="Bulleted list" aria-label="Bulleted list" className={toolBtn(s.bullet)} onClick={() => c().toggleBulletList().run()}><List size={16} /></button>
+      <button type="button" data-tip="Numbered list" aria-label="Numbered list" className={toolBtn(s.ordered)} onClick={() => c().toggleOrderedList().run()}><ListOrdered size={16} /></button>
+      <button type="button" data-tip="Quote" aria-label="Quote" className={toolBtn(s.quote)} onClick={() => c().toggleBlockquote().run()}><Quote size={15} /></button>
+      <button type="button" data-tip="Code block" aria-label="Code block" className={toolBtn(s.codeBlock)} onClick={() => c().toggleCodeBlock().run()}><SquareCode size={15} /></button>
       {sep}
-      <button type="button" title="Info box" className={toolBtn(s.info)} onClick={() => c().toggleCallout('info').run()}><Info size={15} className="text-sky-300" /></button>
-      <button type="button" title="Tip box" className={toolBtn(s.tip)} onClick={() => c().toggleCallout('tip').run()}><Lightbulb size={15} className="text-emerald-300" /></button>
-      <button type="button" title="Warning box" className={toolBtn(s.warning)} onClick={() => c().toggleCallout('warning').run()}><AlertTriangle size={15} className="text-amber-300" /></button>
+      <button type="button" data-tip="Info box" aria-label="Info box" className={toolBtn(s.info)} onClick={() => c().toggleCallout('info').run()}><Info size={15} className="text-sky-300" /></button>
+      <button type="button" data-tip="Tip box" aria-label="Tip box" className={toolBtn(s.tip)} onClick={() => c().toggleCallout('tip').run()}><Lightbulb size={15} className="text-emerald-300" /></button>
+      <button type="button" data-tip="Warning box" aria-label="Warning box" className={toolBtn(s.warning)} onClick={() => c().toggleCallout('warning').run()}><AlertTriangle size={15} className="text-amber-300" /></button>
       {sep}
-      <button type="button" title="Image" className={toolBtn(false)} onClick={onImage} disabled={uploading}>
+      <button type="button" data-tip="Image" aria-label="Image" className={toolBtn(false)} onClick={onImage} disabled={uploading}>
         {uploading ? <Loader2 size={15} className="animate-spin" /> : <ImagePlus size={15} />}
       </button>
-      <button type="button" title="Video (YouTube, Vimeo, Loom)" className={toolBtn(false)} onClick={onVideo}><Video size={16} /></button>
+      <button type="button" data-tip="Video (YouTube, Vimeo, Loom)" aria-label="Video (YouTube, Vimeo, Loom)" className={toolBtn(false)} onClick={onVideo}><Video size={16} /></button>
       <button
         type="button"
-        title={s.table ? 'Remove table' : 'Table'}
+        data-tip={s.table ? 'Remove table' : 'Table'}
+        aria-label={s.table ? 'Remove table' : 'Table'}
         className={toolBtn(s.table)}
         onClick={() =>
           s.table
@@ -234,7 +238,7 @@ export function Toolbar({
       >
         <Table2 size={15} />
       </button>
-      <button type="button" title="Divider" className={toolBtn(false)} onClick={() => c().setHorizontalRule().run()}><Minus size={16} /></button>
+      <button type="button" data-tip="Divider" aria-label="Divider" className={toolBtn(false)} onClick={() => c().setHorizontalRule().run()}><Minus size={16} /></button>
       {s.table && (
         <>
           {sep}
@@ -310,7 +314,7 @@ function AiMenu({ editor, onError }: { editor: Editor; onError: (msg: string) =>
         ref={btnRef}
         type="button"
         data-ai-menu
-        title="Write with AI"
+        data-tip="Write with AI"
         disabled={busy != null}
         onClick={() => {
           const r = btnRef.current?.getBoundingClientRect();
@@ -873,6 +877,7 @@ export function HelpArticleEditor({
 
   return (
     <div ref={rootRef} style={fitHeight ? { height: fitHeight } : undefined} className="flex flex-col gap-4">
+      <HoverTips within={rootRef} />
       {/* Top bar */}
       <div className="shrink-0">
         <div className="flex flex-wrap items-center gap-2">
@@ -896,12 +901,12 @@ export function HelpArticleEditor({
             {!published ? 'Draft' : changed ? 'Unpublished changes' : 'Published'}
           </span>
           {article.internal && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-violet-500/15 text-violet-300" title="Only your team can see this article">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-violet-500/15 text-violet-300" data-tip="Only your team can see this article">
               <Lock size={11} /> Internal
             </span>
           )}
           {audienceOf(article) === 'signed_in' && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-sky-500/15 text-sky-300" title="Only customers signed in on your website can read it">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-sky-500/15 text-sky-300" data-tip="Only customers signed in on your website can read it">
               <UserCheck size={11} /> Signed-in
             </span>
           )}
@@ -916,16 +921,16 @@ export function HelpArticleEditor({
           </span>
           <div className="ml-auto flex items-center gap-2">
             {published && article.url && (
-              <a href={article.url} target="_blank" rel="noreferrer" title="View live article" className={iconPill}>
+              <a href={article.url} target="_blank" rel="noreferrer" data-tip="View live article" aria-label="View live article" className={iconPill}>
                 <ExternalLink size={15} />
               </a>
             )}
-            <button type="button" title="Version history" onClick={() => void openHistory()} className={iconPill}>
+            <button type="button" data-tip="Version history" aria-label="Version history" onClick={() => void openHistory()} className={iconPill}>
               <History size={15} />
             </button>
             <button
               type="button"
-              title="Article details: who can see it, collection, web address, delete"
+              data-tip="Article details"
               aria-label="Article details"
               onClick={() => setDetailsOpen(true)}
               className={`lg:hidden ${iconPill}`}
@@ -934,7 +939,7 @@ export function HelpArticleEditor({
             </button>
             <button
               type="button"
-              title="Preview as customers will see it"
+              data-tip="See it as customers will" aria-label="Preview"
               onClick={async () => {
                 const tab = window.open('about:blank', '_blank');
                 await flush();
@@ -1042,7 +1047,7 @@ export function HelpArticleEditor({
                 type="button"
                 onClick={() => void writeDescription()}
                 disabled={describing}
-                title="Write the description with AI, from the article"
+                data-tip="Write the description from the article"
                 className={`shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs text-violet-300 hover:bg-white/[0.07] disabled:opacity-70 ${
                   description.trim() && !describing ? 'opacity-0 group-hover/desc:opacity-100 focus:opacity-100' : ''
                 }`}
@@ -1208,7 +1213,7 @@ export function HelpArticleEditor({
                         </div>
                         <button
                           type="button"
-                          title="Dismiss (fixed or not useful)"
+                          data-tip="Dismiss: fixed or not useful"
                           aria-label="Dismiss"
                           onClick={() => void dismissFeedback(f.id)}
                           className="shrink-0 p-1 rounded-full text-zinc-500 hover:text-white hover:bg-white/[0.08] opacity-60 group-hover/fb:opacity-100"

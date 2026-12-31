@@ -27,7 +27,7 @@ import { QUICK_KEYS, openQuickSearch } from './QuickSearch';
 import { moveNewMessages, useListEntry, useListMotion, type ShownChat } from '../inboxMotion';
 import { useSpringyMessages } from '../springyChat';
 import { useChatCards } from '../chatCards';
-import { preloadChat, takePreloadedChat, takePreloadedList, zoomLanded } from '../zoomTransition';
+import { preloadChat, takePreloadedChat, loadTopOfList, takePreloadedList, zoomLanded } from '../zoomTransition';
 import { DarkSelect } from './DarkSelect';
 import { InfoTip } from './SettingsUi';
 import { FieldInput, useCustomFields, type FieldValue } from './CustomFields';
@@ -132,6 +132,8 @@ import { useAi } from '../aiSwitches';
 import { appendSpoken, DictationStatus, MicButton, useDictation, VoiceBar } from './VoiceDictation';
 import {
   chatListPath,
+  savedUnread,
+  saveUnread,
   listDepth,
   MOST_CLOSED,
   MOST_OPEN,
@@ -874,9 +876,11 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     if (threadsLoaded) saveChatList(projectId, threads);
   }, [projectId, threads, threadsLoaded]);
   const [totals, setTotals] = useState<ChatTotals>(() => listDepth(projectId).totals);
-  const takeTotals = (res: Response) => {
+  /** Only the top of the list is here yet; the rest is on its way. */
+  const [topOnly, setTopOnly] = useState(false);
+  const takeTotals = (header: string | null) => {
     try {
-      const t: ChatTotals = JSON.parse(res.headers.get('X-Chat-Totals') ?? '');
+      const t: ChatTotals = JSON.parse(header ?? '');
       listDepth(projectId).totals = t;
       setTotals(t);
     } catch {
@@ -1299,7 +1303,10 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const currentUserRef = useRef<string | null>(null);
   // How many new customer messages each chat has that you haven't read. The server keeps
   // this per person, so it's the same on every device; live messages bump it in between.
-  const [unreadSubs, setUnreadSubs] = useState<Record<string, number>>({});
+  const [unreadSubs, setUnreadSubs] = useState<Record<string, number>>(() => savedUnread(projectId) ?? {});
+  useEffect(() => {
+    if (threadsLoaded) saveUnread(projectId, unreadSubs);
+  }, [projectId, unreadSubs, threadsLoaded]);
   const markUnread = (subId: string, isUnread: boolean) => {
     setUnreadSubs((cur) => {
       if (!isUnread && !cur[subId]) return cur;
@@ -1513,16 +1520,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       if (cu) setCurrentUser(cu);
       setLoadingThreads(false);
       setThreadsLoaded(true);
+      setTopOnly(false);
     };
-    // Asked for ahead: shown first, then refreshed for what changed since.
-    const early = await takePreloadedList();
-    // Nothing would be gained by drawing it now: the list is behind the chat (phones), or there.
-    let fresh = false;
-    if (Array.isArray(early)) {
-      if (savedChatList(projectId) || !threadListRef.current?.offsetParent) {
-        void zoomLanded().then(() => window.setTimeout(() => !fresh && show(early as ThreadItem[]), 60));
-      } else show(early as ThreadItem[]);
-    }
     try {
       let res: Response;
       try {
@@ -1533,13 +1532,33 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       if (res.ok) {
         const data: ThreadItem[] = await res.json();
         await stillness();
-        fresh = true;
-        if (nr >= asked.full) takeTotals(res);
+        if (nr >= asked.full) takeTotals(res.headers.get('X-Chat-Totals'));
         show(data);
       }
     } finally {
       setLoadingThreads(false);
     }
+  };
+
+  /** The list as it opens. Any other one (a folder, a view, another order) needs all the chats. */
+  const plainList =
+    filter === 'open' && channelFilter === 'all' && !tagFilter && activeViewId === null && listSort === 'newest';
+  /** The first screenful at once: the whole list is a big download. */
+  const showTopOfList = async () => {
+    const ahead = takePreloadedList();
+    if (!plainList) return;
+    const top = await (ahead ?? loadTopOfList());
+    // Too late, or not to be seen: on a phone the list is behind the chat that is opening.
+    if (!top?.rows.length || listRequests.current.full || !threadListRef.current?.offsetParent) return;
+    const unread: Record<string, number> = {};
+    for (const t of top.rows) {
+      if (t.unread_count && t.subscriber_id !== activeSubRef.current) unread[t.subscriber_id] = t.unread_count;
+    }
+    takeTotals(top.totals);
+    setThreads((cur) => (cur.length ? cur : top.rows));
+    setUnreadSubs((cur) => ({ ...unread, ...cur }));
+    if (top.rows[0].current_user) setCurrentUser(top.rows[0].current_user);
+    setTopOnly(true);
   };
 
   const heldRow = useRef<{ row: HTMLElement; top: number } | null>(null);
@@ -1592,7 +1611,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       return; // offline: the live connection catches up when it reconnects
     }
     if (nr < asked.full) return;
-    if (nr === asked.last) takeTotals(res);
+    if (nr === asked.last) takeTotals(res.headers.get('X-Chat-Totals'));
     const mine = new Set(ids.filter((id) => (asked.chats.get(id) ?? 0) < nr));
     mine.forEach((id) => asked.chats.set(id, nr));
     const fresh = data.filter((t) => mine.has(t.subscriber_id));
@@ -1847,8 +1866,22 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     else window.localStorage.setItem(viewKey, String(activeViewId));
   }, [activeViewId, viewKey]);
 
+  /** The live connection is open: from here on no change goes by unnoticed. */
+  const liveOpenRef = useRef<{ opened: Promise<void>; open: () => void } | null>(null);
+  if (!liveOpenRef.current) {
+    let open = () => {};
+    const opened = new Promise<void>((r) => (open = r));
+    liveOpenRef.current = { opened, open };
+  }
   useEffect(() => {
-    void loadThreads();
+    // A list from before is on screen already, or its top is about to be. The big download is
+    // made once, when the live connection is there to report whatever changes after it.
+    let gone = false;
+    if (!savedChatList(projectId)) void showTopOfList();
+    const wait = new Promise((r) => window.setTimeout(r, 1500));
+    void Promise.race([liveOpenRef.current?.opened, wait])
+      .then(() => new Promise((r) => window.setTimeout(r, 60)))
+      .then(() => (gone ? undefined : loadThreadsRef.current()));
     void loadTeam();
     void loadViews();
     if (initialSubscriberId) void openThread(initialSubscriberId);
@@ -1876,6 +1909,9 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
           })),
         ),
       );
+    return () => {
+      gone = true;
+    };
   }, [initialSubscriberId]);
 
   const stopTyping = (subId: string) => {
@@ -2132,6 +2168,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     const connect = () => {
       ws = new WebSocket(`${proto}//${window.location.host}/ws/inbox?project_id=${projectId}`);
       ws.onopen = () => {
+        liveOpenRef.current?.open();
         if (everOpen) catchUp();
         everOpen = true;
         retries = 0;
@@ -3553,6 +3590,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     [threads, minute, effectiveCurrentUser, teams, customFields],
   );
   const viewCount = (f: ViewFilters) => {
+    if (topOnly) return 0; // not known yet
     const key = `${f === personView?.filters} ${JSON.stringify(f)}`;
     let n = viewCounts.get(key);
     if (n === undefined) {
@@ -3618,6 +3656,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
 
   const pickedView = activeView && `${activeView.id} ${JSON.stringify(activeView.filters)}`;
   const filteredThreads = useMemo(() => {
+    if (topOnly && !plainList) return []; // picked meanwhile: half a list would look like all of it
     const picked = threads.filter((t) => {
       if (activeView) {
         if (!inView(t, activeView.filters)) return false;
@@ -3652,7 +3691,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       return lastAt(b) - lastAt(a);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [threads, pickedView, filter, channelFilter, tagFilter, search, listSort, minute, effectiveCurrentUser, teams, customFields]);
+  }, [threads, topOnly, pickedView, filter, channelFilter, tagFilter, search, listSort, minute, effectiveCurrentUser, teams, customFields]);
   // The same visitor can start several chats that share a name: number them "Chat 2", "Chat 3".
   const chatNumberOf = useMemo(() => {
     const numbers: Record<string, number> = {};
@@ -3678,7 +3717,24 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   // every batch of rows while scrolling would redraw all the others too. What a row does is looked
   // up when it is used, so a kept row never works with old values.
   const madeRows = useRef(new Map<string, { of: unknown[]; row: ReactNode }>());
-  useListEntry(threadListRef, threadsLoaded);
+  useListEntry(threadListRef, threadsLoaded || topOnly, Boolean(initialSubscriberId));
+  // Opened with a chat, as after a refresh: no fades either (index.css) until it is there.
+  const chatThere = leadDetails !== null || missingChat;
+  const atOnce = useRef(Boolean(initialSubscriberId));
+  useLayoutEffect(() => {
+    if (!atOnce.current) return;
+    const root = document.documentElement;
+    root.toggleAttribute('data-at-once', true);
+    const done = () => {
+      atOnce.current = false;
+      root.removeAttribute('data-at-once');
+    };
+    const timer = window.setTimeout(done, chatThere ? 250 : 5000);
+    return () => {
+      window.clearTimeout(timer);
+      root.removeAttribute('data-at-once');
+    };
+  }, [chatThere]);
   useListMotion(
     threadListRef,
     searchResults === null ? filteredThreads.map((t) => t.subscriber_id) : [],
@@ -3789,7 +3845,9 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   /** Folders only the loaded chats are counted for: "12+" while older open ones aren't loaded. */
   const plus = (n: number) => (n > 0 && hiddenIn('open', 'all') > 0 ? `${n}+` : String(n));
   const countText = (f: { id: InboxFilter; count: number }) =>
-    f.id === 'unassigned' || f.id === 'overdue' ? plus(f.count) : String(f.count);
+    topOnly && f.id !== 'open' && f.id !== 'snoozed' && f.id !== 'closed'
+      ? '' // counted once all the chats are here
+      : f.id === 'unassigned' || f.id === 'overdue' ? plus(f.count) : String(f.count);
   const statusPicked = filter === 'open' || filter === 'snoozed' || filter === 'closed';
   const channelCount = (c: ChannelFilter) => (counts.channel[c] ?? 0) + (statusPicked ? hiddenIn(filter, c) : 0);
   // Needs reply, Mine, Priority, Snoozed and Blocked always have all their open chats.
@@ -3804,7 +3862,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       : filter === 'open' || filter === 'unassigned' || filter === 'overdue'
         ? 'open'
         : null;
-  const olderLeft = olderKind && threadsLoaded ? hiddenIn(olderKind, activeView ? 'all' : channelFilter) : 0;
+  const olderLeft = olderKind && (threadsLoaded || topOnly) ? hiddenIn(olderKind, activeView ? 'all' : channelFilter) : 0;
   /** The heading's number: exact for Open and Closed, "12+" where only the loaded ones are known. */
   const listCount =
     olderLeft === 0
@@ -3814,7 +3872,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         : `${filteredThreads.length}+`;
   const canLoadOlder =
     olderKind !== null && listDepth(projectId)[olderKind] < (olderKind === 'open' ? MOST_OPEN : MOST_CLOSED);
-  const olderRow = searchResults === null && olderKind && olderLeft > 0 && (
+  const olderRow = searchResults === null && !topOnly && olderKind && olderLeft > 0 && (
     <div data-older className="px-3 py-4 flex flex-col items-center gap-2 text-center">
       <p className="text-xs text-zinc-500">
         {olderLeft.toLocaleString('en-US')} older {olderKind} {olderLeft === 1 ? 'chat isn’t' : 'chats aren’t'} loaded yet.

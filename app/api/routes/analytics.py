@@ -97,6 +97,91 @@ async def _count_summary(db: AsyncSession, pid: int) -> dict[str, Any]:
     }
 
 
+# Two whole weeks to compare, and today.
+TREND_DAYS = 15
+
+
+@router.get("/analytics/trend")
+async def analytics_trend(
+    tz_offset_min: int = Query(default=0, ge=-720, le=840),
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_project),
+) -> dict[str, Any]:
+    """The small lines on the Dashboard's cards: new ones each day, oldest first, today last.
+
+    Asked for apart from the totals, which never wait for it.
+    """
+    pid = project.id
+    return await shared_result(
+        f"instaflow:{pid}:trend:{tz_offset_min}", lambda: _count_trend(db, pid, tz_offset_min)
+    )
+
+
+async def _count_trend(db: AsyncSession, pid: int, tz_offset_min: int) -> dict[str, Any]:
+    await room_to_count(db)
+    day_ms = 86_400_000
+    offset_ms = tz_offset_min * 60_000
+    since_ms = period_start_ms(int(time.time() * 1000), TREND_DAYS, tz_offset_min)
+    first_day = (since_ms + offset_ms) // day_ms
+
+    async def by_day(at_ms: Any, query: Any) -> list[int]:
+        nr = ((at_ms + offset_ms) // day_ms).label("nr")
+        days = [0] * TREND_DAYS
+        rows = await db.execute(
+            query.add_columns(nr, func.count()).where(at_ms >= since_ms).group_by(nr)
+        )
+        for day, count in rows.all():
+            if 0 <= (i := int(day) - first_day) < TREND_DAYS:
+                days[i] = count
+        return days
+
+    all_messages = await by_day(
+        Message.created_at_ms, select().select_from(Message).where(Message.project_id == pid)
+    )
+    # As in the totals: only the few test chats are looked up, not the chat of every message.
+    test_messages = await by_day(
+        Message.created_at_ms,
+        select()
+        .select_from(Lead)
+        .join(
+            Message,
+            (Lead.project_id == Message.project_id) & (Lead.subscriber_id == Message.subscriber_id),
+        )
+        .where(Lead.project_id == pid, Lead.is_test.is_(True)),
+    )
+    sends = await by_day(
+        FlowSend.created_at_ms,
+        select()
+        .select_from(FlowSend)
+        .join(Flow, Flow.id == FlowSend.flow_id)
+        .where(Flow.project_id == pid, FlowSend.status == "sent"),
+    )
+    starts = [
+        datetime.fromtimestamp((since_ms + i * day_ms) / 1000, UTC) for i in range(TREND_DAYS + 1)
+    ]
+    new_leads = (
+        await db.execute(
+            select(
+                *(
+                    func.count().filter(Lead.created_at >= start, Lead.created_at < end)
+                    for start, end in zip(starts, starts[1:], strict=False)
+                )
+            ).where(
+                Lead.project_id == pid, Lead.is_test.is_(False), Lead.created_at >= starts[0]
+            )
+        )
+    ).one()
+    return {
+        "days": [
+            (date(1970, 1, 1) + timedelta(days=first_day + i)).isoformat()
+            for i in range(TREND_DAYS)
+        ],
+        "leads": list(new_leads),
+        "messages": [n - t for n, t in zip(all_messages, test_messages, strict=True)],
+        "flow_sends": sends,
+    }
+
+
 @router.get("/contacts")
 async def list_contacts(
     q: str = "",
@@ -436,6 +521,12 @@ async def _count_report(
             "bot": 0,
             "human": 0,
             "conversations": 0,
+            # Of the chats closed that day: how many got a reply, and how many only the bot answered.
+            "closed_answered": 0,
+            "bot_solved": 0,
+            # The team's first replies that day, and the usual wait for one.
+            "team_replied": 0,
+            "team_reply_ms": None,
         }
         cur_day += timedelta(days=1)
 
@@ -492,6 +583,11 @@ async def _count_report(
     agent_diffs: dict[str, list[int]] = {}
     agent_closed: dict[str, int] = {}
 
+    waits_by_day: dict[str, list[int]] = {}
+
+    def day_of(at_ms: int) -> str:
+        return day_key((at_ms + tz_offset_min * 60_000) // 86_400_000)
+
     sub_human_diff: dict[str, int] = {}
     sub_close_diff: dict[str, int] = {}
 
@@ -518,6 +614,7 @@ async def _count_report(
         if first_team is not None and wait is not None and first_team[0] >= since_ms:
             human_reply_diffs.append(wait)
             sub_human_diff[sub_id] = wait
+            waits_by_day.setdefault(day_of(first_team[0]), []).append(wait)
             agent_diffs.setdefault(first_team[1] or admin_uname, []).append(wait)
         if ld.conversation_status == "closed" and ld.closed_at and ld.closed_at >= since_ms:
             asked_at = rnd.asked_at
@@ -527,6 +624,13 @@ async def _count_report(
             if rnd.has_bot or first_team is not None:
                 closed_answered += 1
                 bot_solved += rnd.solved_by_bot
+                if (day := daily_map.get(day_of(ld.closed_at))) is not None:
+                    day["closed_answered"] += 1
+                    day["bot_solved"] += rnd.solved_by_bot
+    for key, waits in waits_by_day.items():
+        if (day := daily_map.get(key)) is not None:
+            day["team_replied"] = len(waits)
+            day["team_reply_ms"] = int(median(waits))
 
     closed_in_range = 0
     async for ld in in_turns(leads):

@@ -10,6 +10,11 @@ const lists = new Map<number, ThreadItem[]>();
 export const savedChatList = (projectId: number) => lists.get(projectId);
 export const saveChatList = (projectId: number, threads: ThreadItem[]) => void lists.set(projectId, threads);
 
+/** The unread numbers that go with it, so they are there at once too. */
+const unread = new Map<number, Record<string, number>>();
+export const savedUnread = (projectId: number) => unread.get(projectId);
+export const saveUnread = (projectId: number, counts: Record<string, number>) => void unread.set(projectId, counts);
+
 /** How many chats there really are, by status and channel: the list only has the newest. */
 export type ChatTotals = Record<string, Record<string, number>>;
 /** How far back the list goes ("Load older chats"), kept while the app is open. */
@@ -19,6 +24,12 @@ export interface ListDepth {
   totals: ChatTotals;
 }
 const depths = new Map<number, ListDepth>();
+/** The top of the list, shown while the whole one is on its way, with the real totals. */
+export interface TopOfList {
+  rows: ThreadItem[];
+  totals: string | null;
+}
+export const TOP_PATH = '/api/inbox/threads?first=100';
 export const FIRST_OPEN = 1000;
 export const FIRST_CLOSED = 200;
 export const OLDER_STEP = 1000;
@@ -36,5 +47,6 @@ export const chatListPath = (projectId: number) => {
 };
 export const forgetChatLists = () => {
   lists.clear();
+  unread.clear();
   depths.clear();
 };

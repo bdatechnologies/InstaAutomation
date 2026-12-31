@@ -10,12 +10,14 @@ import {
   UserCheck,
   Users,
   Workflow,
+  type LucideIcon,
 } from 'lucide-react';
 import { BoneRows } from './Skeleton';
-import { api } from '../api';
+import { api, TZ_OFFSET_MIN } from '../api';
 import { useLiveReload } from '../live';
 import { Rolling } from '../reportMotion';
 import { isComingBack, preloadChat } from '../zoomTransition';
+import { CardTrend, weekChange } from './CardTrend';
 import { ChannelDot, channelId } from './ChannelDot';
 import { avatarTint, type InboxFilter } from './LiveInbox';
 import { plainPreview } from './FormattedText';
@@ -26,6 +28,14 @@ interface DashboardSummary {
   messages: number;
   flow_sends: number;
   ctr_percent: number;
+}
+
+/** New ones on each of the last days, today last. */
+interface Trend {
+  days: string[];
+  leads: number[];
+  messages: number[];
+  flow_sends: number[];
 }
 
 interface OverviewThread {
@@ -82,6 +92,10 @@ function formatShortTime(ms: number | null | undefined): string {
 /** Remembered across opening a chat so coming back renders the rows at once for the zoom-back animation. */
 let left: { projectId: number; inbox: InboxOverview | null; desk: TicketOverview | null } | null = null;
 
+/** The lines as last loaded: opening the Dashboard again within a minute doesn't count them again. */
+let lines: { projectId: number; trend: Trend; at: number } | null = null;
+const LINES_KEEP_MS = 60_000;
+
 const load = async <T,>(path: string): Promise<T> => {
   const res = await api(path);
   if (!res.ok) throw new Error(path);
@@ -89,6 +103,7 @@ const load = async <T,>(path: string): Promise<T> => {
 };
 /** Tickets shown on the Dashboard. */
 const LISTED = 5;
+const loadTrend = () => load<Trend>(`/api/analytics/trend?tz_offset_min=${TZ_OFFSET_MIN}`);
 const loadInbox = () => load<InboxOverview>('/api/inbox/overview');
 const loadTickets = async (): Promise<TicketOverview> => {
   const [tickets, open] = await Promise.all([
@@ -97,6 +112,68 @@ const loadTickets = async (): Promise<TicketOverview> => {
   ]);
   return { tickets, open: open.all ?? null, overdue: open.overdue ?? null };
 };
+
+interface KpiCardProps {
+  label: string;
+  value: number | undefined;
+  percent?: boolean;
+  icon: LucideIcon;
+  tint: string;
+  /** The small line under the number, and what one day of it is called. */
+  line?: { counts: number[] | undefined; color: string; name: string };
+  days: string[] | undefined;
+  instant: boolean;
+  still: boolean;
+}
+
+/** One number at the top, with its last two weeks beside it. Pointing at the line shows that day's number instead. */
+function KpiCard({ label, value, percent, icon: Icon, tint, line, days, instant, still }: KpiCardProps) {
+  const [day, setDay] = useState<{ label: string; count: number } | null>(null);
+  const change = weekChange(line?.counts);
+  return (
+    <div className="min-w-0 bg-white/[0.04] border border-white/[0.03] rounded-[22px] px-4 py-3.5 md:p-5 flex items-center md:items-start justify-between gap-3 lg:gap-4">
+      <div className="min-w-0 flex-1">
+        <div className="text-xs text-zinc-400 whitespace-nowrap">
+          {day && line ? (
+            `${line.name} · ${day.label}`
+          ) : (
+            <>
+              {label}
+              {change && (
+                <span title={change.title} className={`ml-1.5 text-[11px] tabular-nums ${change.up ? 'text-emerald-400' : 'text-zinc-500'}`}>
+                  {change.text}
+                </span>
+              )}
+            </>
+          )}
+        </div>
+        <div className="flex items-end gap-3 lg:gap-4 mt-1.5 md:mt-2.5">
+          <div className="relative shrink-0 text-[22px] md:text-3xl font-semibold tracking-[-0.035em] tabular-nums leading-none text-white">
+            {/* The total stays where it is underneath, so it doesn't count up again. */}
+            <span className={day ? 'invisible' : ''}>
+              {value === undefined ? (
+                '—'
+              ) : (
+                <Rolling
+                  value={value}
+                  instant={instant}
+                  format={(v, to) =>
+                    percent ? `${v === to ? to : v.toFixed(Number.isInteger(to) ? 0 : 1)}%` : Math.round(v).toLocaleString()
+                  }
+                />
+              )}
+            </span>
+            {day && <span className="absolute left-0 top-0">{day.count.toLocaleString()}</span>}
+          </div>
+          {line && <CardTrend {...line} days={days} still={still} picked={day !== null} onPick={setDay} />}
+        </div>
+      </div>
+      <span className={`max-md:hidden w-10 h-10 rounded-[12px] flex items-center justify-center shrink-0 shadow-[0_2px_8px_rgba(0,0,0,0.3),inset_0_1px_0_rgba(255,255,255,0.12)] ${tint}`}>
+        <Icon className="w-4 h-4" />
+      </span>
+    </div>
+  );
+}
 
 export function OverviewDashboard({
   projectId,
@@ -108,6 +185,8 @@ export function OverviewDashboard({
   const [was] = useState(() => (isComingBack() && left?.projectId === projectId ? left : null));
   const [inbox, setInbox] = useState<InboxOverview | null>(was?.inbox ?? null);
   const [desk, setDesk] = useState<TicketOverview | null>(was?.desk ?? null);
+  const [hadLines] = useState(() => (lines?.projectId === projectId ? lines.trend : null));
+  const [trend, setTrend] = useState<Trend | null>(hadLines);
   const [inboxError, setInboxError] = useState(false);
   const [deskError, setDeskError] = useState(false);
   const remember = () => {
@@ -133,12 +212,39 @@ export function OverviewDashboard({
   }, []);
   useLiveReload(refresh);
 
+  // The small lines on the cards are asked for last, so nothing else on the page is slower for
+  // them. If they can't be loaded the cards simply stay without.
+  const trendAsked = useRef(0);
+  const refreshTrend = useCallback(() => {
+    const mine = ++trendAsked.current;
+    void loadTrend()
+      .then((got) => {
+        if (trendAsked.current !== mine) return;
+        lines = { projectId, trend: got, at: Date.now() };
+        setTrend(got);
+      })
+      .catch(() => undefined);
+  }, [projectId]);
+  const restIsHere = summary !== null && (inbox !== null || inboxError) && (desk !== null || deskError);
+  useEffect(() => {
+    if (!restIsHere) return;
+    const fresh = lines?.projectId === projectId && Date.now() - lines.at < LINES_KEEP_MS;
+    if (fresh && lines) setTrend(lines.trend);
+    const timer = fresh ? 0 : window.setTimeout(refreshTrend, 200);
+    return () => {
+      window.clearTimeout(timer);
+      trendAsked.current += 1;
+    };
+  }, [projectId, restIsHere, refreshTrend]);
+  useLiveReload(refreshTrend, { gap: LINES_KEEP_MS, on: restIsHere });
+
   const shownProject = useRef(projectId);
   useEffect(() => {
     if (shownProject.current !== projectId) {
       shownProject.current = projectId;
       setInbox(null);
       setDesk(null);
+      setTrend(null);
     }
     setInboxError(false);
     setDeskError(false);
@@ -167,22 +273,25 @@ export function OverviewDashboard({
   const recentThreads = inbox?.threads ?? [];
   const recentTickets = tickets.slice(0, LISTED);
 
-  const kpis = [
+  const kpis: Pick<KpiCardProps, 'label' | 'value' | 'percent' | 'icon' | 'tint' | 'line'>[] = [
     {
       label: 'Total contacts',
       value: summary?.leads,
+      line: { counts: trend?.leads, color: 'var(--color-sky-400)', name: 'New contacts' },
       icon: Users,
       tint: 'bg-sky-500/15 text-sky-300',
     },
     {
       label: 'Messages',
       value: summary?.messages,
+      line: { counts: trend?.messages, color: 'var(--color-emerald-400)', name: 'Messages' },
       icon: MessageSquare,
       tint: 'bg-emerald-500/15 text-emerald-300',
     },
     {
       label: 'Flow sends',
       value: summary?.flow_sends,
+      line: { counts: trend?.flow_sends, color: 'var(--color-violet-400)', name: 'Flow sends' },
       icon: Workflow,
       tint: 'bg-violet-500/15 text-violet-300',
     },
@@ -209,35 +318,9 @@ export function OverviewDashboard({
 
       {/* Top KPI Row */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 md:gap-3">
-        {kpis.map((stat) => {
-          const Icon = stat.icon;
-          return (
-            <div
-              key={stat.label}
-              className="bg-white/[0.04] border border-white/[0.03] rounded-[22px] px-4 py-3.5 md:p-5 flex items-center md:items-start justify-between gap-3"
-            >
-              <div className="min-w-0">
-                <div className="text-xs text-zinc-400 whitespace-nowrap">{stat.label}</div>
-                <div className="text-[22px] md:text-3xl font-semibold tracking-[-0.035em] tabular-nums leading-none text-white mt-1.5 md:mt-2.5">
-                  {stat.value === undefined ? (
-                    '—'
-                  ) : (
-                    <Rolling
-                      value={stat.value}
-                      instant={Boolean(was)}
-                      format={(v, to) =>
-                        stat.percent ? `${v === to ? to : v.toFixed(Number.isInteger(to) ? 0 : 1)}%` : Math.round(v).toLocaleString()
-                      }
-                    />
-                  )}
-                </div>
-              </div>
-              <span className={`max-md:hidden w-10 h-10 rounded-[12px] flex items-center justify-center shrink-0 shadow-[0_2px_8px_rgba(0,0,0,0.3),inset_0_1px_0_rgba(255,255,255,0.12)] ${stat.tint}`}>
-                <Icon className="w-4 h-4" />
-              </span>
-            </div>
-          );
-        })}
+        {kpis.map((stat) => (
+          <KpiCard key={stat.label} {...stat} days={trend?.days} instant={Boolean(was)} still={Boolean(hadLines)} />
+        ))}
       </div>
 
       {/* #1: Needs Attention Now */}

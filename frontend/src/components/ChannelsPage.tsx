@@ -13,17 +13,18 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { WhatsAppWebCard } from './WhatsAppWebCard';
 // Telegram switched off for now: import { TelegramCard } from './TelegramCard';
 import { EmailSettingsCard } from './EmailSettingsCard';
+import { CHANNEL_COLORS } from './ChannelDot';
+import { ChannelLines } from './ChannelLines';
 import { api, jsonBody, type ProjectDetail } from '../api';
 import { InfoTip } from './SettingsUi';
 import { SettingsTabs, type SettingsSection } from './ProjectSettings';
 import {
-  CHANNEL_COLORS,
   CHANNEL_NAMES,
   ChannelActivity,
-  LiveGraph,
   Segmented,
   StatusPill,
   TileHeader,
+  channelLine,
   pillBtn,
   pillBtnBlue,
   tile,
@@ -193,32 +194,26 @@ export function ChannelsPage({
   };
   const connectedCount = Object.values(live).filter(Boolean).length;
 
-  // The big graph: every channel added up, or just the one picked in the legend.
+  // The numbers over the big graph: every channel added up, or just the one picked in the legend.
   const hero = useMemo(() => {
     if (!stats) return null;
-    const keys = (focus === 'all' ? (Object.keys(stats.channels) as ChannelKey[]) : [focus]).filter(
-      (k) => stats.channels[k],
-    );
-    const n = stats.starts.length;
-    const received = Array.from({ length: n }, (_, i) => keys.reduce((a, k) => a + stats.channels[k].received[i], 0));
-    const replied = Array.from({ length: n }, (_, i) => keys.reduce((a, k) => a + stats.channels[k].replied[i], 0));
-    const totalReceived = received.reduce((a, b) => a + b, 0);
-    const totalReplied = replied.reduce((a, b) => a + b, 0);
-    const chats = keys.reduce((a, k) => a + stats.channels[k].chats, 0);
-    const answered = keys.reduce((a, k) => a + stats.channels[k].chats_answered, 0);
-    return {
-      received,
-      replied,
-      values: received.map((v, i) => v + replied[i]),
-      totalReceived,
-      totalReplied,
-      chats,
-      answered,
-      total: totalReceived + totalReplied,
-    };
+    const picked = focus === 'all' ? Object.values(stats.channels) : [stats.channels[focus]];
+    const sum = (of: 'total_received' | 'total_replied' | 'chats' | 'chats_answered') =>
+      picked.reduce((a, c) => a + c[of], 0);
+    const totalReceived = sum('total_received');
+    const totalReplied = sum('total_replied');
+    return { totalReceived, totalReplied, chats: sum('chats'), answered: sum('chats_answered'), total: totalReceived + totalReplied };
   }, [stats, focus]);
-
-  const heroColor = focus === 'all' ? '#0a84ff' : CHANNEL_COLORS[focus];
+  // A line for each channel that has messages, and for the picked one even without.
+  const lines = useMemo(() => {
+    if (!stats) return [];
+    const busy = (Object.keys(stats.channels) as ChannelKey[]).filter(
+      (k) => k === focus || stats.channels[k].total_received + stats.channels[k].total_replied > 0,
+    );
+    if (busy.length) return busy.map((k) => channelLine(k, stats));
+    const none = stats.starts.map(() => 0);
+    return [{ key: 'none', name: 'Messages', color: '#8e8e93', received: none, replied: none }];
+  }, [stats, focus]);
 
   const manage = (
     <button type="button" onClick={() => onSectionChange('general')} className={pillBtn}>
@@ -286,20 +281,20 @@ export function ChannelsPage({
                 className="text-[34px] font-bold tracking-[-0.035em] text-white tabular-nums leading-none apple-number-in"
                 data-testid="channels-activity-total"
               >
-                {hero ? hero.total : '–'}
+                {hero ? hero.total.toLocaleString() : '–'}
               </span>
               <span className="text-[13px] text-zinc-400">messages {stats ? sinceLabel(stats) : ''}</span>
             </div>
             {hero && (
               <div className="mt-1.5 text-[12px] text-zinc-500">
-                <span className="text-zinc-300 font-medium tabular-nums">{hero.totalReceived}</span> received ·{' '}
-                <span className="text-zinc-300 font-medium tabular-nums">{hero.totalReplied}</span> replied
+                <span className="text-zinc-300 font-medium tabular-nums">{hero.totalReceived.toLocaleString()}</span> received ·{' '}
+                <span className="text-zinc-300 font-medium tabular-nums">{hero.totalReplied.toLocaleString()}</span> replied
                 {hero.chats > 0 && (
                   <>
                     {' '}
                     ·{' '}
                     <span className="text-zinc-300 font-medium tabular-nums" data-testid="chats-answered">
-                      {hero.answered} of {hero.chats}
+                      {hero.answered.toLocaleString()} of {hero.chats.toLocaleString()}
                     </span>{' '}
                     {hero.chats === 1 ? 'chat' : 'chats'} answered
                   </>
@@ -313,24 +308,23 @@ export function ChannelsPage({
         </div>
 
         {hero && stats ? (
-          <LiveGraph
-            values={hero.values}
+          <ChannelLines
+            lines={lines}
+            focus={focus === 'all' ? null : focus}
             starts={stats.starts}
             range={range}
-            color={heroColor}
-            height={150}
+            height={180}
             pulse={pulse}
             testId="channels-activity-graph"
-            detail={(i) => `${hero.received[i]} received · ${hero.replied[i]} replied`}
           />
         ) : (
-          <div className="h-[172px] rounded-2xl bg-white/[0.03] animate-pulse" />
+          <div className="h-[203px] rounded-2xl bg-white/[0.03] animate-pulse" />
         )}
 
         <div className="flex flex-wrap gap-2 max-md:gap-1.5">
           <LegendChip
             active={focus === 'all'}
-            color="#0a84ff"
+            color={`conic-gradient(${CHANNEL_COLORS.whatsapp} 0 25%, ${CHANNEL_COLORS.web} 0 50%, ${CHANNEL_COLORS.email} 0 75%, ${CHANNEL_COLORS.instagram} 0)`}
             label={<span>All<span className="max-md:hidden"> channels</span></span>}
             count={stats ? Object.values(stats.channels).reduce((a, c) => a + c.total_received + c.total_replied, 0) : null}
             onClick={() => setFocus('all')}
@@ -552,7 +546,7 @@ function LegendChip({
     >
       <span className="w-2 h-2 rounded-full" style={{ background: color }} />
       {label}
-      {count !== null && <span className="tabular-nums text-zinc-500">{count}</span>}
+      {count !== null && <span className="tabular-nums text-zinc-500">{count.toLocaleString()}</span>}
     </button>
   );
 }

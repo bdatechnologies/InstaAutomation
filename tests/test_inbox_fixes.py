@@ -126,6 +126,47 @@ async def test_older_chats_load_on_request_and_urgent_ones_always(
     assert too_many.status_code == 422
 
 
+async def test_the_top_of_the_list_comes_on_its_own(
+    api_client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The Inbox shows these first: the starred chats, the newest, and the ones just answered."""
+    project, _ = await _setup(api_client, db_session)
+
+    async def top(**params: Any) -> list[str]:
+        res = await api_client.get("/api/inbox/threads", params=params)
+        assert res.status_code == 200
+        assert "X-Chat-Totals" in res.headers
+        return [t["subscriber_id"] for t in res.json()]
+
+    assert await top(first=3) == []
+    for i in range(12):
+        _chat(db_session, project, f"web:{i}", 100 + i)
+    _chat(db_session, project, "web:closed", 900, status="closed")
+    other = Project(name="Other")
+    db_session.add(other)
+    await db_session.flush()
+    _chat(db_session, other, "web:theirs", 950)
+    await db_session.commit()
+    for sid, key, value in (
+        ("web:0", "metadata_json", {"priority": True}),
+        ("web:11", "conversation_status", "snoozed"),
+        ("web:10", "status", "blocked"),
+    ):
+        lead = await db_session.get(Lead, (project.id, sid))
+        assert lead is not None
+        setattr(lead, key, value)
+    await db_session.commit()
+    got = await top(first=3)
+    assert len(got) == len(set(got))
+    assert {"web:9", "web:8", "web:7", "web:0"} <= set(got)
+    assert not {"web:11", "web:10", "web:closed", "web:theirs"} & set(got)
+    whole = [s for s in await top() if s in got]
+    assert whole == got  # in the same order as in the whole list
+    assert await top(first=3, ids=["web:4"]) == ["web:4"]
+    too_many = await api_client.get("/api/inbox/threads", params={"first": 5000})
+    assert too_many.status_code == 422
+
+
 async def test_only_the_changed_chats_can_be_asked_for(
     api_client: AsyncClient, db_session: AsyncSession
 ) -> None:

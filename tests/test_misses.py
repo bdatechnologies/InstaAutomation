@@ -173,3 +173,33 @@ async def test_suggest_endpoint_runs_on_worker(
 
     assert resp.json()["answer"] == "A"
     pool.enqueue_job.assert_awaited_with("suggest_answer_job", project.id, "what is locked pdf")
+
+
+async def test_every_unanswered_question_is_counted_and_found(
+    admin: AsyncClient, db_session: AsyncSession, project: Project
+) -> None:
+    """Only the newest 1,000 rows used to be read, so older questions and repeats went missing."""
+    now = 10_000_000
+    for i in range(3):  # the oldest, and the most asked
+        db_session.add(await new_miss(db_session, project.id, "is parking free", 0.5, "web", i))
+    db_session.add(await new_miss(db_session, project.id, "Is parking free?", 0.5, "email", 9))
+    db_session.add_all(
+        BotMiss(
+            project_id=project.id, question=f"zebra{i}", question_key=f"zebra{i}",
+            best_score=0.5, channel="web", created_at_ms=now + i,
+        )
+        for i in range(1200)
+    )
+    await db_session.commit()
+
+    r = await admin.get("/api/knowledge/misses/groups")
+    assert (r.headers["X-Total-Count"], r.headers["X-Found-Count"]) == ("1201", "1201")
+    assert len(r.json()) == 100
+    top = r.json()[0]
+    assert (top["count"], set(top["channels"]), top["last_at_ms"]) == (4, {"web", "email"}, 9)
+
+    r = await admin.get("/api/knowledge/misses/groups", params={"q": " PARKING "})
+    assert [g["count"] for g in r.json()] == [4]
+    assert (r.headers["X-Total-Count"], r.headers["X-Found-Count"]) == ("1201", "1")
+
+    assert len((await admin.get("/api/knowledge/misses/groups?limit=5000")).json()) == 1201

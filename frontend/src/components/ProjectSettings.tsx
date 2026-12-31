@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -51,7 +51,6 @@ import { InboxTeamsCard } from './InboxTeams';
 import { FONT_IDS, FontPicker } from './FontPicker';
 import { SavedRepliesCard } from './SavedRepliesCard';
 import { WorkingHoursCard } from './WorkingHoursCard';
-import RotatingText from './RotatingText';
 import OverlayScrollbar from './OverlayScrollbar';
 import { SideList, type SideRow } from './SideList';
 import { SWIPE_ROW, useShowActive } from './swipeRow';
@@ -81,6 +80,18 @@ import {
 import { CHAT_THEMES, useLightMode } from './chatThemes';
 import WidgetWallpaperPicker from './WidgetWallpaperPicker';
 import { imageTooBig } from '../smallPhoto';
+
+// Its animation library is large and only a new key or secret needs it. Until it is here, or if it
+// can't come, the plain text shows.
+const plainText = ({ texts }: { texts: string[] }) => <>{texts[0]}</>;
+const RotatingText = lazy(() => import('./RotatingText').catch(() => ({ default: plainText as unknown as typeof import('./RotatingText').default })));
+function RollingText(props: ComponentProps<typeof RotatingText>) {
+  return (
+    <Suspense fallback={props.texts[0]}>
+      <RotatingText {...props} />
+    </Suspense>
+  );
+}
 
 const inputCls =
   'w-full min-h-[44px] md:min-h-0 bg-black/20 border border-white/[0.08] rounded-xl px-3 py-2 text-base md:text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-white/[0.2] transition-colors';
@@ -3810,7 +3821,7 @@ function WebsiteChatSetup({
                     <code className="flex-1 min-w-0 bg-black/20 border border-white/[0.06] rounded-xl px-3 py-2 text-[11px] text-zinc-300 break-all">
                       INSTAFLOW_WIDGET_SECRET=
                       {showSecret ? (
-                        <RotatingText
+                        <RollingText
                           texts={[project.widget_secret]}
                           effect="slide"
                           direction="up"
@@ -3871,7 +3882,7 @@ function WebsiteChatSetup({
                         {isKeyLine ? (
                           <>
                             {'- Widget key: '}
-                            <RotatingText
+                            <RollingText
                               texts={[project.widget_key]}
                               effect="slide"
                               direction="up"
@@ -3976,7 +3987,7 @@ function WebsiteChatSetup({
                   <div className="flex items-center gap-2">
                     <code className="flex-1 min-w-0 bg-black/20 border border-white/[0.06] rounded-xl px-3 py-2 text-[11px] text-zinc-300 break-all">
                       {showSecret ? (
-                        <RotatingText
+                        <RollingText
                           texts={[project.widget_secret]}
                           effect="slide"
                           direction="up"
@@ -4038,7 +4049,7 @@ function WebsiteChatSetup({
                         {isKeyLine ? (
                           <>
                             {line.slice(0, keyIdx)}
-                            <RotatingText
+                            <RollingText
                               texts={[project.widget_key]}
                               effect="slide"
                               direction="up"

@@ -59,6 +59,7 @@ import { HelpInsights } from './HelpInsights';
 import { PageTour, TourButton, useTour, type TourStep } from './PageTour';
 import { PickCard } from './PickCard';
 import { PickMark } from './PickMark';
+import { HoverTips } from './HoverTips';
 import { SearchHints } from './SearchHints';
 
 const SEARCH_HINTS = ['Article titles', 'Descriptions'];
@@ -95,6 +96,10 @@ interface Overview {
 
 type Filter = 'all' | 'none' | number;
 
+/** The small icons at the end of a collection or section; no taller than its words. */
+const rowIcon =
+  'w-6 h-6 -my-1 inline-flex items-center justify-center rounded-full text-zinc-400 hover:bg-white/[0.13] active:bg-white/[0.18] transition-colors duration-150';
+
 function ago(ms: number): string {
   const d = Date.now() - ms;
   if (d < 60_000) return 'just now';
@@ -119,6 +124,7 @@ function CollectionDialog({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { phone, open, close } = useSlideAway(onClose);
+  const iconsRef = useRef<HTMLDivElement>(null);
 
   const save = async () => {
     if (!title.trim() || saving) return;
@@ -167,12 +173,13 @@ function CollectionDialog({
         </div>
         <div className="space-y-1.5">
           <label className="text-xs text-zinc-400">Icon</label>
-          <div className="grid grid-cols-7 md:grid-cols-10 gap-1">
+          <div ref={iconsRef} className="grid grid-cols-7 md:grid-cols-10 gap-1">
             {Object.entries(COLLECTION_ICONS).map(([key, Icon]) => (
               <button
                 key={key}
                 type="button"
-                title={key}
+                data-tip={key[0].toUpperCase() + key.slice(1)}
+                aria-label={key}
                 onClick={() => setIcon(key)}
                 className={`h-10 md:h-8 rounded-lg flex items-center justify-center ${
                   icon === key ? 'bg-white text-[#0a0a0a]' : 'text-zinc-400 hover:text-white hover:bg-white/[0.07]'
@@ -181,6 +188,7 @@ function CollectionDialog({
                 <Icon size={15} />
               </button>
             ))}
+            <HoverTips within={iconsRef} />
           </div>
         </div>
         {error && <p className="text-xs text-rose-300">{error}</p>}
@@ -287,6 +295,7 @@ export function HelpCenterPage({
   openArticleId?: number | null;
   onArticleOpened?: () => void;
 }) {
+  const pageRef = useRef<HTMLDivElement>(null);
   const [data, setData] = useState<Overview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useKeptState<Filter>('help.filter', 'all');
@@ -616,8 +625,8 @@ export function HelpCenterPage({
           </p>
         </div>
         <div className="hidden sm:flex items-center gap-5 text-xs text-zinc-400 shrink-0">
-          <span className="w-14 text-right" title="Views">{a.status === 'published' ? a.views.toLocaleString() : ''}</span>
-          <span className="w-12 text-right" title="Found it helpful">
+          <span className="w-14 text-right" data-tip="Views">{a.status === 'published' ? a.views.toLocaleString() : ''}</span>
+          <span className="w-12 text-right" data-tip="Found it helpful">
             {rated ? `${Math.round((a.helpful / rated) * 100)}%` : a.status === 'published' ? '—' : ''}
           </span>
         </div>
@@ -635,12 +644,12 @@ export function HelpCenterPage({
             {a.status === 'draft' ? 'Draft' : a.has_unpublished_changes ? 'Changes' : 'Published'}
           </span>
           {a.internal && (
-            <span title="Internal: only your team can see it" className="shrink-0 inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-violet-500/15 text-violet-300">
+            <span data-tip="Internal: only your team can see it" className="shrink-0 inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-violet-500/15 text-violet-300">
               <Lock size={10} /> Internal
             </span>
           )}
           {a.audience === 'signed_in' && (
-            <span title="Only customers signed in on your website can read it" className="shrink-0 inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300">
+            <span data-tip="Only customers signed in on your website can read it" className="shrink-0 inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300">
               <UserCheck size={10} /> Signed-in
             </span>
           )}
@@ -722,9 +731,9 @@ export function HelpCenterPage({
         )}
         {sec && !editing && (
           <div className="hidden md:group-hover:flex items-center">
-            <button type="button" title="New article in this section" onClick={() => void newArticle('', sec.id)} className="p-1 rounded-md text-zinc-400 hover:text-white hover:bg-white/[0.08]"><Plus size={12} /></button>
-            <button type="button" title="Rename" onClick={() => setSectionDraft({ id: sec.id, title: sec.title })} className="p-1 rounded-md text-zinc-400 hover:text-white hover:bg-white/[0.08]"><Pencil size={12} /></button>
-            <button type="button" title="Delete section" onClick={() => setDeleteSection(sec)} className="p-1 rounded-md text-zinc-400 hover:text-rose-300 hover:bg-white/[0.08]"><Trash2 size={12} /></button>
+            <button type="button" data-tip="New article in this section" aria-label="New article in this section" onClick={() => void newArticle('', sec.id)} className={`${rowIcon} hover:text-white`}><Plus size={12} /></button>
+            <button type="button" data-tip="Rename" aria-label="Rename" onClick={() => setSectionDraft({ id: sec.id, title: sec.title })} className={`${rowIcon} hover:text-white`}><Pencil size={12} /></button>
+            <button type="button" data-tip="Delete section" aria-label="Delete section" onClick={() => setDeleteSection(sec)} className={`${rowIcon} hover:text-rose-300`}><Trash2 size={12} /></button>
           </div>
         )}
       </div>
@@ -736,7 +745,8 @@ export function HelpCenterPage({
   );
 
   return (
-    <div className="space-y-4">
+    <div ref={pageRef} className="space-y-4">
+      <HoverTips within={pageRef} />
       <PageTour steps={HELP_CENTER_TOUR} open={tour.open} onClose={tour.close} />
       <div className="flex md:flex-wrap items-center gap-2 md:gap-3">
         <div className="flex-1 min-w-0 md:min-w-[200px] flex items-center gap-2">
@@ -948,7 +958,7 @@ export function HelpCenterPage({
             {navRow('all', filter === 'all', <><FileText size={15} /> <span className="flex-1 text-left">All articles</span><span className="max-md:mr-7 text-xs text-zinc-500">{data.articles.length}</span></>, () => setFilter('all'))}
             <div className="flex items-center justify-between px-3 pt-3 pb-1">
               <p className="text-[11px] font-medium uppercase tracking-wide text-zinc-500">Collections</p>
-              <button type="button" title="New collection" onClick={() => setCollectionDialog('new')} className="p-1 rounded-md text-zinc-400 hover:text-white hover:bg-white/[0.07]">
+              <button type="button" data-tip="New collection" aria-label="New collection" onClick={() => setCollectionDialog('new')} className={`${rowIcon} hover:text-white`}>
                 <Plus size={14} />
               </button>
             </div>
@@ -1001,8 +1011,8 @@ export function HelpCenterPage({
                     <MoreHorizontal size={16} />
                   </button>
                   <div className="absolute right-1.5 top-1/2 -translate-y-1/2 hidden md:group-hover:flex items-center">
-                    <button type="button" title="Edit" onClick={() => setCollectionDialog(c)} className="p-1 rounded-md text-zinc-400 hover:text-white hover:bg-white/[0.08]"><Pencil size={12} /></button>
-                    <button type="button" title="Delete" onClick={() => setDeleteCollection(c)} className="p-1 rounded-md text-zinc-400 hover:text-rose-300 hover:bg-white/[0.08]"><Trash2 size={12} /></button>
+                    <button type="button" data-tip="Edit" aria-label="Edit" onClick={() => setCollectionDialog(c)} className={`${rowIcon} hover:text-white`}><Pencil size={12} /></button>
+                    <button type="button" data-tip="Delete" aria-label="Delete" onClick={() => setDeleteCollection(c)} className={`${rowIcon} hover:text-rose-300`}><Trash2 size={12} /></button>
                   </div>
                 </div>
               );
@@ -1030,14 +1040,14 @@ export function HelpCenterPage({
                       if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur();
                       if (e.key === 'Escape') setSectionDraft(null);
                     }}
-                    className="max-md:order-3 w-52 bg-black/20 border border-white/[0.12] rounded-full px-3 py-1.5 text-sm text-white placeholder-zinc-500 focus:outline-none"
+                    className="max-md:order-3 w-52 h-9 max-md:h-[34px] bg-black/20 border border-white/[0.12] rounded-full px-3 text-sm text-white placeholder-zinc-500 focus:outline-none"
                   />
                 ) : (
                   <button
                     type="button"
                     onClick={() => setSectionDraft({ id: 'new', title: '' })}
-                    title="Group this collection's articles under headings"
-                    className="max-md:order-3 inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs text-zinc-300 bg-white/[0.06] hover:bg-white/[0.1]"
+                    data-tip="Group this collection's articles under headings"
+                    className="max-md:order-3 inline-flex items-center gap-1 px-3 h-9 max-md:h-[34px] rounded-full text-xs text-zinc-300 bg-white/[0.06] hover:bg-white/[0.1]"
                   >
                     <Plus size={12} /> Add section
                   </button>
@@ -1048,11 +1058,11 @@ export function HelpCenterPage({
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   aria-label="Search articles by title or description"
-                  className="w-48 max-md:w-full bg-black/20 border border-white/[0.08] rounded-full pl-8 pr-3 py-1.5 text-sm text-white focus:outline-none focus:border-white/[0.2]"
+                  className="w-48 max-md:w-full h-9 max-md:h-[34px] bg-black/20 border border-white/[0.08] rounded-full pl-8 pr-3 text-sm text-white focus:outline-none focus:border-white/[0.2]"
                 />
                 {!query && <SearchHints words={SEARCH_HINTS} className="left-[33px] text-sm" />}
               </div>
-              <div className="relative max-md:order-3 flex items-center rounded-full bg-black/20 p-0.5">
+              <div className="relative max-md:order-3 flex items-stretch h-9 max-md:h-[34px] rounded-full bg-black/20 p-0.5">
                 <SlidingPill activeKey={statusFilter} className="bg-white/[0.14] shadow-sm" />
                 {(['any', 'published', 'draft'] as const).map((s) => (
                   <button
@@ -1060,7 +1070,7 @@ export function HelpCenterPage({
                     type="button"
                     onClick={() => setStatusFilter(s)}
                     data-active={statusFilter === s}
-                    className={`relative z-10 px-3 py-1 rounded-full text-xs font-medium transition-colors duration-200 ${statusFilter === s ? 'text-white' : 'text-zinc-400 hover:text-white'}`}
+                    className={`relative z-10 px-3 rounded-full text-xs font-medium transition-colors duration-200 ${statusFilter === s ? 'text-white' : 'text-zinc-400 hover:text-white'}`}
                   >
                     {s === 'any' ? 'All' : s === 'published' ? 'Published' : 'Drafts'}
                   </button>

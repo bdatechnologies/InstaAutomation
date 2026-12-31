@@ -1243,10 +1243,23 @@ aside .apple-press:active { transition-duration: 90ms, 0s, 0s, 0s; }
   :root[data-theme='light'] .settings-topic > :first-child { border-color: rgba(0, 0, 0, 0.06); }
 }
 
+/* A chart being read: the upright line, and the box with the numbers beside it. */
+.chart-cross { background: linear-gradient(transparent, rgba(255, 255, 255, 0.45) 18%, rgba(255, 255, 255, 0.45) 82%, transparent); }
+.chart-tip {
+  background: #262629;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  transition: transform 260ms var(--glide);
+}
+.chart-roll { transition: transform 320ms var(--glide), width 200ms var(--glide); }
+:root[data-theme='light'] .chart-cross { background: linear-gradient(transparent, rgba(0, 0, 0, 0.3) 18%, rgba(0, 0, 0, 0.3) 82%, transparent); }
+:root[data-theme='light'] .chart-tip { background: #fff; border-color: rgba(0, 0, 0, 0.08); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12); }
+
 /* Channels page live graphs: the line glides to new values; the "now" dot pulses. */
 .live-graph-path {
   transition: d 460ms var(--fold);
 }
+.live-graph-path.chart-fill { transition: d 460ms var(--fold), opacity 300ms ease; }
 .live-dot {
   pointer-events: none;
   box-shadow: 0 0 0 0 currentColor;
@@ -1258,7 +1271,7 @@ aside .apple-press:active { transition-duration: 90ms, 0s, 0s, 0s; }
   100% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 0%, transparent); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .live-graph-path { transition: none; }
+  .live-graph-path, .chart-tip, .chart-roll { transition: none; }
   .live-dot { animation: none; }
 }
 .apple-number-in {
@@ -1374,13 +1387,15 @@ aside .apple-press:active { transition-duration: 90ms, 0s, 0s, 0s; }
   overflow-clip-margin: 400px; /* rows slide in from the block above */
 }
 /* Back from a chat the list is new, and not yet drawn rows can't be zoomed to. */
-.list-block:has(.zoom-row),
-.list-block:has(.zoom-row) .contact-row { content-visibility: visible; }
+.list-block:is(:has(.zoom-row), [data-landed]),
+.list-block:is(:has(.zoom-row), [data-landed]) .contact-row { content-visibility: visible; }
 .inbox-list { --row: 62px; }
 .ticket-list { --row: 64px; }
 .contact-list { --row: 61px; }
 .article-list { --row: 63px; }
 .qa-list { --row: 82px; }
+.doc-list { --row: 61px; }
+.unanswered-list { --row: 62px; }
 .flow-list { --row: 63px; }
 /* About six questions, with the next one peeking out; taller while one is being answered. */
 .unanswered-list { max-height: 384px; transition: max-height 380ms var(--fold); }
@@ -1563,6 +1578,11 @@ button:active > .pick-slot > .pick-mark {
 @media (prefers-reduced-motion: reduce) {
   .details-card { transition: none; }
 }
+/* The Inbox opened with a chat in it, as after a refresh: list, chat and Details show together. */
+html[data-at-once] :is(.chat-late, .details-card, .details-card > *, .apple-backdrop:has(> .details-card)) {
+  transition: none !important;
+  animation: none !important;
+}
 
 /* Loading shapes (Skeleton.tsx): only for a slow connection. Nobody else should ever see them,
    so they stay out of sight for the first 800ms. */
@@ -1577,6 +1597,11 @@ button:active > .pick-slot > .pick-mark {
 .bones { animation: bones-in 260ms ease 800ms both, bones-breathe 900ms ease-in-out 1060ms infinite alternate; }
 @keyframes bones-in { from { opacity: 0; } }
 @keyframes bones-breathe { to { opacity: 0.5; } }
+/* A page opened from the menu: a short, still fade. Sliding a whole page up looked restless. */
+.page-enter { transition: opacity 160ms ease-out; }
+@starting-style {
+  .page-enter { opacity: 0.2; }
+}
 /* What they stood in for fades in over them. */
 .arrive { transition: opacity 200ms ease; }
 @starting-style {
@@ -1584,15 +1609,14 @@ button:active > .pick-slot > .pick-mark {
 }
 @media (prefers-reduced-motion: reduce) {
   .bones { animation: bones-in 1ms 800ms both; }
-  .arrive { transition: none; }
+  .arrive, .page-enter { transition: none; }
 }
 
 /* Zoom: a contact's or ticket's row grows into the chat, and back (see zoomTransition.ts). */
 html {
-  /* The zoom's own (response 0.25, damping 0.78): there in 150ms, then 2% past it and softly back.
-     It needs the whole 340ms to settle. */
-  --zoom-spring: linear(0, 0.017, 0.0615, 0.1248, 0.1999, 0.2814, 0.3648, 0.4471, 0.5258, 0.5993, 0.6666, 0.7271, 0.7807, 0.8273, 0.8674, 0.9013, 0.9295, 0.9527, 0.9713, 0.986, 0.9973, 1.0057, 1.0118, 1.0159, 1.0184, 1.0196, 1.0199, 1.0195, 1.0185, 1.0172, 1.0157, 1.0141, 1.0124, 1.0108, 1.0092, 1.0078, 1.0065, 1.0053, 1.0042, 1.0033, 1.0025, 1.0019, 1.0013, 1.0009, 1);
-  --zoom-time: 340ms;
+  /* Quick off the mark, then a soft stop exactly in place: nothing goes past it and comes back. */
+  --zoom-glide: cubic-bezier(0.22, 0.9, 0.3, 1);
+  --zoom-time: 240ms;
   --zoom-row: #1d1d1f; /* a row as it looks on its list */
   --zoom-chat: #0f1012;
   --zoom-shadow: 0 24px 70px rgb(0 0 0 / 0.5);
@@ -1616,7 +1640,7 @@ html[data-zoom] [data-vt='list'] { view-transition-name: zoom-list; }
 html[data-zoom] :is([data-vt='chat'], .zoom-row) { view-transition-name: zoom-chat; }
 html[data-zoom-parts~='face'] :is([data-vt='chat'], .zoom-row) [data-vt='face'] { view-transition-name: zoom-face; }
 html[data-zoom-parts~='name'] :is([data-vt='chat'], .zoom-row) [data-vt='name'] { view-transition-name: zoom-name; }
-html[data-zoom] :is(.apple-enter, .arrive) { transition: none; }
+html[data-zoom] :is(.apple-enter, .page-enter, .arrive) { transition: none; }
 html[data-zoom] .overlay-bar { visibility: hidden; }
 /* Its glass would blur the page behind before the card itself is visible. */
 html[data-zoom] [data-vt='details'] { backdrop-filter: none; }
@@ -1627,7 +1651,7 @@ html[data-zoom] [data-vt='chat'][data-loaded] { border-color: transparent !impor
 ::view-transition { pointer-events: none; }
 html[data-zoom]::view-transition-group(*) {
   animation-duration: var(--zoom-time);
-  animation-timing-function: var(--zoom-spring);
+  animation-timing-function: var(--zoom-glide);
 }
 html[data-zoom]::view-transition-old(root) { display: none; }
 html[data-zoom]::view-transition-new(root) { animation: none; }
@@ -1662,16 +1686,16 @@ html[data-zoom]::view-transition-new(zoom-name) {
   animation-duration: 95ms;
 }
 
-/* What's behind steps back, and the Inbox's columns glide in from the side once it's gone. */
-html[data-zoom]::view-transition-old(zoom-page) { animation: zoom-away 90ms ease-out both; }
+/* What's behind stays still and only fades, and the Inbox's columns glide in from the side once it's gone. */
+html[data-zoom]::view-transition-old(zoom-page) { animation: zoom-fade-out 90ms ease-out both; }
 html[data-zoom]::view-transition-new(zoom-page) {
-  animation: zoom-return var(--zoom-time) var(--zoom-spring) both, zoom-fade-in 120ms ease 20ms both;
+  animation: zoom-fade-in 120ms ease 20ms both;
 }
 html[data-zoom]::view-transition-new(zoom-side),
 html[data-zoom]::view-transition-new(zoom-folders),
 html[data-zoom]::view-transition-new(zoom-list),
 html[data-zoom]::view-transition-new(zoom-details) {
-  animation: zoom-slide var(--zoom-time) var(--zoom-spring) both, zoom-fade-in 115ms ease 30ms both;
+  animation: zoom-slide var(--zoom-time) var(--zoom-glide) both, zoom-fade-in 115ms ease 30ms both;
 }
 html[data-zoom]::view-transition-old(zoom-side),
 html[data-zoom]::view-transition-old(zoom-folders),
@@ -1686,21 +1710,20 @@ html[data-zoom-lost]::view-transition-group(zoom-name) { animation: zoom-away 13
 
 @keyframes zoom-card {
   0% { background: var(--zoom-row); border-radius: 0; }
-  15% { background: var(--zoom-chat); }
-  26% { border-radius: 16px; box-shadow: var(--zoom-shadow); }
+  21% { background: var(--zoom-chat); }
+  37% { border-radius: 16px; box-shadow: var(--zoom-shadow); }
   100% { background: var(--zoom-chat); border-radius: var(--zoom-corner, 12px); }
 }
 @keyframes zoom-card-back {
   0% { background: var(--zoom-chat); border-radius: var(--zoom-corner, 12px); }
-  14% { background: var(--zoom-chat); border-radius: 16px; box-shadow: var(--zoom-shadow); }
-  44% { background: var(--zoom-row); }
+  20% { background: var(--zoom-chat); border-radius: 16px; box-shadow: var(--zoom-shadow); }
+  63% { background: var(--zoom-row); }
   100% { background: var(--zoom-row); border-radius: 0; }
 }
 @keyframes zoom-fade-in { from { opacity: 0; } }
 /* A reply normally goes out at once, so its clock only shows when that takes unusually long. */
 .late-clock { animation: zoom-fade-in 200ms ease 3s both; }
 @keyframes zoom-fade-out { to { opacity: 0; } }
-@keyframes zoom-return { from { scale: 0.97; } }
 @keyframes zoom-away { to { opacity: 0; scale: 0.985; } }
 @keyframes zoom-slide { from { translate: var(--from, -40px) 0; } }
 @keyframes zoom-slide-out { to { opacity: 0; translate: var(--from, -40px) 0; } }
@@ -2296,6 +2319,12 @@ button.account-row:active { background-color: rgba(127, 127, 140, 0.16); }
 }
 .bar-picking [data-bar]:not([data-picked]) {
   opacity: 0.35;
+}
+
+/* Reports, the ring of channels: parts glide to new sizes, and step back while one is read. */
+.donut-part { transition: stroke-dasharray 400ms var(--glide), stroke-dashoffset 400ms var(--glide), opacity 160ms ease; }
+@media (prefers-reduced-motion: reduce) {
+  .donut-part { transition: none; }
 }
 
 /* Switches: the knob slides over with a little spring. */

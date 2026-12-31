@@ -51,7 +51,7 @@ function Row({
   tone?: string;
 }) {
   return (
-    <div className="flex items-baseline justify-between gap-3 py-2 border-t border-white/[0.05] first:border-t-0 first:pt-0" title={hint}>
+    <div className="flex items-baseline justify-between gap-3 py-2 border-t border-white/[0.05] first:border-t-0 first:pt-0" data-tip={hint}>
       <span className="text-xs text-zinc-400">{label}</span>
       <span className="flex items-baseline gap-2 shrink-0">
         {change}
@@ -236,7 +236,7 @@ export function TicketReportCard({ projectId }: { projectId: number }) {
                     key={c}
                     label={channelName(c)}
                     value={<Rolling value={report.by_channel[c] ?? 0} />}
-                    change={<ChannelLogo channel={c} className="self-center" />}
+                    change={<ChannelLogo channel={c} className="self-center" tip />}
                   />
                 ))}
               </div>

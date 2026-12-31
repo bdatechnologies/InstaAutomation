@@ -18,6 +18,8 @@ import {
 import { useAi } from '../aiSwitches';
 import { tryApi as api, jsonBody, problemText as errorText } from '../api';
 import { FormattedText } from './FormattedText';
+import { HoverTips } from './HoverTips';
+import OverlayScrollbar from './OverlayScrollbar';
 import { InfoTip, Switch } from './SettingsUi';
 
 /* Bot rules ("guidance"): plain-English instructions for how the bot behaves, and
@@ -63,7 +65,8 @@ const primaryBtn =
   'inline-flex items-center justify-center gap-2 min-h-[44px] md:min-h-0 bg-white hover:bg-zinc-200 text-[#0a0a0a] font-medium text-sm px-5 py-2 rounded-full disabled:opacity-50';
 const ghostBtn =
   'inline-flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-0 text-sm text-zinc-300 hover:text-white px-4 py-2 rounded-full border border-white/[0.1] hover:bg-white/[0.06] disabled:opacity-50';
-const iconBtn = 'p-2 rounded-full text-zinc-400 hover:text-white hover:bg-white/[0.07]';
+const iconBtn =
+  'p-2 rounded-full text-zinc-400 hover:text-white hover:bg-white/[0.13] active:bg-white/[0.18] transition-colors duration-150';
 
 const EXAMPLES = [
   'Ask for the order number before talking about refunds or returns.',
@@ -76,7 +79,7 @@ const MAX_RULE = 300;
 
 /* ------------------------------------------------------------------------------------------- */
 
-export function BotRulesCard() {
+export function BotRulesCard({ onReady }: { /** The rules are in, or won't come. */ onReady: () => void }) {
   const ai = useAi();
   const [rules, setRules] = useState<Rule[] | null>(null);
   const [maxRules, setMaxRules] = useState(30);
@@ -90,14 +93,17 @@ export function BotRulesCard() {
   const latest = useRef<Rule[] | null>(null);
   latest.current = rules;
   const switching = useRef(Promise.resolve());
+  const listRef = useRef<HTMLDivElement>(null);
 
   const load = useCallback(async () => {
     const res = await api('/api/knowledge/guidance');
-    if (!res.ok) return;
-    const data = await res.json();
-    setRules(data.rules);
-    setMaxRules(data.max_rules ?? 30);
-  }, []);
+    if (res.ok) {
+      const data = await res.json();
+      setRules(data.rules);
+      setMaxRules(data.max_rules ?? 30);
+    }
+    onReady();
+  }, [onReady]);
   useEffect(() => {
     void load();
   }, [load]);
@@ -145,6 +151,8 @@ export function BotRulesCard() {
     if (!saved) return;
     setDraft('');
     void check(saved[saved.length - 1]);
+    // It joins at the end: bring that into view.
+    window.setTimeout(() => listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: 'smooth' }), 50);
   };
 
   const saveEdit = async () => {
@@ -232,6 +240,7 @@ export function BotRulesCard() {
       ) : (
         <>
           {rules.length > 0 && (
+            <div ref={listRef} className="max-h-[420px] overflow-y-auto no-scrollbar relative -mr-3 pr-3">
             <ul className="space-y-2">
               {rules.map((r, i) => {
                 const c = checks[r.id];
@@ -293,6 +302,7 @@ export function BotRulesCard() {
                           <button
                             type="button"
                             className={iconBtn}
+                            data-tip="Edit rule"
                             aria-label="Edit rule"
                             onClick={() => {
                               setEditingId(r.id);
@@ -304,12 +314,13 @@ export function BotRulesCard() {
                           <button
                             type="button"
                             className={`${iconBtn} hover:text-rose-300`}
+                            data-tip="Delete rule"
                             aria-label="Delete rule"
                             onClick={() => void remove(r.id)}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
-                          <div className="ml-1">
+                          <div className="ml-1 flex" data-tip={r.enabled ? 'Turn off' : 'Turn on'}>
                             <Switch
                               checked={r.enabled}
                               onChange={(v) => toggle(r.id, v)}
@@ -337,6 +348,9 @@ export function BotRulesCard() {
                 );
               })}
             </ul>
+            <OverlayScrollbar keep="knowledge.rules" />
+            <HoverTips within={listRef} />
+            </div>
           )}
 
           {rules.length === 0 && (
@@ -559,7 +573,7 @@ export function BatchTestCard() {
     setAddingMisses(true);
     setError(null);
     setNote(null);
-    const res = await api('/api/knowledge/misses/groups');
+    const res = await api('/api/knowledge/misses/groups?limit=1000');
     setAddingMisses(false);
     if (!res.ok) {
       setError(await errorText(res));
@@ -703,12 +717,16 @@ export function BatchTestCard() {
                 )}
               </div>
 
-              <ul className="space-y-2">
-                {shown.map((r, i) => (
-                  <ResultRow key={`${r.question}-${i}`} result={r} />
-                ))}
-                {shown.length === 0 && <li className="text-xs text-zinc-500 py-2">Nothing here.</li>}
-              </ul>
+              {/* A filter starts at its own top. */}
+              <div key={filter} className="max-h-[420px] overflow-y-auto no-scrollbar relative -mr-3 pr-3">
+                <ul className="space-y-2">
+                  {shown.map((r, i) => (
+                    <ResultRow key={`${r.question}-${i}`} result={r} />
+                  ))}
+                  {shown.length === 0 && <li className="text-xs text-zinc-500 py-2">Nothing here.</li>}
+                </ul>
+                <OverlayScrollbar keep="knowledge.batch" />
+              </div>
               {run.state === 'done' && handoffCount > 0 && (
                 <p className="text-[11px] text-zinc-500 leading-relaxed">
                   “Not answered” means the bot would hand the chat to your team. Add the missing answers as Q&amp;A on

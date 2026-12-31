@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
 from sqlalchemy import delete, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.api.deps import get_project, require_ai
 from app.core.database import get_db
@@ -35,7 +36,7 @@ from app.services.bot.crawler import validate_public_url
 from app.services.bot.file_text import SUPPORTED_EXTENSIONS, unsupported_message
 from app.services.bot.health import bot_health
 from app.services.bot.ingest import MAX_ITEMS_PER_PROJECT, give_up_on_file
-from app.services.bot.misses import group_misses, question_key
+from app.services.bot.misses import all_miss_groups, question_key
 from app.services.bot.version import bump_knowledge_version, lock_knowledge
 
 logger = logging.getLogger(__name__)
@@ -132,14 +133,16 @@ DAY_MS = 86_400_000
 STATS_DAYS = 90  # ratings and "not used lately" look this far back
 
 
-def _qa_out(item: KnowledgeItem, stats: dict[str, int] | None = None) -> dict[str, Any]:
+def _qa_out(
+    item: KnowledgeItem, stats: dict[str, int] | None = None, indexed: bool | None = None
+) -> dict[str, Any]:
     out: dict[str, Any] = {
         "id": item.id,
         "question": item.question,
         "alt_questions": item.alt_questions,
         "answer": item.answer,
         "audience": item.audience or "everyone",
-        "indexed": item.embedding is not None,
+        "indexed": item.embedding is not None if indexed is None else indexed,
         "updated_at_ms": item.updated_at_ms,
     }
     if stats is not None:
@@ -264,14 +267,17 @@ async def _get_qa(db: AsyncSession, project: Project, item_id: int) -> Knowledge
 async def list_qa(
     db: AsyncSession = Depends(get_db), project: Project = Depends(get_project)
 ) -> list[dict[str, Any]]:
-    items = await db.scalars(
-        select(KnowledgeItem)
-        .where(KnowledgeItem.project_id == project.id, KnowledgeItem.kind == "qa")
-        .order_by(desc(KnowledgeItem.id))
-    )
-    found = list(items)
-    stats = await _qa_stats(db, project, found, int(time.time() * 1000))
-    return [_qa_out(i, stats[i.id]) for i in found]
+    # Only whether it has an embedding: those are several megabytes for a few thousand Q&As.
+    found = (
+        await db.execute(
+            select(KnowledgeItem, KnowledgeItem.embedding.is_not(None))
+            .where(KnowledgeItem.project_id == project.id, KnowledgeItem.kind == "qa")
+            .order_by(desc(KnowledgeItem.id))
+            .options(defer(KnowledgeItem.embedding))
+        )
+    ).all()
+    stats = await _qa_stats(db, project, [i for i, _ in found], int(time.time() * 1000))
+    return [_qa_out(i, stats[i.id], bool(indexed)) for i, indexed in found]
 
 
 @router.post("/qa", status_code=status.HTTP_201_CREATED)
@@ -456,6 +462,7 @@ async def list_docs(
             select(KnowledgeDoc)
             .where(KnowledgeDoc.project_id == project.id, KnowledgeDoc.id.not_in(_HELP_DOCS))
             .order_by(desc(KnowledgeDoc.id))
+            .options(defer(KnowledgeDoc.content))  # a file still being read, up to 10 MB
         )
     ).all()
     # A site's pages are listed inside the site, in the order they were found.
@@ -783,20 +790,22 @@ async def get_bot_health(
 
 @router.get("/misses/groups")
 async def list_miss_groups(
-    db: AsyncSession = Depends(get_db), project: Project = Depends(get_project)
+    response: Response,
+    limit: int = Query(100, ge=1, le=5000),
+    q: str = Query("", max_length=200),
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_project),
 ) -> list[dict[str, Any]]:
-    """Unanswered questions grouped by question, most-asked first; hides "not relevant" ones."""
-    misses = list(
-        (
-            await db.scalars(
-                select(BotMiss)
-                .where(BotMiss.project_id == project.id, BotMiss.ignored.is_(False))
-                .order_by(desc(BotMiss.id))
-                .limit(1000)
-            )
-        ).all()
-    )
-    return group_misses(misses)[:100]
+    """Unanswered questions grouped by question, most-asked first; hides "not relevant" ones.
+    The headers say how many there are in all, and how many the search found."""
+    groups = await all_miss_groups(db, project.id)
+    response.headers["X-Total-Count"] = str(len(groups))
+    if words := q.strip().lower():
+        groups = [
+            g for g in groups if any(words in p.lower() for p in (g["question"], *g["phrasings"]))
+        ]
+    response.headers["X-Found-Count"] = str(len(groups))
+    return groups[:limit]
 
 
 @router.post("/misses/groups/dismiss", status_code=status.HTTP_204_NO_CONTENT)

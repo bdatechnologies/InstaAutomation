@@ -64,6 +64,8 @@ export default function OverlayScrollbar({
     }
     const beside = document.createElement('div');
     beside.className = 'absolute pointer-events-none z-20';
+    // Measured from the corner, and not drawn until it has its place: it was seen jumping there.
+    beside.style.cssText = 'display:none;left:0;top:0';
     el.parentElement.insertBefore(beside, el);
     setHome(beside);
     return () => beside.remove();
@@ -83,6 +85,7 @@ export default function OverlayScrollbar({
     /** Lay the bar's own box over the scroll area. */
     const cover = () => {
       if (!home || home === el) return;
+      home.style.display = '';
       home.style.width = `${el.offsetWidth}px`;
       home.style.height = `${el.offsetHeight}px`;
       const [a, b] = [el.getBoundingClientRect(), home.getBoundingClientRect()];

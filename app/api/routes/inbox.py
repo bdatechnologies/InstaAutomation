@@ -475,6 +475,8 @@ MAX_ACTIVE_THREADS = 1000
 MAX_CLOSED_THREADS = 200
 MAX_MUST_SEE = 2000
 MOST_OPEN = 20_000
+MAX_FIRST = 200
+LATEST_MESSAGES = 1000
 MOST_CLOSED = 10_000
 
 
@@ -483,16 +485,53 @@ async def list_threads(
     ids: Annotated[list[str] | None, Query(max_length=50)] = None,
     open_limit: Annotated[int | None, Query(ge=1, le=MOST_OPEN)] = None,
     closed_limit: Annotated[int | None, Query(ge=1, le=MOST_CLOSED)] = None,
+    first: Annotated[int | None, Query(ge=1, le=MAX_FIRST)] = None,
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_inbox_project),
     user: dict[str, Any] = Depends(get_current_user),
 ) -> JSONResponse:
     """The Inbox's chat list (see `_thread_rows`), with the real totals in a header. Plain
     values already, so it is sent as it is: checking and converting each one again took longer
-    than the rest for a long list."""
-    rows = await _thread_rows(db, project, user, ids, open_limit, closed_limit)
+    than the rest for a long list. With `first`, only the top of the list: the screen shows
+    that at once while the whole list is on its way."""
+    if first and not ids:
+        ids = await _top_of_list(db, project, first)
+    rows = (
+        []
+        if first and not ids
+        else await _thread_rows(db, project, user, ids, open_limit, closed_limit)
+    )
     totals = json.dumps(await _chat_totals(db, project))
     return JSONResponse(rows, headers={"X-Chat-Totals": totals})
+
+
+async def _top_of_list(db: AsyncSession, project: Project, n: int) -> list[str]:
+    """The open chats at the top of the list: the starred ones, those that wrote last, and those
+    the team or the bot answered last (the list goes by the last message, whoever wrote it)."""
+    here = select(Lead.subscriber_id).where(
+        Lead.project_id == project.id,
+        Lead.conversation_status == "open",
+        Lead.status != BLOCKED,
+        *visible_clause(project),
+    )
+    order = (desc(Lead.last_inbound_at).nulls_last(), desc(Lead.created_at))
+    starred = here.where(Lead.metadata_json["priority"].as_boolean().is_(True)).order_by(*order)
+    # Of all projects, so it reads the same few rows however long ago this one had a message.
+    latest = (
+        select(Message.project_id, Message.subscriber_id)
+        .order_by(desc(Message.id))
+        .limit(LATEST_MESSAGES)
+        .subquery()
+    )
+    talked = here.where(
+        Lead.subscriber_id.in_(
+            select(latest.c.subscriber_id).where(latest.c.project_id == project.id)
+        )
+    ).order_by(*order)
+    found: dict[str, None] = {}
+    for some in (starred.limit(n), here.order_by(*order).limit(n), talked.limit(n)):
+        found.update(dict.fromkeys((await db.scalars(some)).all()))
+    return list(found)
 
 
 def _must_see(user: dict[str, Any]) -> ColumnElement[bool]:

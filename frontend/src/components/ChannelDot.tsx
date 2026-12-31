@@ -16,12 +16,26 @@ const KNOWN = new Set<string>(['web', 'instagram', 'email', 'whatsapp', 'telegra
 /** The channel a chat, contact or ticket came from; anything unknown is a website chat. */
 export const channelId = (channel?: string | null): Exclude<ChannelId, 'all'> =>
   channel && KNOWN.has(channel) ? (channel as Exclude<ChannelId, 'all'>) : 'web';
+/** Each channel's colour in charts. */
+export const CHANNEL_COLORS: Record<Exclude<ChannelId, 'all'>, string> = {
+  instagram: '#ff375f',
+  whatsapp: '#30d158',
+  telegram: '#2aabee',
+  web: '#0a84ff',
+  email: '#ff9f0a',
+};
 export const channelName = (channel: ChannelId) => NAMES[channel] ?? 'Chatbot';
 
-/** The channel's own coloured logo, on its own in a line of text or a row. */
-export function ChannelLogo({ channel, className = '' }: { channel: ChannelId; className?: string }) {
+/** The channel's own coloured logo, on its own in a line of text or a row. `tip`: on a page with HoverTips. */
+export function ChannelLogo({ channel, className = '', tip = false }: { channel: ChannelId; className?: string; tip?: boolean }) {
   return (
-    <span role="img" aria-label={channelName(channel)} title={channelName(channel)} className={`inline-flex shrink-0 ${className}`}>
+    <span
+      role="img"
+      aria-label={channelName(channel)}
+      title={tip ? undefined : channelName(channel)}
+      data-tip={tip ? channelName(channel) : undefined}
+      className={`inline-flex shrink-0 ${className}`}
+    >
       <ChannelIcon channel={channel} />
     </span>
   );

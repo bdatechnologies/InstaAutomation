@@ -1,9 +1,9 @@
-import { Component, Fragment, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type MouseEvent as ReactMouseEvent } from 'react';
+import { Fragment, startTransition, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type MouseEvent as ReactMouseEvent } from 'react';
 import Lenis from 'lenis';
 import { stopSending } from './outbox';
 import { zoomBackToRow, zoomIntoChat, zoomIntoFlow, zoomLanded } from './zoomTransition';
 import { forgetReload, keptValue, useKeptState } from './reloadMemory';
-import { BoneApp, BonePage } from './components/Skeleton';
+import { BoneApp } from './components/Skeleton';
 import type { Account } from './Gate';
 import { savedTheme, saveTheme, type ThemeMode } from './theme';
 import ChangePasswordDialog from './components/ChangePasswordDialog';
@@ -62,68 +62,16 @@ import { api, getProjectId, jsonBody, problemText, setProjectId as storeProjectI
 import { DarkSelect } from './components/DarkSelect';
 import { MobileBottomSheet, SheetGroup } from './components/MobileBottomSheet';
 import { Switch } from './components/SettingsUi';
-import { FlowEditor } from './components/FlowEditor';
 import { KnowledgePage } from './components/KnowledgePage';
-// The article editor is large, so it loads only when the Help Center is opened.
-// If a new deploy replaced the hashed chunk on the server while this tab was open,
-// reload once cleanly instead of crashing to a blank screen.
-const CHUNK_RELOAD_KEY = 'ha:chunk-reloaded';
-const HelpCenterPage = lazy(() =>
-  import('./components/HelpCenterPage')
-    .then((m) => {
-      try {
-        sessionStorage.removeItem(CHUNK_RELOAD_KEY);
-      } catch {
-        // Ignore storage errors in private browsing.
-      }
-      return { default: m.HelpCenterPage };
-    })
-    .catch((err) => {
-      try {
-        const last = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY) || '0');
-        if (!last || Date.now() - last > 15_000) {
-          sessionStorage.setItem(CHUNK_RELOAD_KEY, String(Date.now()));
-          window.location.reload();
-          return new Promise<never>(() => {});
-        }
-      } catch {
-        // Fall through to ErrorBoundary if storage is unavailable.
-      }
-      throw err;
-    }),
-);
-
-class ChunkErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
-  state = { failed: false };
-  static getDerivedStateFromError() {
-    return { failed: true };
-  }
-  render() {
-    if (this.state.failed) {
-      return (
-        <div className="py-16 px-4 text-center space-y-3">
-          <p className="text-sm text-zinc-300">A newer version of HelpAssist is available or the page failed to load.</p>
-          <button
-            type="button"
-            onClick={() => window.location.reload()}
-            className="px-4 py-2 rounded-xl bg-[#0a84ff] text-white text-xs font-medium hover:brightness-110 transition"
-          >
-            Reload page
-          </button>
-        </div>
-      );
-    }
-    return this.props.children;
-  }
-}
 import { ContactsPage, type ContactItem } from './components/ContactsPage';
-import { AutomationsPage, type FlowItem } from './components/AutomationsPage';
+import type { FlowItem } from './components/AutomationsPage';
+import { AutomationsPage, FlowEditor, HelpCenterPage, UpdatesPage, preloadOtherPages } from './pages';
 import { AutomationsTabs, ChatbotAutomationsPage, type AutomationsSection } from './components/ChatbotAutomationsPage';
 import { BannersPage } from './components/BannersPage';
-import { UpdatesPage } from './components/UpdatesPage';
 import { LiveInbox, type InboxFilter, type OpenedContact } from './components/LiveInbox';
 import { QuickSearch, type QuickPage } from './components/QuickSearch';
 import OverlayScrollbar from './components/OverlayScrollbar';
+import { RailPill } from './components/RailPill';
 import { SlidingPill } from './components/SlidingPill';
 import { imageTooBig, smallPhoto } from './smallPhoto';
 import { OverviewDashboard } from './components/OverviewDashboard';
@@ -309,6 +257,32 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
       showTab(next);
     }
   }, []);
+  // A click in the menu shows there at once; the page itself, which can take a moment to build,
+  // follows right after in small pieces. Together they froze the click for up to 90 ms.
+  const [picked, setPicked] = useState<{ id: Tab; from: Tab } | null>(null);
+  if (picked && picked.from !== tab) setPicked(null);
+  const menuTab = picked?.from === tab ? picked.id : tab;
+  const openTimer = useRef(0);
+  const openFromMenu = (id: Tab, also?: () => void) => {
+    window.clearTimeout(openTimer.current);
+    if (id === tab) {
+      setPicked(null);
+      also?.();
+      setTab(id);
+      return;
+    }
+    setPicked({ id, from: tab });
+    openTimer.current = window.setTimeout(
+      () =>
+        startTransition(() => {
+          also?.();
+          setTab(id);
+        }),
+      20,
+    );
+  };
+  // The heavy pages are fetched while nothing else is going on, so opening one is instant.
+  useEffect(() => (account.role === 'admin' ? preloadOtherPages() : undefined), [account.role]);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() => parsePath().settingsSection);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState<boolean>(() => parsePath().tab === 'settings');
   const [automationsSection, setAutomationsSection] = useState<AutomationsSection>(
@@ -898,7 +872,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
           (n): n is (typeof navItems)[number] => Boolean(n),
         );
   const moreTabs = navItems.filter((n) => !phoneTabs.includes(n));
-  const moreActiveItem = moreTabs.find((n) => n.id === tab);
+  const moreActiveItem = moreTabs.find((n) => n.id === menuTab);
   const moreActive = Boolean(moreActiveItem);
 
   const avatarInput = (
@@ -1466,8 +1440,9 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
       >
         {/* Compact rows so open submenus fit; it still scrolls on very short screens. */}
         <div
-          className="flex flex-col gap-1 w-full flex-1 min-h-0 overflow-y-auto overflow-x-hidden no-scrollbar pb-3 [&>*]:shrink-0"
+          className="relative flex flex-col gap-1 w-full flex-1 min-h-0 overflow-y-auto overflow-x-hidden no-scrollbar pb-3 [&>*]:shrink-0"
         >
+          <RailPill activeKey={menuTab} />
           <div className="relative flex items-center mb-2 h-9 shrink-0">
             <div className="side-word absolute left-1.5 flex items-center gap-2.5" aria-hidden={!sidebarOpen}>
               <span className="w-2.5 h-2.5 shrink-0 rounded-full bg-emerald-400" />
@@ -1540,27 +1515,25 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
                     {...railHoverProps(item.id, item.label)}
                     onClick={() => {
                       rail.current?.close();
-                      setEditingFlowId(null);
-                      if (!sidebarOpen) {
-                        setTab('flows');
-                        setAutomationsMenuOpen(true);
-                        return;
-                      }
-                      if (tab !== 'flows') {
-                        setTab('flows');
-                        setAutomationsMenuOpen(true);
+                      if (!sidebarOpen || tab !== 'flows') {
+                        openFromMenu('flows', () => {
+                          setEditingFlowId(null);
+                          setAutomationsMenuOpen(true);
+                        });
                       } else {
+                        setEditingFlowId(null);
                         setAutomationsMenuOpen((v) => !v);
                       }
                     }}
                     aria-expanded={sidebarOpen ? automationsMenuOpen : undefined}
-                    className={`w-full h-9 rounded-xl flex items-center px-[11px] gap-2.5 apple-press overflow-hidden ${
-                      active
-                        ? 'bg-white/[0.08] text-white font-medium rail-on'
+                    data-rail-on={menuTab === item.id}
+                    className={`relative w-full h-9 rounded-xl flex items-center px-[11px] gap-2.5 rail-row overflow-hidden ${
+                      menuTab === item.id
+                        ? 'text-white font-medium'
                         : 'text-zinc-300 hover:bg-white/[0.04] hover:text-white'
                     }`}
                   >
-                    <RailIcon icon={Icon} kind={iconKind(item.id)} active={active} />
+                    <RailIcon icon={Icon} kind={iconKind(item.id)} active={menuTab === item.id} />
                     <span className="side-word text-sm whitespace-nowrap">{item.label}</span>
                     <span className="side-word ml-auto text-zinc-400">
                       <ChevronRight className={`side-turn w-4 h-4 ${automationsMenuOpen ? 'rotate-90' : ''}`} />
@@ -1615,24 +1588,22 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
                     onClick={() => {
                       rail.current?.close();
                       if (!sidebarOpen) {
-                        setTab('settings');
-                        return;
-                      }
-                      if (tab !== 'settings') {
-                        setTab('settings');
-                        setSettingsMenuOpen(true);
+                        openFromMenu('settings');
+                      } else if (tab !== 'settings') {
+                        openFromMenu('settings', () => setSettingsMenuOpen(true));
                       } else {
                         setSettingsMenuOpen((v) => !v);
                       }
                     }}
                     aria-expanded={sidebarOpen ? settingsMenuOpen : undefined}
-                    className={`w-full h-9 rounded-xl flex items-center px-[11px] gap-2.5 apple-press overflow-hidden ${
-                      active
-                        ? 'bg-white/[0.08] text-white font-medium rail-on'
+                    data-rail-on={menuTab === item.id}
+                    className={`relative w-full h-9 rounded-xl flex items-center px-[11px] gap-2.5 rail-row overflow-hidden ${
+                      menuTab === item.id
+                        ? 'text-white font-medium'
                         : 'text-zinc-300 hover:bg-white/[0.04] hover:text-white'
                     }`}
                   >
-                    <RailIcon icon={Icon} kind={iconKind(item.id)} active={active} />
+                    <RailIcon icon={Icon} kind={iconKind(item.id)} active={menuTab === item.id} />
                     <span className="side-word text-sm whitespace-nowrap">{item.label}</span>
                     <span className="side-word ml-auto text-zinc-400">
                       <ChevronRight className={`side-turn w-4 h-4 ${settingsMenuOpen ? 'rotate-90' : ''}`} />
@@ -1731,20 +1702,20 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
                 {...railHoverProps(item.id, item.label)}
                 onClick={() => {
                   rail.current?.close();
-                  if (item.id === 'settings' && role === 'agent') {
-                    setSettingsSection('chat-editor');
-                  }
-                  setTab(item.id as Tab);
+                  openFromMenu(item.id as Tab, () => {
+                    if (item.id === 'settings' && role === 'agent') setSettingsSection('chat-editor');
+                  });
                 }}
-                className={`h-9 rounded-xl flex items-center px-[11px] gap-2.5 apple-press ${
+                data-rail-on={menuTab === item.id}
+                className={`h-9 rounded-xl flex items-center px-[11px] gap-2.5 rail-row ${
                   item.id === 'inbox' ? (sidebarOpen ? 'nb-row' : 'nb-row-folded') : 'overflow-hidden'
-                } ${active
-                    ? 'bg-white/[0.08] text-white font-medium rail-on'
+                } ${menuTab === item.id
+                    ? 'text-white font-medium'
                     : 'text-zinc-300 hover:bg-white/[0.04] hover:text-white'
                   } relative`}
               >
                 <span className="nb-inbox relative inline-flex shrink-0">
-                  <RailIcon icon={Icon} kind={iconKind(item.id)} active={active} />
+                  <RailIcon icon={Icon} kind={iconKind(item.id)} active={menuTab === item.id} />
                   {item.id === 'inbox' && !sidebarOpen && <BellCount count={inboxNews} />}
                 </span>
                 <span className="side-word text-sm whitespace-nowrap">{item.label}</span>
@@ -1937,7 +1908,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
         </main>
       ) : (
         <main data-vt="page" data-zoom-scroll className="flex-1 min-w-0 min-h-0 bg-[#141416] border border-[#262629] rounded-xl p-4 md:p-6 overflow-y-auto overflow-x-hidden no-scrollbar relative">
-          <div key={`${tab}-${projectId}`} className="apple-enter">
+          <div key={`${tab}-${projectId}`} className="page-enter">
             {role === 'admin' && tab === 'dashboard' && projectId !== null && (
               <OverviewDashboard
                 projectId={projectId}
@@ -2011,16 +1982,12 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
             )}
 
             {role === 'admin' && tab === 'help-center' && (
-              <ChunkErrorBoundary>
-                <Suspense fallback={<BonePage tiles={0} />}>
-                  <HelpCenterPage
-                    projectId={projectId}
-                    projectName={currentProject?.name}
-                    openArticleId={helpArticleToOpen}
-                    onArticleOpened={() => setHelpArticleToOpen(null)}
-                  />
-                </Suspense>
-              </ChunkErrorBoundary>
+              <HelpCenterPage
+                projectId={projectId}
+                projectName={currentProject?.name}
+                openArticleId={helpArticleToOpen}
+                onArticleOpened={() => setHelpArticleToOpen(null)}
+              />
             )}
 
             {role === 'admin' && tab === 'reports' && <ReportsPage projectId={projectId} />}
@@ -2097,22 +2064,21 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
           style={{ paddingBottom: 'max(0.25rem, env(safe-area-inset-bottom))' }}
           className="relative flex md:hidden items-center bg-[#141416] border border-[#262629] rounded-xl shrink-0 px-1.5 pt-1 gap-1"
         >
-          <SlidingPill activeKey={moreActive ? 'more' : tab} className="!rounded-lg bg-[#262629]" />
+          <SlidingPill activeKey={moreActive ? 'more' : menuTab} className="!rounded-lg bg-[#262629]" />
           {phoneTabs.map((item) => {
             const Icon = item.icon;
-            const active = tab === item.id;
+            const active = menuTab === item.id;
             return (
               <button
                 key={item.id}
-                onClick={() => {
-                  if (item.id === 'settings' && role === 'agent') {
-                    setSettingsSection('chat-editor');
-                  }
-                  setTab(item.id as Tab);
-                }}
+                onClick={() =>
+                  openFromMenu(item.id as Tab, () => {
+                    if (item.id === 'settings' && role === 'agent') setSettingsSection('chat-editor');
+                  })
+                }
                 aria-current={active ? 'page' : undefined}
                 data-active={active}
-                className={`relative z-10 flex-1 min-w-0 min-h-[44px] py-1 px-1 rounded-lg flex flex-col items-center justify-center gap-0.5 apple-press ${active ? 'text-white rail-on' : 'text-zinc-400 hover:text-zinc-200'
+                className={`relative z-10 flex-1 min-w-0 min-h-[44px] py-1 px-1 rounded-lg flex flex-col items-center justify-center gap-0.5 rail-row ${active ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'
                   }`}
               >
                 <span className="nb-inbox relative inline-flex">
@@ -2132,7 +2098,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
               aria-expanded={mobileMoreOpen}
               aria-label={moreActiveItem ? `More pages, now on ${moreActiveItem.label}` : 'More pages'}
               data-active={moreActive}
-              className={`relative z-10 flex-1 min-w-0 min-h-[44px] py-1 px-1 rounded-lg flex flex-col items-center justify-center gap-0.5 apple-press ${moreActive ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'}`}
+              className={`relative z-10 flex-1 min-w-0 min-h-[44px] py-1 px-1 rounded-lg flex flex-col items-center justify-center gap-0.5 rail-row ${moreActive ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'}`}
             >
               {/* Always "More", only lit on its pages: otherwise nobody finds the list again. */}
               <MoreHorizontal className="w-4 h-4 shrink-0" />
@@ -2151,16 +2117,15 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
                 key={item.id}
                 type="button"
                 onClick={() => {
-                  if (item.id === 'settings' && role === 'agent') {
-                    setSettingsSection('chat-editor');
-                  }
-                  setTab(item.id as Tab);
                   setMobileMoreOpen(false);
+                  openFromMenu(item.id as Tab, () => {
+                    if (item.id === 'settings' && role === 'agent') setSettingsSection('chat-editor');
+                  });
                 }}
                 aria-current={active ? 'page' : undefined}
                 className={`apple-press min-h-[72px] rounded-2xl border flex flex-col items-center justify-center gap-1.5 px-1 ${active ? 'bg-white/[0.1] border-white/[0.16] text-white' : 'bg-white/[0.04] border-white/[0.06] text-zinc-300 hover:text-white'}`}
               >
-                <Icon className="w-5 h-5" />
+                <RailIcon icon={Icon} kind={iconKind(item.id)} active={active} className="w-5 h-5" />
                 <span className="text-[11px] font-medium text-center leading-tight">{item.label}</span>
               </button>
             );

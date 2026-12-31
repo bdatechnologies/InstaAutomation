@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useKeptState } from '../reloadMemory';
 import { BarChart3, Bot, ChevronRight, Clock, Download, ListChecks, Loader2, MessageSquare, MessagesSquare, Star, Users, UsersRound } from 'lucide-react';
 import { Bone } from './Skeleton';
@@ -6,14 +6,17 @@ import { api, downloadFile, TZ_OFFSET_MIN } from '../api';
 import { useLiveReload } from '../live';
 import { Meter, Rolling, useBars } from '../reportMotion';
 import { BotHealthCard } from './BotHealthCard';
-import { ChannelLogo, channelId, channelName } from './ChannelDot';
+import { ChannelDonut } from './ChannelDonut';
+import { channelId, type ChannelId } from './ChannelDot';
 import { ChartPicker } from './ChartPicker';
+import { ReportCard, StarBars } from './ReportCard';
 import { DarkSelect } from './DarkSelect';
 import { SlidingPill } from './SlidingPill';
 import { usePhone } from './SwipeChatRow';
 import OverlayScrollbar from './OverlayScrollbar';
 import { smallPhoto } from '../smallPhoto';
 import { Toast } from './Toast';
+import { VolumeChart, type VolumeDay } from './VolumeChart';
 
 interface ReportData {
   days: number;
@@ -34,14 +37,14 @@ interface ReportData {
   };
   /** How many chats came from each channel. */
   channels: Record<string, number>;
-  daily_volume: {
+  daily_volume: (VolumeDay & {
     date: string;
-    label: string;
-    inbound: number;
-    bot: number;
-    human: number;
     conversations: number;
-  }[];
+    closed_answered: number;
+    bot_solved: number;
+    team_replied: number;
+    team_reply_ms: number | null;
+  })[];
   hourly_volume: { hour: number; label: string; count: number }[];
   team: {
     username: string;
@@ -116,6 +119,12 @@ function durationOnTheWay(ms: number, to: number): string {
   return `${(ms / 3_600_000).toFixed(1).replace(/\.0$/, '')}h`;
 }
 
+const count = (n: number) => Math.round(n).toLocaleString();
+const percent = (n: number) => `${n}%`;
+const ofClosed = (d: { bot_solved: number; closed_answered: number }) =>
+  `${count(d.bot_solved)} of ${count(d.closed_answered)} closed ${d.closed_answered === 1 ? 'chat' : 'chats'}`;
+const answered = (n: number) => `${count(n)} ${n === 1 ? 'chat' : 'chats'} answered`;
+
 export function ReportsPage({ projectId }: { projectId: number }) {
   const [days, setDays] = useKeptState<number>('reports.days', 7);
   const [exporting, setExporting] = useState(false);
@@ -134,7 +143,6 @@ export function ReportsPage({ projectId }: { projectId: number }) {
   const [teamNames, setTeamNames] = useState<{ id: number; name: string }[]>([]);
   const reqIdRef = useRef(0);
   const phone = usePhone();
-  const { box: volumeBox, note: noteVolume } = useBars(data);
   const { box: hoursBox, note: noteHours } = useBars(data);
 
   const exportChats = async () => {
@@ -173,7 +181,6 @@ export function ReportsPage({ projectId }: { projectId: number }) {
       }
       const d: ReportData = await res.json();
       if (reqId !== reqIdRef.current) return;
-      noteVolume();
       noteHours();
       setData(d);
       setTeamNames(
@@ -190,7 +197,7 @@ export function ReportsPage({ projectId }: { projectId: number }) {
         setLoading(false);
       }
     }
-  }, [days, projectId, team, noteVolume, noteHours]);
+  }, [days, projectId, team, noteHours]);
 
   useEffect(() => {
     void load();
@@ -199,17 +206,30 @@ export function ReportsPage({ projectId }: { projectId: number }) {
   useLiveReload(() => load(true), { gap: 10_000, on: !loading });
 
   const s = data?.summary;
-  const maxDaily = Math.max(
-    1,
-    ...(data?.daily_volume.map((d) => d.inbound + d.bot + d.human) ?? [1]),
+  // Kept the same while nothing in them changes, so the charts aren't worked out again.
+  const channels = useMemo(() => {
+    if (!data) return null;
+    const all = new Map<Exclude<ChannelId, 'all'>, number>();
+    for (const [c, n] of Object.entries(data.channels)) all.set(channelId(c), (all.get(channelId(c)) ?? 0) + n);
+    return [...all].sort((a, b) => b[1] - a[1]);
+  }, [data]);
+  const volume = useMemo(() => data?.daily_volume ?? [], [data]);
+  // The small lines on the cards. A day without closed chats or replies has no number, not a 0.
+  const linesNow = useMemo(
+    () =>
+      volume.length > 0
+        ? {
+            rows: volume,
+            dates: volume.map((d) => d.date),
+            chats: volume.map((d) => d.conversations),
+            solved: volume.map((d) => (d.closed_answered ? Math.round((d.bot_solved / d.closed_answered) * 100) : null)),
+            waits: volume.map((d) => d.team_reply_ms),
+          }
+        : null,
+    [volume],
   );
-  const channels = Object.entries(
-    Object.entries(data?.channels ?? {}).reduce<Record<string, number>>((all, [c, n]) => {
-      const id = channelId(c);
-      all[id] = (all[id] ?? 0) + n;
-      return all;
-    }, {}),
-  ).sort((a, b) => b[1] - a[1]);
+  // The page first, then the lines: together they would hold up a frame.
+  const lines = useDeferredValue(linesNow);
   const maxHourly = Math.max(1, ...(data?.hourly_volume.map((h) => h.count) ?? [1]));
 
   const exportButton = (
@@ -235,7 +255,7 @@ export function ReportsPage({ projectId }: { projectId: number }) {
         </div>
         {phone && exportButton}
         </div>
-        <div className="flex flex-wrap items-center gap-2 max-md:w-full max-md:justify-between">
+        <div className="flex flex-wrap items-center gap-2 max-md:w-full max-md:min-h-9 max-md:justify-between">
         {teamNames.length > 0 && (
           <DarkSelect
             className="filter-round"
@@ -252,7 +272,7 @@ export function ReportsPage({ projectId }: { projectId: number }) {
           />
         )}
         {!phone && exportButton}
-        <div className="relative inline-flex rounded-full bg-white/[0.05] border border-white/[0.08] p-0.5">
+        <div className="max-md:ml-auto relative inline-flex rounded-full bg-white/[0.05] border border-white/[0.08] p-0.5">
           <SlidingPill activeKey={days} className="bg-white/[0.14] shadow-sm" />
           {RANGES.map((r) => (
             <button
@@ -290,63 +310,66 @@ export function ReportsPage({ projectId }: { projectId: number }) {
         className={`space-y-5 transition-opacity duration-200 ${loading && data ? 'opacity-50 delay-200' : ''}`}
       >
       <div className="grid grid-cols-2 xl:grid-cols-4 gap-2.5 md:gap-3.5 max-md:*:p-4">
-        <div className={card}>
-          <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>Conversations</span>
-            <MessageSquare className="w-4 h-4 text-sky-400" />
-          </div>
-          <div className="mt-2 text-2xl font-bold text-white tabular-nums">
-            {s ? <Rolling value={s.conversations} /> : loading ? '—' : 0}
-          </div>
-          <div className="mt-1 text-[11px] text-zinc-500">
-            {s ? `${s.open_conversations} open now · ${s.closed_conversations} closed in period` : <span className="bones block"><Bone className="h-2.5 w-28 my-1" /></span>}
-          </div>
-        </div>
-
-        <div className={card}>
-          <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>Solved by bot</span>
-            <Bot className="w-4 h-4 text-emerald-400" />
-          </div>
-          <div className="mt-2 text-2xl font-bold text-white tabular-nums">
-            {s?.bot_solved_pct !== null && s?.bot_solved_pct !== undefined
-              ? <Rolling value={s.bot_solved_pct} format={(v) => `${v === s.bot_solved_pct ? v : Math.round(v)}%`} />
-              : '—'}
-          </div>
-          <div className="mt-1 text-[11px] text-zinc-500">
-            {s ? (s.closed_answered ? `${s.bot_solved} of ${s.closed_answered} closed ${s.closed_answered === 1 ? 'chat' : 'chats'}, without your team` : 'No closed chats yet') : <span className="bones block"><Bone className="h-2.5 w-28 my-1" /></span>}
-          </div>
-        </div>
-
-        <div className={card}>
-          <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>Usual team reply</span>
-            <Clock className="w-4 h-4 text-violet-400" />
-          </div>
-          <div className="mt-2 text-2xl font-bold text-white tabular-nums">
-            {s?.median_human_reply_ms != null && s.median_human_reply_ms >= 0
-              ? <Rolling value={s.median_human_reply_ms} format={durationOnTheWay} />
-              : '—'}
-          </div>
-          <div className="mt-1 text-[11px] text-zinc-500">
-            {s ? `Time to close: ${formatDuration(s.median_close_ms)}` : <span className="bones block"><Bone className="h-2.5 w-28 my-1" /></span>}
-          </div>
-        </div>
-
-        <div className={card}>
-          <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>Customer rating</span>
-            <Star className="w-4 h-4 text-amber-400" />
-          </div>
-          <div className="mt-2 text-2xl font-bold text-white tabular-nums">
-            {data?.csat.average !== null && data?.csat.average !== undefined
-              ? <Rolling value={data.csat.average} format={(v, to) => `${v === to ? v : v.toFixed(1)} / 5`} />
-              : '—'}
-          </div>
-          <div className="mt-1 text-[11px] text-zinc-500">
-            {data ? `${data.csat.count} rating${data.csat.count === 1 ? '' : 's'}` : <span className="bones block"><Bone className="h-2.5 w-28 my-1" /></span>}
-          </div>
-        </div>
+        <ReportCard
+          name="Conversations"
+          icon={<MessageSquare className="w-4 h-4 text-sky-400" />}
+          value={s?.conversations ?? (loading ? null : 0)}
+          say={count}
+          under={
+            s && (
+              <>
+                {count(s.open_conversations)} open<span className="max-md:hidden"> now</span> · {count(s.closed_conversations)} closed
+                <span className="max-md:hidden"> in period</span>
+              </>
+            )
+          }
+          color="#0ea5e9"
+          days={lines?.dates}
+          counts={lines?.chats}
+        />
+        <ReportCard
+          name="Solved by bot"
+          icon={<Bot className="w-4 h-4 text-emerald-400" />}
+          value={s?.bot_solved_pct ?? null}
+          say={percent}
+          under={
+            s &&
+            (s.closed_answered ? (
+              <>
+                {ofClosed(s)}
+                <span className="max-md:hidden">, without your team</span>
+              </>
+            ) : (
+              'No closed chats yet'
+            ))
+          }
+          color="#10b981"
+          days={lines?.dates}
+          counts={lines?.solved}
+          top={100}
+          underDay={(at) => (lines ? ofClosed(lines.rows[at]) : '')}
+        />
+        <ReportCard
+          name="Usual team reply"
+          icon={<Clock className="w-4 h-4 text-violet-400" />}
+          value={s?.median_human_reply_ms != null && s.median_human_reply_ms >= 0 ? s.median_human_reply_ms : null}
+          say={formatDuration}
+          onTheWay={durationOnTheWay}
+          under={s && `Time to close: ${formatDuration(s.median_close_ms)}`}
+          color="#8b5cf6"
+          days={lines?.dates}
+          counts={lines?.waits}
+          underDay={(at) => answered(lines?.rows[at].team_replied ?? 0)}
+        />
+        <ReportCard
+          name="Customer rating"
+          icon={<Star className="w-4 h-4 text-amber-400" />}
+          value={data?.csat.average ?? null}
+          say={(v) => `${v} / 5`}
+          onTheWay={(v, to) => `${v === to ? v : v.toFixed(1)} / 5`}
+          under={data && `${count(data.csat.count)} rating${data.csat.count === 1 ? '' : 's'}`}
+          beside={data && data.csat.count > 0 && <StarBars counts={data.csat.distribution} />}
+        />
       </div>
 
       {/* Volume & Peak Hours */}
@@ -369,47 +392,7 @@ export function ReportsPage({ projectId }: { projectId: number }) {
               </span>
             </div>
           </div>
-          <div ref={volumeBox} className={`relative h-36 flex items-end ${(data?.daily_volume.length ?? 0) > 35 ? 'gap-0.5' : 'gap-1'}`}>
-            {(data?.daily_volume ?? []).map((d) => {
-              const total = d.inbound + d.bot + d.human;
-              const hPct = total > 0 ? Math.max(6, Math.round((total / maxDaily) * 100)) : 2;
-              const inPct = total > 0 ? (d.inbound / total) * 100 : 0;
-              const botPct = total > 0 ? (d.bot / total) * 100 : 0;
-              const humPct = total > 0 ? (d.human / total) * 100 : 0;
-              return (
-                <div
-                  key={d.date}
-                  className="flex-1 min-w-0 h-full flex flex-col justify-end group"
-                >
-                  <div
-                    data-bar={d.date}
-                    style={{ height: `${hPct}%` }}
-                    className={`w-full rounded-t overflow-hidden flex flex-col justify-end ${
-                      total === 0 ? 'bg-white/[0.05]' : ''
-                    }`}
-                  >
-                    {total > 0 && (
-                      <>
-                        <div data-part="team" style={{ height: `${humPct}%` }} className="bg-violet-400/90" />
-                        <div data-part="bot" style={{ height: `${botPct}%` }} className="bg-emerald-400/90" />
-                        <div data-part="visitor" style={{ height: `${inPct}%` }} className="bg-sky-400/90" />
-                      </>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-          <ChartPicker
-            box={volumeBox}
-            name="Message volume"
-            texts={(data?.daily_volume ?? []).map(
-              (d) => `${d.label} · ${d.inbound} visitor · ${d.bot} bot · ${d.human} team`,
-            )}
-          >
-            <span>{data?.daily_volume[0]?.label ?? ''}</span>
-            <span>{data?.daily_volume[data.daily_volume.length - 1]?.label ?? ''}</span>
-          </ChartPicker>
+          <VolumeChart days={volume} />
         </div>
 
         <div className={card}>
@@ -454,28 +437,57 @@ export function ReportsPage({ projectId }: { projectId: number }) {
         </div>
       </div>
 
-      {channels.length > 0 && (
+      {/* Channels & CSAT */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className={card}>
-          <div className="flex items-center gap-2 text-sm font-semibold text-white mb-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-white mb-4">
             <MessagesSquare className="w-4 h-4 text-sky-400" />
             <span>Where chats came from</span>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-[repeat(auto-fit,minmax(150px,1fr))] gap-x-6 gap-y-3">
-            {channels.map(([id, n], i) => (
-              <div key={id} className="min-w-0 text-xs">
-                <div className="flex items-center gap-2">
-                  <ChannelLogo channel={channelId(id)} />
-                  <span className="flex-1 min-w-0 truncate text-zinc-300">{channelName(channelId(id))}</span>
-                  <span className="tabular-nums font-medium text-white"><Rolling value={n} /></span>
-                </div>
-                <div className="h-1.5 mt-2 rounded-full bg-white/[0.06] overflow-hidden">
-                  <Meter percent={(n / channels[0][1]) * 100} order={i} className="bg-sky-400/80" />
-                </div>
-              </div>
-            ))}
-          </div>
+          <ChannelDonut channels={channels} />
         </div>
-      )}
+
+        <div className={card}>
+          <div className="flex items-center gap-2 text-sm font-semibold text-white mb-3">
+            <Star className="w-4 h-4 text-amber-400" />
+            <span>Customer satisfaction (CSAT)</span>
+          </div>
+          <div className="space-y-2 mb-4">
+            {[5, 4, 3, 2, 1].map((star) => {
+              const cnt = data?.csat.distribution[String(star)] ?? 0;
+              const pct =
+                data && data.csat.count > 0 ? Math.round((cnt / data.csat.count) * 100) : 0;
+              return (
+                <div key={star} className="flex items-center gap-2.5 text-xs">
+                  <span className="w-8 text-zinc-300 tabular-nums">{star} ★</span>
+                  <div className="flex-1 h-2 rounded-full bg-white/[0.06] overflow-hidden">
+                    <Meter percent={pct} order={5 - star} className="bg-amber-400/90" />
+                  </div>
+                  <span className="w-8 text-right text-zinc-400 tabular-nums"><Rolling value={cnt} /></span>
+                </div>
+              );
+            })}
+          </div>
+          {data && data.csat.recent.length > 0 && (
+            <div role="group" aria-label="Latest ratings" tabIndex={0} className="border-t border-white/[0.06] pt-3 space-y-2 max-h-36 overflow-y-auto no-scrollbar relative">
+              <OverlayScrollbar />
+              {data.csat.recent.map((r, i) => (
+                <div key={i} className="flex items-start justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <span className="text-zinc-200 font-medium">{r.label}</span>
+                    {r.comment && (
+                      <p className="text-[11px] text-zinc-400 truncate">{r.comment}</p>
+                    )}
+                  </div>
+                  <span className="shrink-0 text-amber-300 font-medium tabular-nums">
+                    ★ {r.rating}/5
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
 
       {/* By team: shown when the project has teams and no single team is picked */}
       {!team && data?.teams && data.teams.some((t) => t.team_id !== null) && (
@@ -564,110 +576,69 @@ export function ReportsPage({ projectId }: { projectId: number }) {
         </div>
       )}
 
-      {/* Team Leaderboard & CSAT */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className={card}>
-          <div className="flex items-center gap-2 text-sm font-semibold text-white mb-3">
-            <Users className="w-4 h-4 text-emerald-400" />
-            <span>Team performance</span>
-          </div>
-          {!data || data.team.length === 0 ? (
-            <p className="text-xs text-zinc-500 py-6 text-center">No teammate activity in this period.</p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full max-md:table-fixed text-left text-xs">
-                <thead>
-                  <tr className="text-[11px] text-zinc-500 border-b border-white/[0.06]">
-                    <th className="pb-2 font-medium">Teammate</th>
-                    <th className="max-md:w-[46px] pb-2 font-medium text-right">Replies</th>
-                    <th className="max-md:w-[42px] pb-2 font-medium text-right">Chats</th>
-                    <th className="max-md:w-[46px] pb-2 font-medium text-right">Closed</th>
-                    <th className="max-md:w-[48px] pb-2 font-medium text-right"><span className="max-md:hidden">Reply speed</span><span className="md:hidden">Speed</span></th>
+      {/* Team Leaderboard. Like the rest below, not before the numbers: what comes above decides where it goes. */}
+      {data && (
+      <div className={card}>
+        <div className="flex items-center gap-2 text-sm font-semibold text-white mb-3">
+          <Users className="w-4 h-4 text-emerald-400" />
+          <span>Team performance</span>
+        </div>
+        {data.team.length === 0 ? (
+          <p className="text-xs text-zinc-500 py-6 text-center">No teammate activity in this period.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full max-md:table-fixed text-left text-xs">
+              <thead>
+                <tr className="text-[11px] text-zinc-500 border-b border-white/[0.06]">
+                  <th className="pb-2 font-medium">Teammate</th>
+                  <th className="max-md:w-[46px] pb-2 font-medium text-right">Replies</th>
+                  <th className="max-md:w-[42px] pb-2 font-medium text-right">Chats</th>
+                  <th className="max-md:w-[46px] pb-2 font-medium text-right">Closed</th>
+                  <th className="max-md:w-[48px] pb-2 font-medium text-right"><span className="max-md:hidden">Reply speed</span><span className="md:hidden">Speed</span></th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.05]">
+                {(allPeople ? data.team : data.team.slice(0, FIRST_PEOPLE)).map((m) => (
+                  <tr key={m.username}>
+                    <td className="py-2.5 pr-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {m.avatar_url ? (
+                          <img
+                            src={smallPhoto(m.avatar_url)}
+                            alt=""
+                            className="w-6 h-6 rounded-full object-cover shrink-0 border border-white/[0.1]"
+                          />
+                        ) : (
+                          <span className="w-6 h-6 rounded-full bg-zinc-800 border border-white/[0.08] flex items-center justify-center text-[10px] font-semibold text-zinc-300 uppercase shrink-0">
+                            {m.name.charAt(0)}
+                          </span>
+                        )}
+                        <span className="text-zinc-100 font-medium md:truncate max-md:leading-tight">{m.name}</span>
+                      </div>
+                    </td>
+                    <td className="py-2.5 text-right tabular-nums text-zinc-200">{m.replies}</td>
+                    <td className="py-2.5 text-right tabular-nums text-zinc-300">{m.conversations}</td>
+                    <td className="py-2.5 text-right tabular-nums text-zinc-300">{m.closed}</td>
+                    <td className="py-2.5 text-right tabular-nums text-zinc-400">
+                      {formatDuration(m.median_reply_ms)}
+                    </td>
                   </tr>
-                </thead>
-                <tbody className="divide-y divide-white/[0.05]">
-                  {(allPeople ? data.team : data.team.slice(0, FIRST_PEOPLE)).map((m) => (
-                    <tr key={m.username}>
-                      <td className="py-2.5 pr-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          {m.avatar_url ? (
-                            <img
-                              src={smallPhoto(m.avatar_url)}
-                              alt=""
-                              className="w-6 h-6 rounded-full object-cover shrink-0 border border-white/[0.1]"
-                            />
-                          ) : (
-                            <span className="w-6 h-6 rounded-full bg-zinc-800 border border-white/[0.08] flex items-center justify-center text-[10px] font-semibold text-zinc-300 uppercase shrink-0">
-                              {m.name.charAt(0)}
-                            </span>
-                          )}
-                          <span className="text-zinc-100 font-medium md:truncate max-md:leading-tight">{m.name}</span>
-                        </div>
-                      </td>
-                      <td className="py-2.5 text-right tabular-nums text-zinc-200">{m.replies}</td>
-                      <td className="py-2.5 text-right tabular-nums text-zinc-300">{m.conversations}</td>
-                      <td className="py-2.5 text-right tabular-nums text-zinc-300">{m.closed}</td>
-                      <td className="py-2.5 text-right tabular-nums text-zinc-400">
-                        {formatDuration(m.median_reply_ms)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              {data.team.length > FIRST_PEOPLE && (
-                <button
-                  type="button"
-                  onClick={() => setAllPeople((all) => !all)}
-                  className="apple-press mt-2 min-h-[36px] rounded-full bg-white/[0.06] px-4 text-[13px] text-zinc-200 hover:bg-white/[0.1]"
-                >
-                  {allPeople ? 'Show fewer' : `Show all ${data.team.length}`}
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-
-        <div className={card}>
-          <div className="flex items-center gap-2 text-sm font-semibold text-white mb-3">
-            <Star className="w-4 h-4 text-amber-400" />
-            <span>Customer satisfaction (CSAT)</span>
+                ))}
+              </tbody>
+            </table>
+            {data.team.length > FIRST_PEOPLE && (
+              <button
+                type="button"
+                onClick={() => setAllPeople((all) => !all)}
+                className="apple-press mt-2 min-h-[36px] rounded-full bg-white/[0.06] px-4 text-[13px] text-zinc-200 hover:bg-white/[0.1]"
+              >
+                {allPeople ? 'Show fewer' : `Show all ${data.team.length}`}
+              </button>
+            )}
           </div>
-          <div className="space-y-2 mb-4">
-            {[5, 4, 3, 2, 1].map((star) => {
-              const cnt = data?.csat.distribution[String(star)] ?? 0;
-              const pct =
-                data && data.csat.count > 0 ? Math.round((cnt / data.csat.count) * 100) : 0;
-              return (
-                <div key={star} className="flex items-center gap-2.5 text-xs">
-                  <span className="w-8 text-zinc-300 tabular-nums">{star} ★</span>
-                  <div className="flex-1 h-2 rounded-full bg-white/[0.06] overflow-hidden">
-                    <Meter percent={pct} order={5 - star} className="bg-amber-400/90" />
-                  </div>
-                  <span className="w-8 text-right text-zinc-400 tabular-nums"><Rolling value={cnt} /></span>
-                </div>
-              );
-            })}
-          </div>
-          {data && data.csat.recent.length > 0 && (
-            <div className="border-t border-white/[0.06] pt-3 space-y-2 max-h-36 overflow-y-auto no-scrollbar relative">
-              <OverlayScrollbar />
-              {data.csat.recent.map((r, i) => (
-                <div key={i} className="flex items-start justify-between gap-2 text-xs">
-                  <div className="min-w-0">
-                    <span className="text-zinc-200 font-medium">{r.label}</span>
-                    {r.comment && (
-                      <p className="text-[11px] text-zinc-400 truncate">{r.comment}</p>
-                    )}
-                  </div>
-                  <span className="shrink-0 text-amber-300 font-medium tabular-nums">
-                    ★ {r.rating}/5
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        )}
       </div>
+      )}
 
       {data && data.fields && data.fields.length > 0 && (
         <div className={card}>
@@ -712,7 +683,9 @@ export function ReportsPage({ projectId }: { projectId: number }) {
       </div>
 
       {/* Bot & Knowledge Health (moved from Knowledge page) */}
-      <BotHealthCard projectId={projectId} />
+      <div className={data || error ? '' : 'invisible'}>
+        <BotHealthCard projectId={projectId} />
+      </div>
     </div>
   );
 }

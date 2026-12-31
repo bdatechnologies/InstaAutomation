@@ -36,6 +36,21 @@ function whenSeen(el: Element, start: () => void): () => void {
   return () => watch.disconnect();
 }
 
+/** A whole chart coming in: a line graph rises from its foot, a ring turns into place. */
+export function growIn(el: Element, how: 'up' | 'turn' | 'along'): (() => void) | undefined {
+  if (still()) return;
+  return whenSeen(el, () => {
+    el.animate(
+      how === 'up'
+        ? { transform: ['scaleY(0)', 'none'], transformOrigin: ['bottom', 'bottom'] }
+        : how === 'turn'
+          ? { rotate: ['-150deg', '-90deg'], opacity: [0, 1] }
+          : { clipPath: ['inset(-8px 100% -8px -8px)', 'inset(-8px)'] },
+      { duration: GROW_MS, easing: spring('glide') },
+    );
+  });
+}
+
 /** A number that counts to its value. `format` gets the number on the way, and the value itself. */
 export function Rolling({
   value,
@@ -117,8 +132,6 @@ interface Spot {
   top: number;
   width: number;
   height: number;
-  /** Stacked colours: where each starts and how tall it is, as parts of the bar. */
-  parts: Map<string, [number, number]>;
 }
 
 /** Where every bar is drawn at this moment, also halfway through a move. */
@@ -127,12 +140,7 @@ function look(box: HTMLElement): Map<string, Spot> {
   const spots = new Map<string, Spot>();
   box.querySelectorAll<HTMLElement>('[data-bar]').forEach((el) => {
     const r = el.getBoundingClientRect();
-    const parts = new Map<string, [number, number]>();
-    el.querySelectorAll<HTMLElement>('[data-part]').forEach((part) => {
-      const p = part.getBoundingClientRect();
-      if (r.height > 0) parts.set(part.dataset.part!, [(p.top - r.top) / r.height, p.height / r.height]);
-    });
-    spots.set(el.dataset.bar!, { el, left: r.left - home.left, top: r.top - home.top, width: r.width, height: r.height, parts });
+    spots.set(el.dataset.bar!, { el, left: r.left - home.left, top: r.top - home.top, width: r.width, height: r.height });
   });
   return spots;
 }
@@ -148,7 +156,7 @@ function growBars(bars: HTMLElement[]) {
 
 function glideBars(box: HTMLElement, before: Map<string, Spot>) {
   box.querySelectorAll('[data-leaving]').forEach((el) => el.remove());
-  box.querySelectorAll('[data-bar], [data-part]').forEach((el) => el.getAnimations().forEach((a) => a.cancel()));
+  box.querySelectorAll('[data-bar]').forEach((el) => el.getAnimations().forEach((a) => a.cancel()));
   const after = look(box);
   const fresh: HTMLElement[] = [];
 
@@ -168,18 +176,6 @@ function glideBars(box: HTMLElement, before: Map<string, Spot>) {
         { duration: GLIDE_MS, easing: spring('glide') },
       );
     }
-    now.el.querySelectorAll<HTMLElement>('[data-part]').forEach((part) => {
-      const old = was.parts.get(part.dataset.part!);
-      const cur = now.parts.get(part.dataset.part!);
-      if (!old || !cur || cur[1] === 0 || Math.abs(old[0] - cur[0]) + Math.abs(old[1] - cur[1]) < 0.01) return;
-      part.animate(
-        {
-          transform: [`translateY(${(old[0] - cur[0]) * now.height}px) scaleY(${old[1] / cur[1]})`, 'none'],
-          transformOrigin: ['top', 'top'],
-        },
-        { duration: GLIDE_MS, easing: spring('glide') },
-      );
-    });
   });
   growBars(fresh);
 
@@ -201,7 +197,7 @@ function glideBars(box: HTMLElement, before: Map<string, Spot>) {
 
 /**
  * For a chart of upright bars: put `box` on a `relative` element around them, `data-bar={key}` on
- * each bar and `data-part={name}` on its colours. Call `note` right before showing other numbers.
+ * each bar. Call `note` right before showing other numbers.
  */
 export function useBars(shown: unknown): { box: RefObject<HTMLDivElement>; note: () => void } {
   const box = useRef<HTMLDivElement>(null);

@@ -1,16 +1,12 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import { BELL_RING_EVENT } from './NotificationBell';
 
 /*
- * Sidebar icons with small iOS-style spring animations, a family with the notification bell:
- * hollow normally and solid for the page you are on.
- * - When a page becomes the open one, its icon plays a short animation once (about half a
- *   second) that fits what it is: the bell rings, the gear turns, the bars grow, and so on.
- * - The Live Inbox bubble also bounces when a message arrives, together with the bell.
- * - Pressing squeezes the icon, like a tap on iPhone. No hover lift: after a click the mouse
- *   is still over the icon, and a lift there looked like the icon had jumped up.
- * - Nothing loops, and "reduce motion" in the computer's settings turns it all off.
+ * Sidebar icons, a family with the notification bell: hollow normally and solid for the page
+ * you are on. Like the tabs of an iPhone app, a clicked icon stays still and just turns solid.
+ * (Each used to shrink, spin or pop on a click: at this size it looked like a glitch.)
+ * Only the Live Inbox bubble moves: a small hop when a message arrives, together with the bell.
  * The CSS lives here (not index.css) and is added once by <RailIconStyles />.
  */
 
@@ -49,7 +45,8 @@ export function railKind(id: string): RailIconKind {
 }
 
 /*
- * Lucide's shapes, drawn here so they can fill in: `ri-f` turns solid on the open page, and
+ * Lucide's shapes (the chat bubble, the question mark and the folder are iPhone-like ones in
+ * the same line), drawn here so they can fill in: `ri-f` turns solid on the open page, and
  * `ri-c` (a line) or `ri-h` (a hole) is then cut out of it in the row's own colour.
  */
 const GLYPHS: Partial<Record<RailIconKind, ReactNode>> = {
@@ -64,11 +61,11 @@ const GLYPHS: Partial<Record<RailIconKind, ReactNode>> = {
   flows: (
     <>
       <path d="M7 11v4a2 2 0 0 0 2 2h4" />
-      <rect className="ri-f ri-a" x="3" y="3" width="8" height="8" rx="2" />
-      <rect className="ri-f ri-b" x="13" y="13" width="8" height="8" rx="2" />
+      <rect className="ri-f" x="3" y="3" width="8" height="8" rx="2" />
+      <rect className="ri-f" x="13" y="13" width="8" height="8" rx="2" />
     </>
   ),
-  inbox: <path className="ri-f" d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />,
+  inbox: <path className="ri-f" d="M9.6 19.06A10 8.3 0 1 0 5.2 17.09C5.7 18.4 5 20 3.8 21.2 5.9 21 8 20.2 9.6 19.06Z" />,
   tickets: (
     <>
       <path className="ri-f" d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z" />
@@ -87,8 +84,8 @@ const GLYPHS: Partial<Record<RailIconKind, ReactNode>> = {
     <>
       <path className="ri-f" d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
       <circle className="ri-f" cx="9" cy="7" r="4" />
-      <path className="ri-b" d="M22 21v-2a4 4 0 0 0-3-3.87" />
-      <path className="ri-b" d="M16 3.13a4 4 0 0 1 0 7.75" />
+      <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+      <path d="M16 3.13a4 4 0 0 1 0 7.75" />
     </>
   ),
   knowledge: (
@@ -100,14 +97,13 @@ const GLYPHS: Partial<Record<RailIconKind, ReactNode>> = {
   'help-center': (
     <>
       <circle className="ri-f" cx="12" cy="12" r="10" />
-      <path className="ri-c" d="m5.4 5.4 3.8 3.8M14.8 9.2l3.8-3.8M14.8 14.8l3.8 3.8M9.2 14.8l-3.8 3.8" />
-      <circle className="ri-h" cx="12" cy="12" r="4" />
+      <path className="ri-c" d="M9.1 9a3 3 0 0 1 5.8 1c0 2-2.9 2.4-2.9 4M12 17.2v.01" />
     </>
   ),
   projects: (
     <>
       <path className="ri-f" d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" />
-      <path className="ri-c" d="M8 10v4M12 10v2M16 10v6" />
+      <path className="ri-c" d="M2 10.2h20" />
     </>
   ),
   team: (
@@ -115,7 +111,7 @@ const GLYPHS: Partial<Record<RailIconKind, ReactNode>> = {
       <path className="ri-f" stroke="none" d="M10 15H6a4 4 0 0 0-4 4v2h10.5a7 7 0 0 1-2.5-6Z" />
       <path d="M10 15H6a4 4 0 0 0-4 4v2" />
       <circle className="ri-f" cx="9" cy="7" r="4" />
-      <g className="ri-cog">
+      <g>
         <circle cx="18" cy="15" r="3" />
         <path d="m21.7 16.4-.9-.3M15.2 13.9l-.9-.3M16.6 18.7l.3-.9M19.1 12.2l.3-.9M19.6 18.7l-.4-1M16.8 12.3l-.4-1M14.3 16.6l1-.4M20.7 13.8l1-.4" />
       </g>
@@ -138,26 +134,20 @@ export function RailIcon({
   /** Drawn for a `kind` without a shape of its own above. */
   icon: LucideIcon;
   kind: RailIconKind;
-  /** The icon plays its animation each time this turns true (not on first load). */
+  /** This page is open: the icon is solid. */
   active: boolean;
   className?: string;
 }) {
-  const [play, setPlay] = useState({ n: 0, opening: false });
-  const was = useRef(active);
-  useEffect(() => {
-    if (active && !was.current) setPlay((p) => ({ n: p.n + 1, opening: true }));
-    was.current = active;
-  }, [active]);
+  const [hops, setHops] = useState(0);
   useEffect(() => {
     if (kind !== 'inbox') return;
-    const bounce = () => setPlay((p) => ({ n: p.n + 1, opening: false }));
-    window.addEventListener(BELL_RING_EVENT, bounce);
-    return () => window.removeEventListener(BELL_RING_EVENT, bounce);
+    const hop = () => setHops((n) => n + 1);
+    window.addEventListener(BELL_RING_EVENT, hop);
+    return () => window.removeEventListener(BELL_RING_EVENT, hop);
   }, [kind]);
   const glyph = GLYPHS[kind];
-  const state = `${play.n ? ' ri-play' : ''}${play.opening ? ' ri-opening' : ''}${active ? ' ri-on' : ''}`;
   return (
-    <span key={play.n} aria-hidden className={`ri ri-${kind}${state} shrink-0`}>
+    <span key={hops} aria-hidden className={`ri${hops ? ' ri-hop' : ''}${active ? ' ri-on' : ''} shrink-0`}>
       {glyph ? (
         <svg viewBox="0 0 24 24" className={`${className} overflow-visible`} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           {glyph}
@@ -169,112 +159,40 @@ export function RailIcon({
   );
 }
 
-// iOS-like spring: a quick overshoot that settles.
-const SPRING = 'var(--bounce)';
-
 const CSS = `
-.ri { display: inline-flex; transition: transform .38s ${SPRING} }
+.ri { display: inline-flex }
 /* Icons sit at fractional pixel positions. An animating icon is drawn on its own layer at the
    exact spot; without this, it snapped to whole pixels when the animation ended, so the icon
    seemed to jump up a hair. Keeping it on its own layer all the time stops that jump. */
 .ri svg { will-change: transform; backface-visibility: hidden }
-button:active > .ri { transform: scale(.86); transition-duration: .12s }
-.ri svg, .ri svg * { transform-box: fill-box; transform-origin: center }
 
 /* Hollow, then solid on the open page. --ri-cut is the colour of that page's row. */
 .ri { --ri-cut: #272729 }
 :root[data-theme="light"] .ri { --ri-cut: #f5f6f7 }
-.ri-f, .ri-h { fill: currentColor; fill-opacity: 0; transition: fill-opacity .26s ease }
+.ri-f, .ri-h { fill: currentColor; fill-opacity: 0; transition: fill-opacity .16s ease }
+.ri-c, .ri-bar { transition: stroke .16s ease, stroke-width .16s ease }
 .ri-h { fill: var(--ri-cut) }
-.ri-c, .ri-h { transition: fill-opacity .26s ease, stroke .26s ease }
-.ri-bar { transition: stroke-width .26s ease }
 .ri-on .ri-f, .ri-on .ri-h { fill-opacity: 1 }
 .ri-on .ri-c, .ri-on .ri-h { stroke: var(--ri-cut) }
 .ri-on .ri-bar { stroke-width: 3.2px }
-/* The weakest rule here, so a part's own movement wins; those add ri-fill themselves. */
-:where(.ri-opening.ri-on) .ri-f { animation: ri-fill .3s ease-out }
-@keyframes ri-fill { 0% { fill-opacity: 0 } }
 
-.ri-play svg { animation: ri-pop .5s ${SPRING} }
-@keyframes ri-pop { 0% { transform: scale(.7) } 100% { transform: none } }
+/* A message arrived: the chat bubble hops once, from its own size. */
+.ri-hop svg { animation: ri-hop .45s ease-in-out; transform-origin: 15% 85% }
+@keyframes ri-hop { 35% { transform: scale(1.14) rotate(-5deg) } }
 
-/* Dashboard: the four tiles pop in one after another */
-.ri-play.ri-dashboard svg { animation: none }
-.ri-play.ri-dashboard rect { animation: ri-tile .46s ${SPRING} both, ri-fill .3s ease-out }
-.ri-play.ri-dashboard rect:nth-child(2) { animation-delay: .06s }
-.ri-play.ri-dashboard rect:nth-child(3) { animation-delay: .12s }
-.ri-play.ri-dashboard rect:nth-child(4) { animation-delay: .18s }
-@keyframes ri-tile { 0% { transform: scale(.25); opacity: .2 } 100% { transform: none; opacity: 1 } }
-
-/* Automations: the two boxes slide out along the connector */
-.ri-play.ri-flows svg { animation: none }
-.ri-play.ri-flows .ri-a { animation: ri-flow-a .5s ${SPRING} both, ri-fill .3s ease-out }
-.ri-play.ri-flows .ri-b { animation: ri-flow-b .5s ${SPRING} .05s both, ri-fill .3s ease-out }
-.ri-play.ri-flows path { animation: ri-fade .35s ease-out both }
-@keyframes ri-flow-a { 0% { transform: translate(3px, 3px) scale(.7) } 100% { transform: none } }
-@keyframes ri-flow-b { 0% { transform: translate(-3px, -3px) scale(.7) } 100% { transform: none } }
-@keyframes ri-fade { 0% { opacity: 0 } 100% { opacity: 1 } }
-
-/* Live Inbox: the chat bubble pops up from its tail */
-.ri-play.ri-inbox svg { animation: ri-bubble .55s ${SPRING}; transform-origin: 15% 85% }
-@keyframes ri-bubble { 0% { transform: scale(.55) rotate(-14deg) } 100% { transform: none } }
-
-/* Tickets: a quick tilt, like a ticket being torn */
-.ri-play.ri-tickets svg { animation: ri-tilt .55s ease-out }
-@keyframes ri-tilt { 0% { transform: none } 30% { transform: rotate(-16deg) scale(1.1) } 65% { transform: rotate(7deg) } 100% { transform: none } }
-
-/* Reports: the bars grow up from the bottom */
-.ri-play.ri-reports svg { animation: none }
-.ri-play.ri-reports svg > .ri-bar { animation: ri-bar .5s ${SPRING} both; transform-origin: 50% 100% }
-.ri-play.ri-reports svg > :nth-child(3) { animation-delay: .07s }
-.ri-play.ri-reports svg > :nth-child(4) { animation-delay: .14s }
-@keyframes ri-bar { 0% { transform: scaleY(0) } 100% { transform: none } }
-
-/* Contacts: the two people hop, one after the other */
-.ri-play.ri-contacts svg { animation: none }
-.ri-play.ri-contacts svg > * { animation: ri-hop .5s ${SPRING} both, ri-fill .3s ease-out }
-.ri-play.ri-contacts svg > .ri-b { animation-delay: .09s }
-@keyframes ri-hop { 0% { transform: none; animation-timing-function: ease-out } 30% { transform: translateY(-3px) } 100% { transform: none } }
-
-/* Knowledge: the book opens */
-.ri-play.ri-knowledge svg { animation: ri-book .55s ${SPRING} }
-@keyframes ri-book { 0% { transform: scaleX(.15) } 100% { transform: none } }
-
-/* Help Center: the lifebuoy spins half a turn */
-.ri-play.ri-help-center svg { animation: ri-spin .7s ${SPRING} }
-@keyframes ri-spin { 0% { transform: rotate(-180deg) scale(.8) } 100% { transform: none } }
-
-/* Projects: the folder drops in and settles */
-.ri-play.ri-projects svg { animation: ri-drop .5s ${SPRING} }
-@keyframes ri-drop { 0% { transform: translateY(-6px) scale(.8) } 100% { transform: none } }
-
-/* Team: only the small gear turns */
-.ri-play.ri-team svg { animation: none }
-.ri-play.ri-team .ri-cog {
-  animation: ri-cog .7s ${SPRING} both; transform-box: view-box; transform-origin: 18px 15px
+/* The rows stay still when pressed. The highlight glides to the clicked one (RailPill). */
+.rail-row { transition: color .16s ease, background-color .16s ease }
+.rail-row:hover { transition-duration: .16s, 0s }
+.rail-pill {
+  position: absolute; left: 0; right: 0; top: 0; border-radius: 12px; pointer-events: none;
+  background: rgb(255 255 255 / .08); will-change: transform;
+  transition: transform .26s cubic-bezier(.3, .7, .2, 1)
 }
-@keyframes ri-cog { 0% { transform: rotate(-150deg) } 100% { transform: none } }
-
-/* Settings: the gear turns */
-.ri-play.ri-settings svg { animation: ri-gear .7s ${SPRING} }
-@keyframes ri-gear { 0% { transform: rotate(-120deg) scale(.85) } 100% { transform: none } }
-
-/* Notifications: the bell rings */
-.ri-play.ri-bell svg { animation: ri-ring .75s ease-out; transform-origin: 50% 8% }
-@keyframes ri-ring {
-  0% { transform: none } 15% { transform: rotate(18deg) } 30% { transform: rotate(-15deg) }
-  45% { transform: rotate(10deg) } 60% { transform: rotate(-6deg) } 75% { transform: rotate(3deg) }
-  100% { transform: none }
-}
-
-/* The highlight behind the page you are on fades in (colour only: moving the button itself
-   would shift its icon by a hair when the animation ends). */
-.rail-on { animation: rail-on .3s ease-out }
-@keyframes rail-on { 0% { background-color: transparent } }
+:root[data-theme="light"] .rail-pill { background: rgb(15 23 42 / .045) }
 
 @media (prefers-reduced-motion: reduce) {
-  .ri, .ri svg, .ri svg *, .rail-on { animation: none !important; transition: none !important }
-  button:active > .ri { transform: none }
+  .ri svg { animation: none !important }
+  .ri svg *, .rail-row, .rail-pill { transition: none !important }
 }
 `;
 

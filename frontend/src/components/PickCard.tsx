@@ -1,4 +1,6 @@
+import { useRef } from 'react';
 import { Loader2, Trash2, X } from 'lucide-react';
+import { HoverTips } from './HoverTips';
 import { PickMark } from './PickMark';
 
 /**
@@ -35,15 +37,16 @@ export function PickCard({
   onDelete?: () => void;
   onStop: () => void;
 }) {
+  const ref = useRef<HTMLDivElement>(null);
   const round = 'apple-press w-7 h-7 rounded-full flex items-center justify-center shrink-0 disabled:opacity-35';
   return (
-    <div className="pick-card inline-flex items-center h-9 max-md:h-[34px] rounded-full border shrink-0" data-open={selecting}>
+    <div ref={ref} className="pick-card inline-flex items-center h-9 max-md:h-[34px] rounded-full border shrink-0" data-open={selecting}>
       <button
         type="button"
         disabled={(!selecting && disabled) || busy !== undefined}
         onClick={selecting ? onToggleAll : onStart}
         aria-label={selecting ? (all ? 'Clear selection' : allLabel) : `Select ${what}`}
-        title={selecting ? undefined : `Select ${what}`}
+        data-tip={selecting ? undefined : `Select ${what}`}
         className="apple-press inline-flex items-center h-full px-[8px] rounded-full text-[12.5px] font-medium text-zinc-200 disabled:opacity-40"
       >
         <PickMark on={!selecting || all} some={selecting && !all && count > 0} />
@@ -62,7 +65,7 @@ export function PickCard({
                 disabled={count === 0 || busy !== undefined}
                 onClick={onDelete}
                 aria-label={`Delete selected ${what}`}
-                title="Delete selected"
+                data-tip="Delete selected"
                 className={`${round} bg-rose-500/15 hover:bg-rose-500/25 text-rose-400`}
               >
                 {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
@@ -73,7 +76,7 @@ export function PickCard({
               disabled={busy !== undefined}
               onClick={onStop}
               aria-label="Stop selecting"
-              title="Done"
+              data-tip="Done"
               className={`${round} bg-white/[0.08] hover:bg-white/[0.14] text-zinc-300`}
             >
               <X className="w-3.5 h-3.5" />
@@ -81,6 +84,7 @@ export function PickCard({
           </span>
         </span>
       </span>
+      <HoverTips within={ref} />
     </div>
   );
 }

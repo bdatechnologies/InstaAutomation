@@ -1,6 +1,6 @@
 import { flushSync } from 'react-dom';
 import { api, getProjectId, holdAnswersDuring, stillness } from './api';
-import { chatListPath } from './chatListCache';
+import { savedChatList, TOP_PATH, type TopOfList } from './chatListCache';
 
 /**
  * The iPhone "zoom" between a row (a contact, a ticket, an automation) and what it opens (its chat,
@@ -17,8 +17,8 @@ import { chatListPath } from './chatListCache';
 const WAIT_MS = 90;
 const ROW = 'zoom-row';
 
-let preload: { key: string; at: number; data: Promise<unknown> } | null = null;
-let list: { project: number | null; until: number; data: Promise<unknown> } | null = null;
+let preload: { key: string; until: number; data: Promise<unknown> } | null = null;
+let list: { project: number | null; until: number; data: Promise<TopOfList | null> } | null = null;
 const keyOf = (id: string) => `${getProjectId()}:${id}`;
 
 /** Reading a long answer takes a moment too, so it is held once more: the zoom may have begun. */
@@ -28,10 +28,18 @@ const load = (path: string): Promise<unknown> =>
     .catch(() => null)
     .then((data) => stillness(true).then(() => data));
 
-/** Ask for the Inbox's chat list ahead of the Inbox itself, which takes it if it's opened by then. */
+/** The top of the Inbox's chat list. */
+export const loadTopOfList = (): Promise<TopOfList | null> =>
+  api(TOP_PATH, {}, true)
+    .then(async (r) => (r.ok ? { rows: await r.json(), totals: r.headers.get('X-Chat-Totals') } : null))
+    .catch(() => null)
+    .then((data) => stillness(true).then(() => data));
+
+/** Ask for that ahead of the Inbox itself, which takes it if it's opened by then. */
 export function preloadList(forMs = 3000) {
   const project = getProjectId();
-  list = { project, until: Date.now() + forMs, data: load(project === null ? '/api/inbox/threads' : chatListPath(project)) };
+  if (project !== null && savedChatList(project)) return; // the Inbox shows the list it had, then refreshes it once
+  list = { project, until: Date.now() + forMs, data: loadTopOfList() };
 }
 
 /** Signing out: nothing loaded ahead is left for the next person. */
@@ -42,14 +50,13 @@ export function forgetPreloads() {
 }
 
 /** Start loading a chat as the row is pressed. Not yet "seen": the Inbox does that on opening. */
-export function preloadChat(id: string, withList = true) {
-  const at = Date.now();
-  preload = { key: keyOf(id), at, data: load(`/api/inbox/threads/${id}?limit=100&seen=false`) };
+export function preloadChat(id: string, withList = true, forMs = 3000) {
+  preload = { key: keyOf(id), until: Date.now() + forMs, data: load(`/api/inbox/threads/${id}?limit=100&seen=false`) };
   if (withList) preloadList();
 }
 
-/** The Inbox's chat list, asked for along with the chat. */
-export function takePreloadedList(): Promise<unknown> | null {
+/** The top of the chat list, asked for along with the chat. */
+export function takePreloadedList(): Promise<TopOfList | null> | null {
   const l = list;
   list = null;
   return l && l.project === getProjectId() && Date.now() < l.until ? l.data : null;
@@ -59,7 +66,7 @@ export function takePreloadedList(): Promise<unknown> | null {
 export function takePreloadedChat(id: string): Promise<unknown> | null {
   const p = preload;
   preload = null;
-  return p && p.key === keyOf(id) && Date.now() - p.at < 3000 ? p.data : null;
+  return p && p.key === keyOf(id) && Date.now() < p.until ? p.data : null;
 }
 
 let flow: { id: number; at: number; data: Promise<unknown> } | null = null;
@@ -106,7 +113,11 @@ const isPhone = () => window.innerWidth < 768;
 export const landingAt = () => (landing ? left.top : null);
 let landing = false;
 
-let left = { row: '', top: 0 }; // how far the list was scrolled when a row was opened
+/** How far the list was scrolled when a row was opened, and how far below its top that row was. */
+let left = { row: '', top: 0, at: 0 };
+
+/** Lists note the real heights of their rows here, just before one of them opens. */
+export const beforeOpening = new Set<() => void>();
 
 function run(direction: 'open' | 'back', update: () => void | Promise<void>, instant: () => void) {
   const root = document.documentElement;
@@ -153,9 +164,11 @@ function zoomIntoRow(rowId: string, page: () => void) {
   };
   document.querySelectorAll(`.${ROW}`).forEach((el) => el.classList.remove(ROW));
   const row = rowOf(rowId);
+  beforeOpening.forEach((note) => note());
+  const list = scroller();
+  left = { row: rowId, top: list?.scrollTop ?? 0, at: row && list ? row.getBoundingClientRect().top - list.getBoundingClientRect().top : 0 };
   row?.classList.add(ROW);
   markParts(row);
-  left = { row: rowId, top: scroller()?.scrollTop ?? 0 };
   document.documentElement.dataset.zoomTo = rowId.startsWith('f:') ? 'editor' : 'chat';
   run(
     'open',
@@ -176,7 +189,7 @@ export function zoomBackToRow(chatId: string | null, rowId: string, show: () => 
   const target = current === chatId ? rowId : rowId.startsWith('c:') ? `c:${current}` : '';
   document.documentElement.dataset.zoomParts = target.startsWith('c:') ? 'face name' : target.startsWith('f:') ? 'name' : '';
   document.documentElement.dataset.zoomTo = rowId.startsWith('f:') ? 'editor' : 'chat';
-  if (left.row !== rowId) left = { row: '', top: 0 };
+  if (left.row !== rowId) left = { row: '', top: 0, at: 0 };
   const land = () => {
     comingBack = true;
     landing = left.row === target; // someone else can be anywhere in the list
@@ -184,8 +197,14 @@ export function zoomBackToRow(chatId: string | null, rowId: string, show: () => 
     comingBack = landing = false;
     const row = target ? rowOf(target) : null;
     const list = scroller();
+    // Drawn for good: left to the browser, they were a guessed height for one frame as the zoom
+    // ended, and the whole list jumped by a pixel.
+    list?.querySelectorAll('.list-block:has(> *)').forEach((block) => block.setAttribute('data-landed', ''));
     if (row && list) {
       if (left.row === rowId) list.scrollTop = left.top;
+      // The rows above are only guessed heights: put this one back exactly where it was.
+      const off = left.row === target ? row.getBoundingClientRect().top - list.getBoundingClientRect().top - left.at : 0;
+      if (off && Math.abs(off) < 40) list.scrollTop += off;
       const [r, l] = [row.getBoundingClientRect(), list.getBoundingClientRect()];
       if (r.top < l.top || r.bottom > l.bottom) row.scrollIntoView({ block: 'center' });
     }

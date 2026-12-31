@@ -1,11 +1,13 @@
 """Unanswered questions: grouping repeats, ignoring noise, and drafting answers for them."""
 
+import asyncio
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from functools import lru_cache
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -70,15 +72,46 @@ async def clear_answered(
         await db.execute(delete(BotMiss).where(BotMiss.id.in_(done[start : start + 500])))
 
 
-def group_misses(misses: list[BotMiss]) -> list[dict[str, Any]]:
+# More different wordings than a team could ever go through; keeps the count quick.
+MAX_WORDINGS = 20_000
+
+
+async def all_miss_groups(db: AsyncSession, project_id: int) -> list[dict[str, Any]]:
+    """Every unanswered question, grouped. The database adds up repeats of the same words."""
+    rows = (
+        await db.execute(
+            select(
+                BotMiss.question_key,
+                BotMiss.question,
+                BotMiss.channel,
+                func.max(BotMiss.created_at_ms).label("created_at_ms"),
+                func.count(BotMiss.id).label("times"),
+            )
+            .where(BotMiss.project_id == project_id, BotMiss.ignored.is_(False))
+            .group_by(BotMiss.question_key, BotMiss.question, BotMiss.channel)
+            .order_by(func.max(BotMiss.id).desc())
+            .limit(MAX_WORDINGS)
+        )
+    ).all()
+    return await asyncio.to_thread(group_misses, rows)  # others aren't kept waiting
+
+
+@lru_cache(maxsize=MAX_WORDINGS)
+def _about(question: str) -> frozenset[str] | None:
+    """What it asks about; None when there is nothing to answer."""
+    return None if asks_nothing(question) else meaning(question)
+
+
+def group_misses(misses: Iterable[Any]) -> list[dict[str, Any]]:
     """Group rows that ask the same thing, most-asked first (then most recent). Requests for a
     person ("raise a ticket") are left out: there is no answer to write."""
     groups: dict[object, dict[str, Any]] = {}
     for m in misses:  # newest first
         key = m.question_key or question_key(m.question)
-        if asks_nothing(m.question):
+        about = _about(m.question)
+        if about is None:
             continue
-        same = meaning(m.question) or key
+        same = about or key
         g = groups.get(same)
         if g is None:
             g = groups[same] = {
@@ -90,7 +123,7 @@ def group_misses(misses: list[BotMiss]) -> list[dict[str, Any]]:
                 "channels": [],
                 "last_at_ms": m.created_at_ms,
             }
-        g["count"] += 1
+        g["count"] += getattr(m, "times", 1)
         if key not in g["keys"]:
             g["keys"].append(key)
         if m.question not in g["phrasings"] and len(g["phrasings"]) < 10:

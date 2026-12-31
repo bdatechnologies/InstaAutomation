@@ -15,6 +15,7 @@ import { InfoTip } from './SettingsUi';
 import { PageTour, TourButton, useTour, type TourStep } from './PageTour';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Unfold } from './Unfold';
+import { HoverTips } from './HoverTips';
 import OverlayScrollbar from './OverlayScrollbar';
 import { SearchHints } from './SearchHints';
 import { searchQas } from '../utils/searchQas';
@@ -93,7 +94,8 @@ const input =
   'w-full min-h-[44px] md:min-h-0 bg-black/20 border border-white/[0.08] rounded-xl px-3 py-2 text-base md:text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-white/[0.2]';
 const primaryBtn =
   'inline-flex items-center gap-2 min-h-[44px] md:min-h-0 bg-white hover:bg-zinc-200 text-[#0a0a0a] font-medium text-sm px-5 py-2 rounded-full disabled:opacity-50';
-const iconBtn = 'p-2 rounded-full text-zinc-400 hover:text-white hover:bg-white/[0.07]';
+const iconBtn =
+  'p-2 rounded-full text-zinc-400 hover:text-white hover:bg-white/[0.13] active:bg-white/[0.18] transition-colors duration-150';
 
 const KNOWLEDGE_TOUR: TourStep[] = [
   {
@@ -116,14 +118,14 @@ const KNOWLEDGE_TOUR: TourStep[] = [
     body: 'Questions the bot couldn\'t answer and passed to your team, most-asked first. Answer one once and the bot knows it next time. Checking this every few days is the best way to make the bot smarter.',
   },
   {
-    target: 'rules',
-    title: 'Bot rules',
-    body: 'Tell the bot how to behave, like briefing a new teammate: its tone, topics to avoid, when to hand over to a person. Prices and other facts still come only from your knowledge.',
-  },
-  {
     target: 'test',
     title: 'Test the bot',
     body: 'Ask a question the way a customer would. You see the reply and where it came from. Nothing is sent to anyone, so test as much as you like.',
+  },
+  {
+    target: 'rules',
+    title: 'Bot rules',
+    body: 'Tell the bot how to behave, like briefing a new teammate: its tone, topics to avoid, when to hand over to a person. Prices and other facts still come only from your knowledge.',
   },
   {
     target: 'batch',
@@ -146,10 +148,14 @@ const SOURCE_LABEL: Record<string, string> = {
 };
 
 const SEARCH_HINTS = ['Questions', 'Other wordings', 'Answers'];
+/** Short, so they fit on a phone. */
+const TEST_HINTS = ['Ask like a customer…', 'Is delivery free?', 'What are your hours?', 'Can I get a refund?', 'Do you offer discounts?'];
+const TEST_AGAIN = ['Ask another question…'];
 /** A shorter list is seen at a glance. */
 const SEARCH_FROM = 6;
 
 const qaId = (qa: { id: number }) => qa.id;
+const docId = (d: { id: number }) => d.id;
 
 export function KnowledgePage({
   projectId,
@@ -206,6 +212,19 @@ export function KnowledgePage({
   const [wholeSite, setWholeSite] = useState(true);
   const [openSites, setOpenSites] = useState<Set<number>>(new Set());
   const fileRef = useRef<HTMLInputElement>(null);
+  const docsRef = useRef<HTMLElement>(null);
+  const qaRef = useRef<HTMLElement>(null);
+
+  // The cards show together, once each knows its size: one by one they pushed each other down.
+  const [rulesIn, setRulesIn] = useState(false);
+  const [missesIn, setMissesIn] = useState(false);
+  const [waitedEnough, setWaitedEnough] = useState(false);
+  useEffect(() => {
+    const t = window.setTimeout(() => setWaitedEnough(true), 4000);
+    return () => window.clearTimeout(t);
+  }, []);
+  const rulesReady = useCallback(() => setRulesIn(true), []);
+  const missesReady = useCallback(() => setMissesIn(true), []);
 
   const load = useCallback(async () => {
     try {
@@ -522,23 +541,63 @@ export function KnowledgePage({
   );
 
   const testCard = (
-    <form onSubmit={runTest} className={card} data-tour="test">
-      <div className="flex items-center justify-between gap-2">
-        <div className="text-[15px] font-semibold tracking-[-0.015em] text-white">Test the bot</div>
-        {turns.length > 0 && (
+    <form onSubmit={runTest} className={`${card} @container`} data-tour="test">
+      {/* One line, as tall as the Q&A card beside it. In a narrow card the question gets its own. */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2.5">
+        <div className="flex items-center gap-1.5 min-h-[36px] shrink-0">
+          <div className="text-[15px] font-semibold tracking-[-0.015em] text-white">Test the bot</div>
+          <InfoTip
+            text={
+              ai.chatbot
+                ? 'See what a customer would get. Nothing is sent to anyone.'
+                : 'AI is off in the chatbot, so this answers only from your knowledge, like the real bot. Nothing is sent to anyone.'
+            }
+          />
+        </div>
+        <div className="flex items-center gap-2 w-full @sm:w-auto @sm:flex-1 @sm:min-w-0">
+          <div className="relative flex-1 min-w-0">
+          <input
+            value={testQuestion}
+            onChange={(e) => setTestQuestion(e.target.value)}
+            aria-label="A question to test the bot with"
+            maxLength={1000}
+            className="w-full min-h-[36px] bg-black/20 border border-white/[0.08] rounded-full px-4 py-1.5 text-base md:text-sm text-white focus:outline-none focus:border-white/[0.2]"
+          />
+          {!testQuestion && (
+            <SearchHints
+              key={turns.length ? 'again' : 'first'}
+              words={turns.length ? TEST_AGAIN : TEST_HINTS}
+              className="left-[17px] right-3 text-base md:text-sm"
+            />
+          )}
+          </div>
           <button
-            type="button"
-            onClick={() => setTurns([])}
             disabled={testing}
-            className="text-xs px-3 py-1.5 -my-1 rounded-full text-zinc-300 hover:bg-white/[0.07] disabled:opacity-50"
+            className="inline-flex items-center justify-center min-w-[60px] min-h-[36px] px-4 rounded-full bg-white hover:bg-zinc-200 text-[#0a0a0a] font-medium text-sm shrink-0 disabled:opacity-50"
           >
-            Start over
+            {testing ? <Loader2 className="w-4 h-4 animate-spin" aria-label="Asking" /> : 'Ask'}
           </button>
-        )}
+        </div>
       </div>
+      {testResult && (
+        <div className="space-y-2">
+          <div className="flex items-start justify-between gap-3">
+            <div className="text-sm font-medium text-white break-words min-w-0">{turns[turns.length - 1].question}</div>
+            <button
+              type="button"
+              onClick={() => setTurns([])}
+              disabled={testing}
+              className="text-xs px-3 py-1.5 -my-1 -mr-2 shrink-0 rounded-full text-zinc-300 hover:bg-white/[0.07] disabled:opacity-50"
+            >
+              Start over
+            </button>
+          </div>
+          {testAnswer(testResult)}
+        </div>
+      )}
       {turns.length > 1 && (
-        <div className="max-h-60 overflow-y-auto no-scrollbar space-y-3">
-          {turns.slice(0, -1).map((t, i) => (
+        <div className="max-h-60 overflow-y-auto no-scrollbar space-y-3 border-t border-white/[0.06] pt-3">
+          {turns.slice(0, -1).reverse().map((t, i) => (
             <div key={i} className="text-xs space-y-1">
               <div className="text-zinc-200 break-words">{t.question}</div>
               <div className="text-zinc-400 line-clamp-2 break-words">
@@ -548,31 +607,10 @@ export function KnowledgePage({
           ))}
         </div>
       )}
-      {!turns.length && (
-        <p className="text-xs text-zinc-400">
-          {ai.chatbot
-            ? 'See what a customer would get. Nothing is sent to anyone.'
-            : 'AI is off in the chatbot, so this answers only from your knowledge, like the real bot. Nothing is sent to anyone.'}
-        </p>
-      )}
-      {testResult && <div className="text-sm font-medium text-white break-words">{turns[turns.length - 1].question}</div>}
-      {testResult && testAnswer(testResult)}
-      <div className="flex gap-2">
-        <input
-          value={testQuestion}
-          onChange={(e) => setTestQuestion(e.target.value)}
-          placeholder={turns.length ? 'Ask a follow-up, or something new…' : 'Ask something a customer might ask…'}
-          aria-label="A question to test the bot with"
-          maxLength={1000}
-          className={input}
-        />
-        <button disabled={testing} className={`${primaryBtn} shrink-0`}>
-          {testing ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Ask'}
-        </button>
-      </div>
     </form>
   );
 
+  const ready = waitedEnough || ((project !== null || loadFailed) && rulesIn && missesIn);
   const isOpen = qasExpanded || typeof editingId === 'number';
   const unhelpfulCount = qas.filter(isUnhelpful).length;
   const staleCount = qas.filter((q) => q.stale).length;
@@ -597,7 +635,10 @@ export function KnowledgePage({
         <h2 className="page-title text-white">
           Knowledge <span className="text-zinc-500 font-normal">· {project?.name}</span>
         </h2>
-        <TourButton onClick={tour.start} />
+        {/* The project's name comes in before it. */}
+        <div className={project === null && !loadFailed ? 'invisible' : ''}>
+          <TourButton onClick={tour.start} />
+        </div>
       </div>
 
       {loadFailed && (
@@ -627,7 +668,16 @@ export function KnowledgePage({
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+      <div className="relative">
+      {!ready && (
+        <div className="absolute inset-x-0 top-0 grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+          <BoneRows count={5} lead="none" label="Loading knowledge" />
+          <div className="max-lg:hidden">
+            <BoneRows count={5} lead="none" label="Loading bot rules" />
+          </div>
+        </div>
+      )}
+      <div className={`grid grid-cols-1 lg:grid-cols-2 gap-4 items-start ${ready ? '' : 'invisible'}`}>
         <div className="space-y-4">
       {templatesOpen && (
         <KnowledgeTemplates
@@ -641,7 +691,7 @@ export function KnowledgePage({
           }}
         />
       )}
-      <section className={`${card} @container`} data-tour="qa">
+      <section ref={qaRef} className={`${card} @container`} data-tour="qa">
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2.5">
           {qas.length > 0 ? (
             <button
@@ -692,7 +742,7 @@ export function KnowledgePage({
               <button
                 type="button"
                 aria-label="Templates"
-                title="Templates"
+                data-tip="Templates: common questions to fill in"
                 onClick={() => setTemplatesOpen(true)}
                 className="inline-flex items-center justify-center gap-1.5 text-xs min-w-[36px] min-h-[36px] px-2.5 sm:px-3 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100"
               >
@@ -702,7 +752,7 @@ export function KnowledgePage({
               <button
                 type="button"
                 aria-label="Bulk paste"
-                title="Bulk paste"
+                data-tip="Bulk paste: add many at once"
                 onClick={() => openBulk()}
                 className="inline-flex items-center justify-center gap-1.5 text-xs min-w-[36px] min-h-[36px] px-2.5 sm:px-3 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100"
               >
@@ -712,7 +762,7 @@ export function KnowledgePage({
               <button
                 type="button"
                 aria-label="Add Q&A"
-                title="Add Q&A"
+                data-tip="Add Q&A"
                 onClick={() => openEditor(null)}
                 className="inline-flex items-center justify-center gap-1.5 text-xs min-w-[36px] min-h-[36px] px-2.5 sm:px-3 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100"
               >
@@ -827,7 +877,7 @@ export function KnowledgePage({
                     type="button"
                     role="radio"
                     aria-checked={audience === a.value}
-                    title={a.hint}
+                    data-tip={a.hint}
                     onClick={() => setAudience(a.value)}
                     className={`inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-full border transition-colors ${
                       audience === a.value
@@ -855,7 +905,7 @@ export function KnowledgePage({
         {qas.length > 0 && (() => {
           return (
             <div
-              aria-hidden={!isOpen}
+              ref={(el) => el?.toggleAttribute('inert', !isOpen)} // folded: the Tab key skips it too
               style={{ transitionTimingFunction: 'var(--fold)' }}
               className={`grid -mt-4 transition-[grid-template-rows,opacity] duration-300 motion-reduce:transition-none ${
                 isOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
@@ -906,10 +956,10 @@ export function KnowledgePage({
                         <QaStats qa={qa} />
                       </div>
                       <div className="flex shrink-0 items-start">
-                        <button aria-label="Edit" title="Edit" onClick={() => openEditor(qa)} className={iconBtn}>
+                        <button aria-label="Edit" data-tip="Edit" onClick={() => openEditor(qa)} className={iconBtn}>
                           <Pencil className="w-4 h-4" />
                         </button>
-                        <button aria-label="Delete" title="Delete" onClick={() => deleteQa(qa)} className={`${iconBtn} hover:text-rose-400`}>
+                        <button aria-label="Delete" data-tip="Delete" onClick={() => deleteQa(qa)} className={`${iconBtn} hover:text-rose-400`}>
                           <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
@@ -922,7 +972,6 @@ export function KnowledgePage({
             </div>
           );
         })()}
-        {project === null && !loadFailed && <BoneRows count={3} lead="none" boxed={false} label="Loading knowledge" />}
         {(project !== null || loadFailed) && qas.length === 0 && editingId === null && !templatesOpen && (
           <EmptyState
             small
@@ -932,18 +981,18 @@ export function KnowledgePage({
             action={{ label: 'Start from a template', onClick: () => setTemplatesOpen(true) }}
           />
         )}
+        <HoverTips within={qaRef} />
       </section>
 
-      <section className={card} data-tour="docs">
+      <section ref={docsRef} className={card} data-tour="docs">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
-            <div className="text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 truncate">Documents &amp; URLs ({docs.length})</div>
+            <div className="text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 truncate">Documents &amp; URLs ({docs.length.toLocaleString()})</div>
             <InfoTip text="Upload PDF, Word, Excel, PowerPoint, CSV, text or web page files (.pdf, .docx, .xlsx, .pptx, .csv, .txt, .md, .html), up to 10 MB each, or add a public URL. Use Update file or Sync now whenever you edit them." />
           </div>
           <label
-            title="Upload file"
-            aria-label="Upload file"
-            className={`inline-flex items-center justify-center gap-1.5 text-xs min-w-[36px] min-h-[36px] px-2.5 sm:px-3 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100 cursor-pointer shrink-0 ${uploading ? 'opacity-50 pointer-events-none' : ''}`}
+            data-tip="Add a file for the bot to read"
+            className={`relative inline-flex items-center justify-center gap-1.5 text-xs min-w-[36px] min-h-[36px] px-2.5 sm:px-3 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100 cursor-pointer shrink-0 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-white/40 ${uploading ? 'opacity-50 pointer-events-none' : ''}`}
           >
             {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
             <span className="hidden sm:inline">Upload</span>
@@ -951,7 +1000,8 @@ export function KnowledgePage({
               ref={fileRef}
               type="file"
               accept={FILE_TYPES}
-              className="hidden"
+              aria-label="Upload file"
+              className="sr-only"
               onChange={(e) => {
                 const f = e.target.files?.[0];
                 if (f) void upload(f);
@@ -998,9 +1048,9 @@ export function KnowledgePage({
             <InfoTip text="Works on public HTML pages or .txt/.md files. Pages behind a login or 100% client-side JS can’t be read—upload a file or paste Q&As for those." />
           </div>
         </form>
-        <div className="divide-y divide-[#262629] inset-lines [--line:26px] [--line-end:0px]">
-          {docs.map((d) => (
-            <div key={d.id} className="py-2.5">
+        <div data-zoom-scroll className="doc-list lined inset-lines [--line:26px] [--line-end:0px] max-h-[420px] overflow-y-auto no-scrollbar relative pr-1">
+          <ListBlocks name="documents" items={docs} idOf={docId} list="all" row={(d) => (
+            <div key={d.id} className="py-2.5 border-t border-[#262629]">
             <div className="flex items-center gap-3 justify-between">
               <div className="flex items-center gap-2.5 min-w-0">
                 {d.source_url ? (
@@ -1039,7 +1089,7 @@ export function KnowledgePage({
                   <button
                     type="button"
                     aria-label={`Sync ${d.filename}`}
-                    title="Sync latest changes from URL"
+                    data-tip="Read the latest version of the link"
                     disabled={siteBusy(d)}
                     onClick={() => void syncDocNow(d)}
                     className="inline-flex items-center justify-center gap-1.5 text-xs min-w-[34px] min-h-[34px] px-2 sm:px-2.5 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100 disabled:opacity-40"
@@ -1049,16 +1099,16 @@ export function KnowledgePage({
                   </button>
                 ) : (
                   <label
-                    aria-label={`Update ${d.filename}`}
-                    title="Upload a newer version of this file"
-                    className="inline-flex items-center justify-center gap-1.5 text-xs min-w-[34px] min-h-[34px] px-2 sm:px-2.5 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100 cursor-pointer"
+                    data-tip="Upload a newer version"
+                    className="relative inline-flex items-center justify-center gap-1.5 text-xs min-w-[34px] min-h-[34px] px-2 sm:px-2.5 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100 cursor-pointer has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-white/40"
                   >
                     <Upload className="w-3.5 h-3.5" />
                     <span className="hidden sm:inline">Update file</span>
                     <input
                       type="file"
                       accept={FILE_TYPES}
-                      className="hidden"
+                      aria-label={`Update file ${d.filename}`}
+                      className="sr-only"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
                         e.target.value = '';
@@ -1067,7 +1117,7 @@ export function KnowledgePage({
                     />
                   </label>
                 )}
-                <button aria-label={`Remove ${d.filename}`} title="Remove" onClick={() => deleteDoc(d)} className={`${iconBtn} hover:text-rose-400`}>
+                <button aria-label={`Remove ${d.filename}`} data-tip="Remove" onClick={() => deleteDoc(d)} className={`${iconBtn} hover:text-rose-400`}>
                   <Trash2 className="w-4 h-4" />
                 </button>
               </div>
@@ -1082,23 +1132,26 @@ export function KnowledgePage({
               />
             )}
             </div>
-          ))}
+          )} />
+          <OverlayScrollbar keep="knowledge.docs" />
         </div>
+        <HoverTips within={docsRef} />
       </section>
           <div data-tour="unanswered">
-            <UnansweredQuestions learned={qas.length - learning} onAdded={load} onOpenHelpArticle={onOpenHelpArticle} />
+            <UnansweredQuestions onReady={missesReady} learned={project === null ? null : qas.length - learning} onAdded={load} onOpenHelpArticle={onOpenHelpArticle} />
           </div>
         </div>
 
         <div className="space-y-4">
-          <div data-tour="rules">
-            <BotRulesCard key={`rules-${projectId}`} />
-          </div>
           {testCard}
+          <div data-tour="rules">
+            <BotRulesCard key={`rules-${projectId}`} onReady={rulesReady} />
+          </div>
           <div data-tour="batch">
             <BatchTestCard key={`batch-${projectId}`} />
           </div>
         </div>
+      </div>
       </div>
       <ConfirmDialog
         open={confirmDel !== null}
@@ -1232,7 +1285,7 @@ function SitePages({
       role="checkbox"
       aria-checked={checked}
       aria-label={label}
-      title={checked ? 'Leave this page out' : 'Read this page again'}
+      data-tip={checked ? 'Leave this page out' : 'Read this page again'}
       disabled={busyUrl !== null}
       onClick={() => onSet(url, !checked)}
       className={`w-4 h-4 shrink-0 rounded-[5px] border flex items-center justify-center disabled:opacity-50 ${

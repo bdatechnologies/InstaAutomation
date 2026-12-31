@@ -64,7 +64,7 @@ function Avatar({ person, size = 'md' }: { person: TeamPerson; size?: 'sm' | 'md
   const box = size === 'md' ? 'w-8 h-8 text-[12px]' : 'w-7 h-7 text-[11px]';
   return (
     <span
-      title={problem ? `${person.display_name} (${problem})` : person.display_name}
+      data-tip={problem ? `${person.display_name} (${problem})` : person.display_name}
       className={`team-av relative ${box} shrink-0 rounded-full inline-flex`}
     >
       <span className="w-full h-full rounded-full overflow-hidden inline-flex items-center justify-center font-medium tracking-wide text-white bg-gradient-to-b from-[#a9aeb7] to-[#858a93]">

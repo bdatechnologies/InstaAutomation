@@ -304,7 +304,7 @@ const SEARCH_HINTS = ['Names', 'Email addresses', 'Usernames'];
 const contactId = (c: ContactItem) => c.subscriber_id;
 
 /** What was on screen when a chat was opened, for coming back from it. */
-let left: { projectId: number | null; channel: ChannelId; tag: string; date: DateFilterState } | null = null;
+let left: { projectId: number | null; channel: ChannelId; tag: string; date: DateFilterState; search: string; overview: Overview | null } | null = null;
 
 /** Everyone who chatted with the project, Apple Contacts style. Clicking opens their chat. */
 export function ContactsPage({
@@ -367,7 +367,8 @@ export function ContactsPage({
   useEffect(() => {
     if (contacts.length >= MOST_LISTED) setBig(true);
   }, [contacts]);
-  const [overview, setOverview] = useState<Overview | null>(null);
+  // Back from a chat with the same search: its numbers right away, not those of the 5,000 listed.
+  const [overview, setOverview] = useState<Overview | null>(was?.search === search ? was.overview : null);
   const within = new URLSearchParams({
     ...(tag && { tag }),
     ...(period && { from_ms: String(period[0]), to_ms: String(period[1]) }),
@@ -545,7 +546,7 @@ export function ContactsPage({
       toggle(id);
       return;
     }
-    left = { projectId, channel, tag, date: dateFilter };
+    left = { projectId, channel, tag, date: dateFilter, search, overview };
     onOpen(id);
   };
   const onPress = useCallback((id: string) => pressRef.current(id), []);

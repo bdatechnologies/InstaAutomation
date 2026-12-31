@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api';
 import { INBOX_MESSAGE_EVENT } from '../inboxNotify';
+import { CHANNEL_COLORS } from './ChannelDot';
+import { ChannelLines } from './ChannelLines';
 
 /** Building blocks of Settings → Channels: iOS-style tiles, pills, a segmented switch and live graphs. */
 
@@ -24,14 +26,6 @@ export interface ChannelStats {
   now_ms: number;
   channels: Record<ChannelKey, ChannelSeries>;
 }
-
-export const CHANNEL_COLORS: Record<ChannelKey, string> = {
-  instagram: '#ff375f',
-  whatsapp: '#30d158',
-  telegram: '#2aabee',
-  web: '#0a84ff',
-  email: '#ff9f0a',
-};
 
 export const CHANNEL_NAMES: Record<ChannelKey, string> = {
   instagram: 'Instagram',
@@ -201,176 +195,14 @@ export function sinceLabel(stats: ChannelStats): string {
   return `since ${start.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}`;
 }
 
-/** Smooth path through the points that never dips below the baseline (monotone cubic). */
-function smoothPath(pts: { x: number; y: number }[]): string {
-  if (!pts.length) return '';
-  if (pts.length === 1) return `M${pts[0].x},${pts[0].y}`;
-  const n = pts.length;
-  const dx: number[] = [];
-  const slope: number[] = [];
-  for (let i = 0; i < n - 1; i++) {
-    dx.push(pts[i + 1].x - pts[i].x);
-    slope.push((pts[i + 1].y - pts[i].y) / (dx[i] || 1));
-  }
-  const t: number[] = [slope[0]];
-  for (let i = 1; i < n - 1; i++) {
-    t.push(slope[i - 1] * slope[i] <= 0 ? 0 : (slope[i - 1] + slope[i]) / 2);
-  }
-  t.push(slope[n - 2]);
-  for (let i = 0; i < n - 1; i++) {
-    if (slope[i] === 0) {
-      t[i] = 0;
-      t[i + 1] = 0;
-      continue;
-    }
-    const a = t[i] / slope[i];
-    const b = t[i + 1] / slope[i];
-    const h = a * a + b * b;
-    if (h > 9) {
-      const k = 3 / Math.sqrt(h);
-      t[i] = k * a * slope[i];
-      t[i + 1] = k * b * slope[i];
-    }
-  }
-  let d = `M${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`;
-  for (let i = 0; i < n - 1; i++) {
-    const h = dx[i] / 3;
-    d += ` C${(pts[i].x + h).toFixed(1)},${(pts[i].y + t[i] * h).toFixed(1)} ${(pts[i + 1].x - h).toFixed(1)},${(
-      pts[i + 1].y -
-      t[i + 1] * h
-    ).toFixed(1)} ${pts[i + 1].x.toFixed(1)},${pts[i + 1].y.toFixed(1)}`;
-  }
-  return d;
-}
-
-/**
- * Smooth area graph with a hover readout and a pulsing "now" dot.
- * `values` is what's drawn; `detail` gives the tooltip line for a bucket.
- */
-export function LiveGraph({
-  values,
-  starts,
-  range,
-  color,
-  height = 120,
-  detail,
-  axis = true,
-  pulse = 0,
-  testId,
-}: {
-  values: number[];
-  starts: number[];
-  range: StatRange;
-  color: string;
-  height?: number;
-  detail: (i: number) => string;
-  axis?: boolean;
-  pulse?: number;
-  testId?: string;
-}) {
-  const id = `g${useId().replace(/:/g, '')}`;
-  const [hover, setHover] = useState<number | null>(null);
-  const w = 600;
-  const padTop = 10;
-  const padBottom = 4;
-  const max = Math.max(1, ...values);
-  const pts = useMemo(() => {
-    const stepX = values.length > 1 ? w / (values.length - 1) : 0;
-    return values.map((v, i) => ({ x: i * stepX, y: padTop + (1 - v / max) * (height - padTop - padBottom) }));
-  }, [values, max, height]);
-  const line = smoothPath(pts);
-  const area = pts.length ? `${line} L${w},${height} L0,${height} Z` : '';
-  const last = pts[pts.length - 1];
-  const active = hover !== null ? pts[hover] : null;
-  const ticks = starts.length ? [0, Math.floor((starts.length - 1) / 2), starts.length - 1] : [];
-
-  return (
-    <div className="select-none" data-testid={testId}>
-      <div className="relative w-full" style={{ height }} onMouseLeave={() => setHover(null)}>
-        <svg viewBox={`0 0 ${w} ${height}`} preserveAspectRatio="none" className="w-full h-full overflow-visible">
-          <defs>
-            <linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={color} stopOpacity="0.32" />
-              <stop offset="100%" stopColor={color} stopOpacity="0" />
-            </linearGradient>
-          </defs>
-          {[0.25, 0.5, 0.75].map((f) => (
-            <line
-              key={f}
-              x1="0"
-              x2={w}
-              y1={padTop + f * (height - padTop - padBottom)}
-              y2={padTop + f * (height - padTop - padBottom)}
-              stroke="currentColor"
-              className="text-white/[0.05]"
-              strokeDasharray="2 4"
-              vectorEffect="non-scaling-stroke"
-            />
-          ))}
-          <path d={area} fill={`url(#${id})`} className="live-graph-path" />
-          <path
-            d={line}
-            fill="none"
-            stroke={color}
-            strokeWidth="2"
-            strokeLinejoin="round"
-            strokeLinecap="round"
-            vectorEffect="non-scaling-stroke"
-            className="live-graph-path"
-          />
-          {active && (
-            <line
-              x1={active.x}
-              x2={active.x}
-              y1="0"
-              y2={height}
-              stroke="currentColor"
-              className="text-white/25"
-              vectorEffect="non-scaling-stroke"
-            />
-          )}
-        </svg>
-        {last && (
-          <span
-            key={pulse}
-            className="live-dot absolute w-2.5 h-2.5 -ml-[5px] -mt-[5px] rounded-full"
-            style={{ left: `${(last.x / w) * 100}%`, top: last.y, background: color, color }}
-          />
-        )}
-        {active && (
-          <span
-            className="pointer-events-none absolute w-2.5 h-2.5 -ml-[5px] -mt-[5px] rounded-full ring-2 ring-[#141416]"
-            style={{ left: `${(active.x / w) * 100}%`, top: active.y, background: color }}
-          />
-        )}
-        <div className="absolute inset-0 flex">
-          {values.map((_, i) => (
-            <div key={i} className="flex-1 h-full cursor-crosshair" onMouseEnter={() => setHover(i)} />
-          ))}
-        </div>
-        {active && hover !== null && (
-          <div
-            className="pointer-events-none absolute -top-9 z-10 px-2.5 py-1 rounded-[10px] bg-[#2c2c2e]/95 backdrop-blur border border-white/[0.08] text-[11px] font-medium text-white shadow-xl whitespace-nowrap"
-            style={{
-              left: `${(active.x / w) * 100}%`,
-              transform: `translateX(${hover < 3 ? '-10%' : hover > values.length - 4 ? '-90%' : '-50%'})`,
-            }}
-          >
-            <span className="text-zinc-400">{bucketLabel(starts[hover], range)} · </span>
-            {detail(hover)}
-          </div>
-        )}
-      </div>
-      {axis && (
-        <div className="flex justify-between mt-2 text-[10.5px] text-zinc-500 tabular-nums">
-          {ticks.map((t, i) => (
-            <span key={i}>{i === ticks.length - 1 ? (range === '24h' ? 'Now' : 'Today') : bucketLabel(starts[t], range)}</span>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
+/** A channel as the graph draws it. */
+export const channelLine = (key: ChannelKey, { channels }: ChannelStats) => ({
+  key,
+  name: CHANNEL_NAMES[key],
+  color: CHANNEL_COLORS[key],
+  received: channels[key].received,
+  replied: channels[key].replied,
+});
 
 /** A connected channel's own live graph with its counts, shown inside its tile. */
 export function ChannelActivity({
@@ -382,22 +214,22 @@ export function ChannelActivity({
   stats: ChannelStats | null;
   pulse: number;
 }) {
+  const lines = useMemo(() => (stats ? [channelLine(channel, stats)] : []), [channel, stats]);
   if (!stats) return <div className="h-[92px] rounded-2xl bg-white/[0.03] animate-pulse" />;
   const s = stats.channels[channel];
-  const values = s.received.map((v, i) => v + s.replied[i]);
   return (
     <div className="rounded-2xl bg-white/[0.025] border border-white/[0.04] px-3.5 pt-3 pb-2.5">
       <div className="flex items-end justify-between gap-3 mb-2">
         <div className="flex items-baseline gap-4">
           <div>
             <div className="text-[20px] font-semibold tracking-[-0.02em] text-white tabular-nums leading-none">
-              {s.total_received}
+              {s.total_received.toLocaleString()}
             </div>
             <div className="text-[10.5px] text-zinc-500 mt-1">received</div>
           </div>
           <div>
             <div className="text-[20px] font-semibold tracking-[-0.02em] text-white tabular-nums leading-none">
-              {s.total_replied}
+              {s.total_replied.toLocaleString()}
             </div>
             <div className="text-[10.5px] text-zinc-500 mt-1">replied</div>
           </div>
@@ -419,16 +251,14 @@ export function ChannelActivity({
           Live<span className="max-md:hidden"> · {sinceLabel(stats)}</span>
         </span>
       </div>
-      <LiveGraph
-        values={values}
+      <ChannelLines
+        lines={lines}
         starts={stats.starts}
         range={stats.range}
-        color={CHANNEL_COLORS[channel]}
         height={56}
-        axis={false}
+        compact
         pulse={pulse}
         testId={`channel-graph-${channel}`}
-        detail={(i) => `${s.received[i]} received · ${s.replied[i]} replied`}
       />
     </div>
   );

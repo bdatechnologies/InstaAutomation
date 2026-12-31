@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { landingAt, rowsToOpenWith, zoomLanded } from '../zoomTransition';
+import { beforeOpening, landingAt, rowsToOpenWith, zoomLanded } from '../zoomTransition';
 
 /** Long lists in blocks: far from the screen only a block's height is left (Tickets, Contacts,
     Help Center, Knowledge). */
@@ -21,6 +21,9 @@ let lastBlock = 0;
 /** Real row heights seen, to the fraction: coming back to a long list lands on the same row. */
 const seenRows = new Map<string, number>();
 const sizeName = (name: string) => `${name} ${window.innerWidth}`;
+/** The first row has no line above it, so the first block is a little shorter and is remembered
+    on its own. Mixed in, every other block was guessed almost a pixel wrong, and the list moved. */
+const blockName = (name: string, before: number) => (before === 0 ? `${sizeName(name)} first` : sizeName(name));
 
 /**
  * An item stays in its block when others come or go, so no row is built again; a new one joins the
@@ -59,7 +62,7 @@ function ListBlock<T>({ items, row, name, before }: { items: T[]; row: (item: T)
   const ref = useRef<HTMLDivElement>(null);
   // Back from a chat: only the rows that will be on screen, so the chat starts moving at once.
   const [near, setNear] = useState(() => {
-    const [at, high] = [landingAt(), seenRows.get(sizeName(name))];
+    const [at, high] = [landingAt(), seenRows.get(sizeName(name)) ?? seenRows.get(blockName(name, 0))];
     const opening = rowsToOpenWith();
     if (at === null && opening !== null) return before < opening;
     if (at === null || !high) return before < FIRST;
@@ -67,19 +70,29 @@ function ListBlock<T>({ items, row, name, before }: { items: T[]; row: (item: T)
   });
   const count = useRef(items.length);
   count.current = items.length;
-  const rowHeight = useRef(near ? 0 : (seenRows.get(sizeName(name)) ?? 0));
+  const mine = blockName(name, before);
+  const mineRef = useRef(mine);
+  mineRef.current = mine;
+  const rowHeight = useRef(near ? 0 : (seenRows.get(mine) ?? 0));
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
     const guess = parseFloat(getComputedStyle(el).getPropertyValue('--row'));
     let inside = false;
+    const note = () => {
+      if (!el.childElementCount || !el.checkVisibility()) return;
+      const area = el.closest('[data-zoom-scroll]')?.getBoundingClientRect();
+      const box = el.getBoundingClientRect();
+      if (area && box.bottom > area.top && box.top < area.bottom) seenRows.set(mineRef.current, box.height / count.current);
+    };
+    beforeOpening.add(note);
     const seen = new IntersectionObserver(
       (entries) => {
         const e = entries[entries.length - 1];
         if (!e.isIntersecting && el.childElementCount) {
           rowHeight.current = e.boundingClientRect.height / count.current;
           // Never on screen: still the guess, which must not replace a height really seen.
-          if (Math.abs(rowHeight.current - guess) > 0.01 || !seenRows.has(sizeName(name))) seenRows.set(sizeName(name), rowHeight.current);
+          if (Math.abs(rowHeight.current - guess) > 0.01 || !seenRows.has(mineRef.current)) seenRows.set(mineRef.current, rowHeight.current);
         }
         inside = e.isIntersecting;
         // Building rows in the middle of a zoom would make it stutter.
@@ -91,10 +104,11 @@ function ListBlock<T>({ items, row, name, before }: { items: T[]; row: (item: T)
     seen.observe(el);
     return () => {
       inside = false;
+      beforeOpening.delete(note);
       seen.disconnect();
     };
   }, [name]);
-  const known = seenRows.get(sizeName(name));
+  const known = seenRows.get(mine);
   return (
     <div
       ref={ref}

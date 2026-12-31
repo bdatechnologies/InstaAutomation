@@ -217,6 +217,7 @@ async def _apply_rules(
         ).all()
     }
     team_given: tuple[int, str] | None = None  # (team id, rule name)
+    person_given: tuple[str, str] | None = None  # who got the chat, and the rule's name
     added_tags: list[str] = []
     new_notes: list[dict[str, Any]] = []
     reply_texts: list[str] = []
@@ -242,6 +243,7 @@ async def _apply_rules(
         if rule["assign_to"] and not meta.get("assigned_to"):
             # Only an unowned chat is assigned: a rule never takes a chat from a teammate.
             meta["assigned_to"] = rule["assign_to"]
+            person_given = (rule["assign_to"], rule["name"])
         if rule["assign_team"] in team_ids and not meta.get("team_id"):
             # Like a person: only a chat with no team yet is given to one.
             meta["team_id"] = rule["assign_team"]
@@ -287,6 +289,17 @@ async def _apply_rules(
 
         await publish_ticket(moved)
 
+    if person_given is not None:
+        await add_notifications(
+            db,
+            project.id,
+            [person_given[0]],
+            "chat",
+            lead.subscriber_id,
+            f"Rule “{person_given[1]}” assigned you a chat",
+            contact_name(lead),
+        )
+        await db.commit()
     if team_given is not None:
         # A bell for everyone in the team, like when a teammate sends a chat there.
         team = await db.get(InboxTeam, team_given[0])

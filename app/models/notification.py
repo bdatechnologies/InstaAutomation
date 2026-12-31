@@ -24,7 +24,11 @@ class Notification(Base):
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    __table_args__ = (Index("idx_notifications_user", "username", "is_read", "created_at_ms"),)
+    __table_args__ = (
+        Index("idx_notifications_user", "username", "is_read", "created_at_ms"),
+        Index("idx_notifications_newest", "username", "created_at_ms"),
+        Index("idx_notifications_chat", "project_id", "subscriber_id"),
+    )
 
 
 @event.listens_for(Notification, "after_insert")

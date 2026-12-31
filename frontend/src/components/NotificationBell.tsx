@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowRightLeft, AtSign, Bell, Bot, Clock, Instagram, Mail, MessageCircle, Send, Ticket, UserCheck, X } from 'lucide-react';
-import { api } from '../api';
+import { tryApi as api } from '../api';
 import { inboxView } from '../inboxNotify';
 import { EmptyState } from './EmptyState';
 import { ChannelDot, type ChannelId } from './ChannelDot';
@@ -15,6 +15,7 @@ export const NOTIFICATIONS_REFRESH_EVENT = 'ha:notifications-refresh';
 /** Rings the bell this moment, together with the sound; the new entry is loaded a bit later. */
 export const BELL_RING_EVENT = 'ha:bell-ring';
 
+const WIDE = '(min-width: 768px)'; // Tailwind's md, where the sidebar takes over
 const SWIPE_HINT_KEY = 'instaflow.swipeHintSeen';
 
 interface BellItem {
@@ -204,6 +205,12 @@ export function NotificationBell({
   const timersRef = useRef<number[]>([]);
   const onUnreadMessagesRef = useRef(onUnreadMessages);
   onUnreadMessagesRef.current = onUnreadMessages;
+  /** The number on Inbox. The list holds only the newest entries, so it can't be counted there. */
+  const messagesRef = useRef(0);
+  const tellMessages = (count: number) => {
+    messagesRef.current = Math.max(0, count);
+    onUnreadMessagesRef.current?.(messagesRef.current);
+  };
 
   useEffect(() => {
     return () => {
@@ -243,7 +250,6 @@ export function NotificationBell({
 
   // Which project the bell is limited to (null: every project).
   const only = manyProjects && !allProjects ? projectId : null;
-  const onlyQuery = only === null ? '' : `?project_id=${only}`;
   const askedRef = useRef(0);
 
   const load = useCallback(async () => {
@@ -257,7 +263,7 @@ export function NotificationBell({
     if (asked !== askedRef.current) return; // an older answer, maybe for another project
     setItems(data.items);
     setUnread(data.unread);
-    onUnreadMessagesRef.current?.(data.unread_messages);
+    tellMessages(data.unread_messages);
     // By time, not by count: another message in the same chat only refreshes its entry.
     // The chat that is open in front of you is no news.
     const reading = document.hasFocus() ? inboxView.activeSubId : null;
@@ -270,22 +276,63 @@ export function NotificationBell({
     if (isNews && Date.now() - rangAtRef.current > 4000) ring();
   }, [ring, only, projectId]);
 
+  /** Save a change already shown here. An answer that was on its way is older than the click, so
+   *  it is dropped; if the change couldn't be saved, the list shows how things really are. */
+  const save = useCallback(
+    async (path: string, method: string) => {
+      askedRef.current++;
+      const res = await api(`/api/notifications${path}`, { method });
+      if (!res.ok) window.setTimeout(() => void load(), 700); // after the card's own animation
+    },
+    [load],
+  );
+  /** Everything up to the newest entry on the screen: one that arrives this moment stays. */
+  const upToHere = () => {
+    const query = new URLSearchParams();
+    if (only !== null) query.set('project_id', String(only));
+    if (items.length) query.set('until', String(Math.max(...items.map((n) => n.created_at_ms))));
+    return `?${query}`;
+  };
+
+  // The page has a phone bell and a desktop bell, one of them hidden: only the one on screen works.
+  const [onScreen, setOnScreen] = useState(() => window.matchMedia(WIDE).matches !== sheet);
   useEffect(() => {
+    const wide = window.matchMedia(WIDE);
+    const look = () => setOnScreen(wide.matches !== sheet);
+    look();
+    wide.addEventListener('change', look);
+    return () => wide.removeEventListener('change', look);
+  }, [sheet]);
+
+  useEffect(() => {
+    if (!onScreen) return;
     // Another project or the switch: what was already there isn't news, so it doesn't ring.
     newestRef.current = null;
     if (only !== null) setItems((cur) => cur.filter((n) => n.project_id === only));
     void load();
     // News arrives live (live.ts); this is only a safety net.
     const timer = window.setInterval(() => void load(), 60_000);
-    const refresh = () => void load();
+    // The first news shows at once; in a rush, the rest is loaded together every 2 seconds.
+    let last = 0;
+    let later = 0;
+    const refresh = () => {
+      if (later) return;
+      const wait = Math.max(0, last + 2000 - Date.now());
+      later = window.setTimeout(() => {
+        later = 0;
+        last = Date.now();
+        void load();
+      }, wait);
+    };
     window.addEventListener('focus', refresh);
     window.addEventListener(NOTIFICATIONS_REFRESH_EVENT, refresh);
     return () => {
       window.clearInterval(timer);
+      window.clearTimeout(later);
       window.removeEventListener('focus', refresh);
       window.removeEventListener(NOTIFICATIONS_REFRESH_EVENT, refresh);
     };
-  }, [load, only]);
+  }, [load, only, onScreen]);
 
   useEffect(() => {
     if (!open || sheet) return; // the sheet closes itself
@@ -314,7 +361,7 @@ export function NotificationBell({
     if (!n.is_read) {
       setItems((cur) => cur.map((x) => (x.id === n.id ? { ...x, is_read: true } : x)));
       setUnread((u) => Math.max(0, u - 1));
-      void api(`/api/notifications/${n.id}/read`, { method: 'POST' });
+      void save(`/${n.id}/read`, 'POST');
     }
     onOpen(n.project_id, n.subscriber_id, n.kind);
   };
@@ -322,8 +369,8 @@ export function NotificationBell({
   const readAll = () => {
     setItems((cur) => cur.map((x) => ({ ...x, is_read: true })));
     setUnread(0);
-    onUnreadMessagesRef.current?.(0);
-    void api(`/api/notifications/read-all${onlyQuery}`, { method: 'POST' });
+    tellMessages(0);
+    void save(`/read-all${upToHere()}`, 'POST');
   };
 
   const removeItem = (n: BellItem) => {
@@ -331,14 +378,11 @@ export function NotificationBell({
     setRemovingIds((cur) => [...cur, n.id]);
     if (!n.is_read) {
       setUnread((u) => Math.max(0, u - 1));
+      if (n.kind === 'message' && n.project_id === projectId) tellMessages(messagesRef.current - 1);
     }
-    void api(`/api/notifications/${n.id}`, { method: 'DELETE' });
+    void save(`/${n.id}`, 'DELETE');
     const t = window.setTimeout(() => {
-      setItems((cur) => {
-        const next = cur.filter((x) => x.id !== n.id);
-        onUnreadMessagesRef.current?.(next.filter((x) => !x.is_read && x.kind === 'message' && x.project_id === projectId).length);
-        return next;
-      });
+      setItems((cur) => cur.filter((x) => x.id !== n.id));
       setRemovingIds((cur) => cur.filter((id) => id !== n.id));
     }, 280);
     timersRef.current.push(t);
@@ -348,11 +392,12 @@ export function NotificationBell({
     if (clearing || items.length === 0) return;
     setClearing(true);
     setUnread(0);
-    onUnreadMessagesRef.current?.(0);
-    void api(`/api/notifications${onlyQuery}`, { method: 'DELETE' });
+    tellMessages(0);
+    void save(upToHere(), 'DELETE');
+    const newest = Math.max(...items.map((n) => n.created_at_ms));
     const maxDelay = Math.min(items.length - 1, 6) * 35;
     const t = window.setTimeout(() => {
-      setItems([]);
+      setItems((cur) => cur.filter((n) => n.created_at_ms > newest)); // one that just came in stays
       setRemovingIds([]);
       setClearing(false);
     }, 260 + maxDelay);

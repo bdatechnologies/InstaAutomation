@@ -17,6 +17,14 @@ from app.services.chat_access import who_can_see
 logger = logging.getLogger(__name__)
 
 
+_NAMELESS = {
+    "instagram": "Instagram user",
+    "whatsapp": "WhatsApp user",
+    "telegram": "Telegram user",
+    "email": "Email contact",
+}
+
+
 def contact_name(lead: Lead | None) -> str:
     if lead is None:
         return "A visitor"
@@ -24,7 +32,7 @@ def contact_name(lead: Lead | None) -> str:
         lead.first_name
         or (f"@{lead.username}" if lead.username else None)
         or lead.email
-        or ("Instagram user" if lead.channel == "instagram" else "Website visitor")
+        or _NAMELESS.get(lead.channel, "Website visitor")
     )
 
 
@@ -78,18 +86,23 @@ async def add_notifications(
         # access was never given or was taken away).
         allowed = set(await project_usernames(db, project_id))
         usernames = [u for u in usernames if u in allowed]
-    for uname in dict.fromkeys(usernames):
-        existing = None
-        if kind == "message":
-            existing = await db.scalar(
-                select(Notification).where(
-                    Notification.username == uname,
-                    Notification.project_id == project_id,
-                    Notification.subscriber_id == subscriber_id,
-                    Notification.kind == "message",
-                    Notification.is_read.is_(False),
-                )
+    waiting: dict[str, Notification] = {}
+    if kind == "message" and usernames:
+        # All of them in one go: one question per teammate kept the server busy in a big team.
+        rows = await db.scalars(
+            select(Notification)
+            .where(
+                Notification.project_id == project_id,
+                Notification.subscriber_id == subscriber_id,
+                Notification.username.in_(usernames),
+                Notification.kind == "message",
+                Notification.is_read.is_(False),
             )
+            .order_by(Notification.created_at_ms)
+        )
+        waiting = {n.username: n for n in rows}
+    for uname in dict.fromkeys(usernames):
+        existing = waiting.get(uname)
         if existing is not None:
             existing.title = title[:200]
             existing.body = body
@@ -121,6 +134,8 @@ async def notify_new_message(project_id: int, subscriber_id: str, text: str) -> 
                 .where(Lead.project_id == project_id, Lead.subscriber_id == subscriber_id)
                 .with_for_update(key_share=True)
             )
+            if lead is None:
+                return  # deleted a moment ago: an entry would lead nowhere
             await add_notifications(
                 db,
                 project_id,

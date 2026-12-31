@@ -21,7 +21,7 @@ from app.models.project import Project
 from app.models.push import PushSubscription
 from app.models.setting import AppSetting
 from app.services.chat_access import who_can_see
-from app.services.notifications import project_usernames
+from app.services.notifications import contact_name, project_usernames
 
 logger = logging.getLogger(__name__)
 
@@ -158,12 +158,7 @@ def _format_event(
     event_type: str,
     data: dict[str, Any],
 ) -> tuple[str, str, str] | None:
-    who = (
-        (lead.first_name if lead else None)
-        or (f"@{lead.username}" if lead and lead.username else None)
-        or (lead.email if lead else None)
-        or ("Instagram user" if lead and lead.channel == "instagram" else "Website visitor")
-    )
+    who = contact_name(lead) if lead else "Website visitor"
     if event_type == "message.created" and data.get("role") == "lead":
         text = str(data.get("text") or "").strip()
         if not text:

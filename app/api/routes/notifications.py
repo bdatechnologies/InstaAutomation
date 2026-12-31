@@ -19,7 +19,7 @@ router = APIRouter(prefix="/api/notifications", tags=["notifications"])
 
 
 # About a chat, so only for people who can open it. Tickets and handed-over work are personal.
-_CHAT_KINDS = ("message", "mention", "chat")
+_CHAT_KINDS = ("message", "mention", "chat", "overdue")
 
 
 async def _still_theirs(db: AsyncSession, user: dict[str, Any]) -> list[ColumnElement[bool]]:
@@ -51,6 +51,11 @@ async def _still_theirs(db: AsyncSession, user: dict[str, Any]) -> list[ColumnEl
 
 def _only(project_id: int | None) -> list[ColumnElement[bool]]:
     return [] if project_id is None else [Notification.project_id == project_id]
+
+
+def _until(until: int | None) -> list[ColumnElement[bool]]:
+    """Only what was on the screen: a message that came in just before the click stays news."""
+    return [] if until is None else [Notification.created_at_ms <= until]
 
 
 @router.get("")
@@ -144,6 +149,7 @@ async def mark_read(
 @router.post("/read-all")
 async def mark_all_read(
     project_id: int | None = None,
+    until: int | None = None,
     db: AsyncSession = Depends(get_db),
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, str]:
@@ -153,6 +159,7 @@ async def mark_all_read(
             Notification.username == str(user["sub"]),
             Notification.is_read.is_(False),
             *_only(project_id),
+            *_until(until),
         )
         .values(is_read=True)
     )
@@ -182,11 +189,12 @@ async def delete_notification(
 async def clear_notifications(
     read_only: bool = False,
     project_id: int | None = None,
+    until: int | None = None,
     db: AsyncSession = Depends(get_db),
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, str]:
     stmt = delete(Notification).where(
-        Notification.username == str(user["sub"]), *_only(project_id)
+        Notification.username == str(user["sub"]), *_only(project_id), *_until(until)
     )
     if read_only:
         stmt = stmt.where(Notification.is_read.is_(True))

@@ -58,14 +58,14 @@ export function toBlocks<T>(items: T[], idOf: (item: T) => string | number, cur:
   return out;
 }
 
-function ListBlock<T>({ items, row, name, before }: { items: T[]; row: (item: T) => ReactNode; name: string; /** Rows above it. */ before: number }) {
+function ListBlock<T>({ items, row, name, before, first }: { items: T[]; row: (item: T) => ReactNode; name: string; /** Rows above it. */ before: number; first: number }) {
   const ref = useRef<HTMLDivElement>(null);
   // Back from a chat: only the rows that will be on screen, so the chat starts moving at once.
   const [near, setNear] = useState(() => {
     const [at, high] = [landingAt(), seenRows.get(sizeName(name)) ?? seenRows.get(blockName(name, 0))];
     const opening = rowsToOpenWith();
     if (at === null && opening !== null) return before < opening;
-    if (at === null || !high) return before < FIRST;
+    if (at === null || !high) return before < first;
     return before * high < at + window.innerHeight && (before + items.length) * high > at;
   });
   const count = useRef(items.length);
@@ -137,6 +137,7 @@ export function ListBlocks<T>({
   idOf,
   list,
   row,
+  first = FIRST,
 }: {
   /** Whose rows: "tickets", "contacts", "articles", "questions". */
   name: string;
@@ -144,6 +145,8 @@ export function ListBlocks<T>({
   idOf: (item: T) => string | number;
   list: string;
   row: (item: T) => ReactNode;
+  /** Rows drawn at once; fewer where a row holds a lot. */
+  first?: number;
 }) {
   const kept = useRef<{ of: string; blocks: Block<T>[] }>({ of: '', blocks: [] });
   const blocks = useMemo(
@@ -159,7 +162,7 @@ export function ListBlocks<T>({
       {blocks.map((b) => {
         const before = above;
         above += b.items.length;
-        return <ListBlock key={b.key} name={name} items={b.items} row={row} before={before} />;
+        return <ListBlock key={b.key} name={name} items={b.items} row={row} before={before} first={first} />;
       })}
     </>
   );

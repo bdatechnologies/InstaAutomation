@@ -458,15 +458,18 @@ async def trending(db: AsyncSession, project: Project, now_ms: int) -> list[dict
 # --- the ticket card's extra info -----------------------------------------------------------
 
 
-async def latest_from_customer(db: AsyncSession, ticket: Ticket) -> dict[str, Any] | None:
-    """The customer's latest real message since the ticket opened (taps don't count)."""
+async def latest_from_customer(
+    db: AsyncSession, ticket: Ticket, *, before_too: bool = False
+) -> dict[str, Any] | None:
+    """The customer's latest real message since the ticket opened (taps don't count).
+    `before_too`: or from before it, when a teammate opened it for what was said in the chat."""
     rows = await db.scalars(
         select(Message)
         .where(
             Message.project_id == ticket.project_id,
             Message.subscriber_id == ticket.subscriber_id,
             Message.role == "lead",
-            Message.created_at_ms > ticket.created_at_ms,
+            Message.created_at_ms > (0 if before_too else ticket.created_at_ms),
         )
         .order_by(Message.id.desc())
         .limit(10)

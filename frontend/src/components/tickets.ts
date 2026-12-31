@@ -26,7 +26,51 @@ export interface Ticket {
   updated_at_ms: number;
   /** Custom field values by field id. */
   fields?: Record<string, string | number | boolean>;
-  contact?: { name: string | null; username: string | null };
+  contact?: { name: string | null; username: string | null; photo?: string | null };
+}
+
+export interface TicketEvent {
+  /** created, status, assigned, team, category, note, reopened, rated */
+  kind: string;
+  /** customer, bot, system or agent:<username> */
+  actor: string;
+  data: Record<string, unknown>;
+  created_at_ms: number;
+}
+
+export const customerName = (t: Ticket): string =>
+  t.contact?.name || (t.contact?.username ? `@${t.contact.username}` : '') || t.contact_email || 'Customer';
+
+const DAY_TIME = new Intl.DateTimeFormat([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+const YEAR_TIME = new Intl.DateTimeFormat([], { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+
+/** Writing out a date is slow, and a list asks for the same ones each time it is drawn. */
+const remember = (format: Intl.DateTimeFormat) => {
+  const known = new Map<number, string>();
+  return (ms: number): string => {
+    let text = known.get(ms);
+    if (text === undefined) {
+      if (known.size > 5000) known.clear();
+      text = format.format(ms);
+      known.set(ms, text);
+    }
+    return text;
+  };
+};
+const dayTime = remember(DAY_TIME);
+/** "31 Dec 2026, 2:15 PM" */
+export const fullTime = remember(YEAR_TIME);
+
+let year = { from: 0, to: 0 }; // the year it is now
+
+/** "5m ago" today, "28 Oct, 2:15 PM" before that, with the year when it was another one. */
+export function shortTime(ms: number, now: number): string {
+  if (now - ms < 86_400_000) return ago(ms, now);
+  if (now < year.from || now >= year.to) {
+    const y = new Date(now).getFullYear();
+    year = { from: new Date(y, 0, 1).getTime(), to: new Date(y + 1, 0, 1).getTime() };
+  }
+  return (ms >= year.from ? dayTime : fullTime)(ms);
 }
 
 export const CATEGORIES = ['refund', 'delivery', 'payment', 'product issue', 'account', 'other'];
@@ -134,6 +178,6 @@ export function ago(ms: number, now: number): string {
   const mins = Math.max(0, Math.round((now - ms) / 60000));
   if (mins < 1) return 'just now';
   if (mins < 60) return `${mins}m ago`;
-  const hours = Math.round(mins / 60);
+  const hours = Math.floor(mins / 60);
   return hours < 24 ? `${hours}h ago` : `${Math.round(hours / 24)}d ago`;
 }

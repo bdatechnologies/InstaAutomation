@@ -271,7 +271,24 @@ async def test_team_api_create_list_resolve_and_isolation(
     admin: AsyncClient, db_session: AsyncSession, shop: Project
 ) -> None:
     db_session.add(
-        Lead(project_id=shop.id, subscriber_id="web:z", channel="web", first_name="Ravi")
+        Lead(
+            project_id=shop.id,
+            subscriber_id="web:z",
+            channel="web",
+            first_name="Ravi",
+            profile_pic_url="https://pics.example.com/ravi.jpg",
+        )
+    )
+    await db_session.commit()
+    db_session.add(
+        Message(
+            project_id=shop.id,
+            subscriber_id="web:z",
+            mid="ravi-1",
+            role="lead",
+            text="My card was charged twice",
+            created_at_ms=NOW - 400 * 86_400_000,
+        )
     )
     await db_session.commit()
 
@@ -285,6 +302,9 @@ async def test_team_api_create_list_resolve_and_isolation(
 
     found = (await admin.get("/api/tickets", params={"q": f"#TKT-{tid}"})).json()
     assert [t["id"] for t in found] == [tid] and found[0]["contact"]["name"] == "Ravi"
+    # The list shows who it is; the details show the same person and every step.
+    ravi = {"name": "Ravi", "username": None, "photo": "https://pics.example.com/ravi.jpg"}
+    assert found[0]["contact"] == ravi
     assert (await admin.get("/api/tickets", params={"q": "ravi"})).json()[0]["id"] == tid
 
     assert (
@@ -295,6 +315,11 @@ async def test_team_api_create_list_resolve_and_isolation(
     await admin.post(f"/api/tickets/{tid}/notes", json={"text": "Refunded via UPI"})
     detail = (await admin.get(f"/api/tickets/{tid}")).json()
     assert [e["kind"] for e in detail["events"]] == ["created", "category", "status", "note"]
+    assert detail["contact"] == ravi
+    # Written before a teammate opened the ticket: still what it is about.
+    assert detail["last_message"]["text"] == "My card was charged twice"
+    assert detail["events"][-1]["data"] == {"text": "Refunded via UPI"}
+    assert detail["events"][-1]["actor"].startswith("agent:")
     assert (await admin.get("/api/tickets", params={"status": "active"})).json() == []
 
     other = Project(name="Other", widget_key="k2")

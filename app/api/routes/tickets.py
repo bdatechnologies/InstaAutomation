@@ -93,8 +93,8 @@ async def _ticket(db: AsyncSession, project: Project, ticket_id: int) -> Ticket:
 
 def _contact(lead: Lead | None) -> dict[str, Any]:
     if lead is None:
-        return {"name": None, "username": None}
-    return {"name": lead.first_name, "username": lead.username}
+        return {"name": None, "username": None, "photo": None}
+    return {"name": lead.first_name, "username": lead.username, "photo": lead.profile_pic_url}
 
 
 def _exists(exc: svc.TicketExists) -> HTTPException:
@@ -289,7 +289,9 @@ async def list_tickets(
         stmt = stmt.where(Ticket.subscriber_id == subscriber_id)
     if before is not None:
         stmt = stmt.where(Ticket.id < before)
-    stmt = stmt.options(defer(Ticket.embedding), load_only(Lead.first_name, Lead.username))
+    stmt = stmt.options(
+        defer(Ticket.embedding), load_only(Lead.first_name, Lead.username, Lead.profile_pic_url)
+    )
     rows = (await db.execute(stmt.order_by(desc(Ticket.id)).limit(limit))).all()
     return [{**svc.serialize(t), "contact": _contact(lead)} for t, lead in rows]
 
@@ -443,8 +445,11 @@ async def get_ticket(
             select(TicketEvent).where(TicketEvent.ticket_id == ticket.id).order_by(TicketEvent.id)
         )
     ).all()
+    lead = await db.get(Lead, (ticket.project_id, ticket.subscriber_id))
     return {
         **svc.serialize(ticket),
+        "contact": _contact(lead),
+        "last_message": await ticket_ai.latest_from_customer(db, ticket, before_too=True),
         "events": [
             {"kind": e.kind, "actor": e.actor, "data": e.data, "created_at_ms": e.created_at_ms}
             for e in events

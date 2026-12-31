@@ -18,7 +18,7 @@ import {
   UsersRound,
 } from 'lucide-react';
 import { api } from '../api';
-import { isComingBack, preloadChat } from '../zoomTransition';
+import { isComingBack } from '../zoomTransition';
 import { keepValue, keptValue, useKeptState } from '../reloadMemory';
 import { BoneRows } from './Skeleton';
 import { EmptyState } from './EmptyState';
@@ -29,7 +29,18 @@ import { EDIT_TEAM_KEY, useInboxTeams, type InboxTeam } from './InboxTeams';
 import { TeamIcon, teamLook } from './teamIcons';
 import { TeamPeek, TeamStrip, fetchTeamSummary, type TeamSummary } from './TicketTeamPeople';
 import { TicketReportCard } from './TicketReportCard';
-import { CATEGORIES, STATUS_LABEL, dueLabel, statusPill, type Ticket, type TrendingGroup } from './tickets';
+import { Face, TicketPanel, type Teammate } from './TicketPanel';
+import {
+  CATEGORIES,
+  STATUS_LABEL,
+  customerName,
+  dueLabel,
+  fullTime,
+  shortTime,
+  statusPill,
+  type Ticket,
+  type TrendingGroup,
+} from './tickets';
 import { SlidingPill } from './SlidingPill';
 import { ChannelLogo, channelId } from './ChannelDot';
 import { usePhone } from './SwipeChatRow';
@@ -128,6 +139,8 @@ interface Left {
   teamLive: boolean | null;
   trending: TrendingGroup[];
   openGroup: number | null;
+  members: Teammate[];
+  opened: number | null;
 }
 let left: Left | null = null;
 
@@ -135,25 +148,36 @@ let left: Left | null = null;
 const TicketRow = memo(function TicketRow({
   t,
   team,
+  owner,
   due,
   late,
+  created,
+  updated,
   phone,
   selecting,
   on,
+  open,
   leaving,
   onPress,
 }: {
   t: Ticket;
   team: InboxTeam | null;
+  /** The teammate it's assigned to, when they are still in the team. */
+  owner: Teammate | null;
   due: string | null;
   late: boolean;
+  created: string;
+  updated: string;
   phone: boolean;
   selecting: boolean;
   on: boolean;
+  /** Its details are open beside the list. */
+  open: boolean;
   leaving: boolean;
   onPress: (t: Ticket) => void;
 }) {
-  const who = t.contact?.username ? `@${t.contact.username}` : t.contact?.name || t.contact_email || 'Customer';
+  const who = customerName(t);
+  const ownerName = owner?.display_name ?? t.assignee ?? 'Unassigned';
   const look = team && teamLook(team);
   const TeamMark = look?.icon.Icon;
   // A pill of its own: inside a clipped text line its border lost its bottom edge.
@@ -180,15 +204,18 @@ const TicketRow = memo(function TicketRow({
     <span className={`${phone ? 'pick-move pick-room ' : ''}flex items-center gap-1.5 text-[11.5px] text-zinc-500 min-w-0`}>
       <ChannelLogo channel={channelId(t.channel)} tip />
       <span className="truncate">
-        {who} · {capital(t.category)}
+        {phone ? (
+          `${capital(t.category)} · ${ownerName}`
+        ) : (
+          <>
+            <span className="text-[12.5px] font-medium text-white">{who}</span> · {capital(t.category)}
+            {t.contact_email && t.contact_email !== who && ` · ${t.contact_email}`}
+          </>
+        )}
       </span>
     </span>
   );
-  const when = (
-    <span className={`shrink-0 text-[11px] ${late ? 'text-rose-300' : 'text-zinc-400'}`}>
-      {due ?? new Date(t.updated_at_ms).toLocaleDateString()}
-    </span>
-  );
+  const dueText = due && <span className={`shrink-0 truncate text-[11px] ${late ? 'text-rose-300' : 'text-zinc-400'}`}>{due}</span>;
   return (
     <div data-thread={`t:${t.id}`} className="contact-row" data-leaving={leaving}>
     <button
@@ -196,12 +223,10 @@ const TicketRow = memo(function TicketRow({
       data-zoom-id={`t:${t.id}`}
       role={selecting ? 'checkbox' : undefined}
       aria-checked={selecting ? on : undefined}
-      onPointerDown={(e) => {
-        if (!selecting && e.button === 0) preloadChat(t.subscriber_id);
-      }}
+      aria-expanded={selecting ? undefined : open}
       onClick={() => onPress(t)}
       className={`min-h-0 overflow-hidden w-full flex items-center gap-3 text-left px-4 border-t border-[#262629] transition-colors ${
-        on ? 'bg-[#0a84ff]/[0.09]' : 'hover:bg-white/[0.02] active:bg-white/[0.04]'
+        on || open ? 'bg-[#0a84ff]/[0.09]' : 'hover:bg-white/[0.02] active:bg-white/[0.04]'
       }`}
     >
     <span className="pick-slot">
@@ -211,18 +236,21 @@ const TicketRow = memo(function TicketRow({
       className={`flex-1 min-w-0 ${
         phone
           ? 'block py-2.5'
-          : 'py-3 grid items-center gap-3 grid-cols-[4.75rem_minmax(0,1fr)_7.5rem_7rem_8rem] 2xl:gap-4 2xl:grid-cols-[7rem_minmax(0,1fr)_8rem_9rem_14rem]'
+          : 'py-3 grid items-center gap-3 grid-cols-[4.75rem_minmax(0,1fr)_8.5rem_9.5rem_8rem] 2xl:gap-4 2xl:grid-cols-[7rem_minmax(0,1fr)_9rem_10.5rem_14rem]'
       }`}
     >
       {phone ? (
         <>
           <span className="flex items-center justify-between gap-3">
             <span className="pick-move pick-room min-w-0 truncate text-[11px] text-zinc-500">
-              <span className="text-xs font-semibold text-white">#{t.number}</span> · {t.assignee || 'Unassigned'}
+              <span className="text-[13px] font-semibold text-white">{who}</span> · #{t.number}
             </span>
-            {when}
+            <span className="shrink-0 text-[11px] text-zinc-400">{created}</span>
           </span>
-          <span className="pick-move pick-room block mt-0.5 text-sm text-zinc-200 truncate">{t.subject}</span>
+          <span className="mt-0.5 flex items-center justify-between gap-3">
+            <span className="pick-move pick-room min-w-0 text-sm text-zinc-200 truncate">{t.subject}</span>
+            {dueText}
+          </span>
           <span className="mt-1 flex items-center justify-between gap-2">
             {from}
             <span className="shrink-0 flex items-center gap-1.5">
@@ -235,18 +263,30 @@ const TicketRow = memo(function TicketRow({
       ) : (
         <>
           <span className="pick-move text-xs font-semibold text-white">#{t.number}</span>
-          <span className="pick-move pick-room min-w-0">
-            <span className="block text-sm text-zinc-200 truncate">{t.subject}</span>
-            <span className="block mt-0.5">{from}</span>
+          <span className="pick-move pick-room min-w-0 flex items-center gap-3">
+            <Face id={t.subscriber_id} name={who} photo={t.contact?.photo} className="w-9 h-9 text-[12px]" />
+            <span className="min-w-0">
+              <span className="block text-sm text-zinc-200 truncate">{t.subject}</span>
+              <span className="block mt-0.5">{from}</span>
+            </span>
           </span>
-          <span className="flex items-center gap-2">
-            {status}
-            {rating}
+          <span className="min-w-0 flex flex-col items-start gap-1">
+            <span className="flex items-center gap-2">
+              {status}
+              {rating}
+            </span>
+            {dueText}
           </span>
-          {when}
-          <span className="min-w-0 flex items-center gap-1.5 text-[11px] text-zinc-400">
+          <span className="min-w-0 flex flex-col items-start gap-1 text-[11px] text-zinc-500">
+            <span className="max-w-full truncate text-zinc-300" data-tip={`Created ${fullTime(t.created_at_ms)}`}>Created {created}</span>
+            <span className="max-w-full truncate" data-tip={`Last update ${fullTime(t.updated_at_ms)}`}>Updated {updated}</span>
+          </span>
+          <span className="min-w-0 flex flex-col items-start gap-1 text-[11px] text-zinc-400">
+            <span className="max-w-full flex items-center gap-1.5">
+              {t.assignee && <Face id={t.assignee} name={ownerName} photo={owner?.avatar_url} className="w-5 h-5 text-[8px]" />}
+              <span className="min-w-0 truncate">{ownerName}</span>
+            </span>
             {teamPill}
-            <span className="min-w-0 truncate">{t.assignee || 'Unassigned'}</span>
           </span>
         </>
       )}
@@ -258,7 +298,7 @@ const TicketRow = memo(function TicketRow({
 
 const ticketId = (t: Ticket) => t.id;
 
-/** All tickets of the project, with filters; clicking one opens its chat in the Inbox. */
+/** All tickets of the project, with filters; clicking one opens its details, and from there its chat. */
 export function TicketsPage({
   projectId,
   onOpenChat,
@@ -339,9 +379,28 @@ export function TicketsPage({
   const [teamLive, setTeamLive] = useState<boolean | null>(was?.teamLive ?? null);
   const [trending, setTrending] = useState<TrendingGroup[]>(was?.trending ?? []);
   const [openGroup, setOpenGroup] = useState<number | null>(was?.openGroup ?? null);
+  const [members, setMembers] = useState<Teammate[]>(was?.members ?? []);
+  /** The ticket whose details are open beside the list. */
+  const [opened, setOpened] = useState<number | null>(was?.opened ?? null);
+  const openedBefore = useRef(was?.opened ?? null);
+  const show = useCallback((id: number) => {
+    openedBefore.current = null;
+    setOpened(id);
+  }, []);
+  const closeDetails = useCallback(() => {
+    setOpened((id) => {
+      if (id !== null) window.setTimeout(() => {
+        // The keyboard goes back to the row it came from.
+        if (document.activeElement === document.body) {
+          document.querySelector<HTMLElement>(`[data-zoom-id="t:${id}"]`)?.focus({ preventScroll: true });
+        }
+      }, 230);
+      return null;
+    });
+  }, []);
   const openChat = (t: Pick<Ticket, 'id' | 'subscriber_id'> & Partial<Ticket>, row: string) => {
     left = {
-      projectId, filter, overdue, folder, category, q, counts, tickets, loadedFor, teams, person, me, teamLive, trending, openGroup,
+      projectId, filter, overdue, folder, category, q, counts, tickets, loadedFor, teams, person, me, teamLive, trending, openGroup, members, opened,
     };
     onOpenChat(
       {
@@ -358,7 +417,10 @@ export function TicketsPage({
 
   const chooseView = (v: 'list' | 'reports') => {
     setView(v);
-    if (v !== 'list') bulk.stop();
+    if (v !== 'list') {
+      bulk.stop();
+      closeDetails();
+    }
     try {
       localStorage.setItem(VIEW_KEY, v);
     } catch {
@@ -467,6 +529,10 @@ export function TicketsPage({
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => setMe(d?.username ?? d?.sub ?? null))
       .catch(() => setMe(null));
+    api('/api/inbox/team')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => Array.isArray(d) && setMembers(d))
+      .catch(() => undefined);
   }, []);
 
   // A team that was deleted can't stay picked.
@@ -572,14 +638,22 @@ export function TicketsPage({
     }`;
 
   useEffect(() => {
-    const t = setTimeout(() => void load(), q ? 250 : 0);
+    const t = setTimeout(
+      () => {
+        setNow(Date.now());
+        void load();
+      },
+      q ? 250 : 0,
+    );
     return () => clearTimeout(t);
   }, [load, projectId, q]);
 
+  // Every 30 seconds all of it is read again. A picked filter only reads its list (above).
+  const loadRef = useRef(load);
+  loadRef.current = load;
   useEffect(() => {
-    const refresh = () => {
+    const around = () => {
       setNow(Date.now());
-      void load();
       api('/api/tickets/presence')
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => setTeamLive(d ? Boolean(d.team_live) : null))
@@ -589,10 +663,13 @@ export function TicketsPage({
         .then((d: TrendingGroup[]) => setTrending(Array.isArray(d) ? d : []))
         .catch(() => setTrending([]));
     };
-    refresh();
-    const t = setInterval(refresh, 30000);
+    around();
+    const t = setInterval(() => {
+      around();
+      void loadRef.current();
+    }, 30000);
     return () => clearInterval(t);
-  }, [load, projectId]);
+  }, [projectId]);
 
   const SHORT: Record<string, string> = {
     open: 'open', pending: 'waiting', resolved: 'resolved', closed: 'closed', '': 'in total',
@@ -612,7 +689,7 @@ export function TicketsPage({
   }, [selecting, hasMore, moreFailed, tickets]);
 
   const pressRef = useRef<(t: Ticket) => void>(() => undefined);
-  pressRef.current = (t) => (selecting ? bulk.toggle(t.id) : openChat(t, `t:${t.id}`));
+  pressRef.current = (t) => (selecting ? bulk.toggle(t.id) : show(t.id));
   const onPress = useCallback((t: Ticket) => pressRef.current(t), []);
 
   const pickFolder = (id: Folder) => {
@@ -657,7 +734,7 @@ export function TicketsPage({
 
   return (
     // Same shape as the Inbox: a full-height side card and a card whose list scrolls on its own.
-    <div ref={pageRef} className="flex-1 flex min-w-0 min-h-0 h-full gap-1.5 overflow-hidden">
+    <div ref={pageRef} className="relative flex-1 flex min-w-0 min-h-0 h-full gap-1.5 overflow-hidden">
       <HoverTips within={pageRef} />
       <nav
         aria-label="Ticket folders"
@@ -852,7 +929,10 @@ export function TicketsPage({
                   busy={bulk.deleting ? 'Deleting…' : undefined}
                   what="tickets"
                   allLabel={`Select all ${bulk.most}`}
-                  onStart={bulk.start}
+                  onStart={() => {
+                    closeDetails();
+                    bulk.start();
+                  }}
                   onToggleAll={bulk.toggleAll}
                   onDelete={canDelete ? bulk.askDelete : undefined}
                   onStop={bulk.stop}
@@ -882,9 +962,7 @@ export function TicketsPage({
                     <button
                       key={t.id}
                       type="button"
-                      data-zoom-id={`g:${t.id}`}
-                      onPointerDown={(e) => e.button === 0 && preloadChat(t.subscriber_id)}
-                      onClick={() => openChat(t, `g:${t.id}`)}
+                      onClick={() => show(t.id)}
                       data-tip={t.subject}
                       className="px-2 py-1 rounded-lg bg-black/20 border border-amber-400/20 text-amber-100 hover:border-amber-300/50"
                     >
@@ -1022,6 +1100,7 @@ export function TicketsPage({
                     items={tickets}
                     idOf={ticketId}
                     list={loadedFor}
+                    first={25}
                     row={(saved) => {
                     const t = bulk.preview(saved);
                     const due = dueLabel(t, now);
@@ -1030,11 +1109,15 @@ export function TicketsPage({
                         key={t.id}
                         t={t}
                         team={teamOf(t.team_id)}
+                        owner={members.find((m) => m.username === t.assignee) ?? null}
                         due={due?.text ?? null}
                         late={Boolean(due?.overdue)}
+                        created={shortTime(t.created_at_ms, now)}
+                        updated={shortTime(t.updated_at_ms, now)}
                         phone={phone}
                         selecting={selecting}
                         on={selecting && bulk.picked.has(t.id)}
+                        open={!selecting && opened === t.id}
                         leaving={bulk.leaves(saved)}
                         onPress={onPress}
                       />
@@ -1068,6 +1151,19 @@ export function TicketsPage({
         </div>
         </div>
       </main>
+      <TicketPanel
+        ticketId={opened}
+        seed={tickets?.find((t) => t.id === opened) ?? null}
+        team={members}
+        teams={teams}
+        phone={phone}
+        now={now}
+        still={opened !== null && openedBefore.current === opened}
+        onClose={closeDetails}
+        onOpenChat={(t) => openChat(t, `t:${t.id}`)}
+        onPick={show}
+        onChanged={() => void load()}
+      />
       {bulk.ui}
     </div>
   );

@@ -1391,7 +1391,7 @@ aside .apple-press:active { transition-duration: 90ms, 0s, 0s, 0s; }
 .list-block:is(:has(.zoom-row), [data-landed]),
 .list-block:is(:has(.zoom-row), [data-landed]) .contact-row { content-visibility: visible; }
 .inbox-list { --row: 62px; }
-.ticket-list { --row: 64px; }
+.ticket-list { --row: 66px; }
 .contact-list { --row: 61px; }
 .article-list { --row: 63px; }
 .qa-list { --row: 82px; }
@@ -1429,7 +1429,7 @@ aside .apple-press:active { transition-duration: 90ms, 0s, 0s, 0s; }
 .lined > :first-child,
 .lined > .list-block:first-child > :first-child { border-top-width: 0; }
 @media (max-width: 767px) {
-  .ticket-list { --row: 82px; }
+  .ticket-list { --row: 85px; }
 }
 .list-block:first-child > .contact-row:first-child > button { border-top-width: 0; }
 /* Contacts, as in the Inbox: the line starts under the name (and moves with it while selecting)
@@ -2459,4 +2459,18 @@ button.account-row:active { background-color: rgba(127, 127, 140, 0.16); }
 :root[data-theme="light"] .msg-action-pill > button.text-emerald-300:hover {
   color: #047857 !important;
   background-color: rgba(16, 185, 129, 0.14) !important;
+}
+
+/* Tickets: the details of one ticket slide over the right of the list, and away again. */
+.ticket-panel {
+  box-shadow: -16px 0 40px rgb(0 0 0 / 0.35);
+  transition: translate 280ms var(--glide), opacity 180ms ease;
+}
+.ticket-panel[data-closing='true'] { translate: 32px 0; opacity: 0; pointer-events: none; }
+@starting-style {
+  .ticket-panel[data-still='false'] { translate: 32px 0; opacity: 0; }
+}
+:root[data-theme='light'] .ticket-panel { box-shadow: -12px 0 32px rgb(0 0 0 / 0.1); }
+@media (prefers-reduced-motion: reduce) {
+  .ticket-panel { transition: none; }
 }

@@ -334,14 +334,18 @@ async def route_project(db: AsyncSession, project: Project, now_ms: int) -> dict
 async def run_chat_routing(db: AsyncSession, now_ms: int) -> dict[str, int]:
     """Cron entry point: every project that turned either option on."""
     total = {"assigned": 0, "alerted": 0}
-    for project in (await db.scalars(select(Project))).all():
+    for pid in (await db.scalars(select(Project.id))).all():
+        # One at a time: after a failure, the rollback forgets every project already loaded.
+        project = await db.get(Project, pid)
+        if project is None:
+            continue
         s = ticket_settings(project)
         if not (s.get("auto_assign") or s.get("overdue_alert")):
             continue
         try:
             got = await route_project(db, project, now_ms)
         except Exception:
-            logger.exception("Chat routing failed for project %s", project.id)
+            logger.exception("Chat routing failed for project %s", pid)
             await db.rollback()
             continue
         total["assigned"] += got["assigned"]

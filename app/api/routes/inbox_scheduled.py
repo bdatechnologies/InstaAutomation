@@ -254,7 +254,7 @@ async def deliver(
     """Send a claimed row. Returns None when sent, or the reason it failed (row kept, red)."""
     from app.api.routes.inbox import ManualReplyRequest, send_manual_reply
 
-    project_id, sub = row.project_id, row.subscriber_id
+    row_id, project_id, sub = row.id, row.project_id, row.subscriber_id
     error: str | None = None
     project = await db.get(Project, project_id)
     author = dict(row.author or {})
@@ -273,9 +273,9 @@ async def deliver(
             error = str(exc.detail)[:300]
         except Exception:
             await db.rollback()
-            logger.exception("Scheduled reply %s failed", row.id)
+            logger.exception("Scheduled reply %s failed", row_id)
             error = "Something went wrong while sending."
-    fresh = await db.get(ScheduledReply, row.id)
+    fresh = await db.get(ScheduledReply, row_id)
     if fresh is not None:
         if error:
             fresh.status = FAILED

@@ -59,6 +59,10 @@ async def bot_reply_allowed(project_id: int, sender: str) -> bool:
     return True
 
 
+# A mailbox that worked this recently is fine: a dropped connection isn't shown as a problem.
+DROPS_OK_MS = 10 * 60_000
+
+
 def subscriber_id_for(address: str) -> str:
     return SUBSCRIBER_PREFIX + address.strip().lower()[:240]
 
@@ -123,6 +127,7 @@ async def check_mailbox(db: AsyncSession, project: Project) -> int:
     """Import new emails from the project's label. Returns how many became messages."""
     if not mailbox_connected(project):
         return 0
+    pid = project.id
     used = dict(project.email_settings or {})
     es = used
     try:
@@ -131,6 +136,14 @@ async def check_mailbox(db: AsyncSession, project: Project) -> int:
             cfg, int(es.get("last_uid") or 0), int(es.get("uidvalidity") or 0)
         )
     except mail.MailboxError as exc:
+        if isinstance(exc, mail.MailboxDropped) and _just_worked(used):
+            # Mail servers hang up now and then: the check a minute from now reads the same emails.
+            logger.warning("Mailbox check cut off, trying again soon (project %s): %s", pid, exc)
+            renewed = _renewed(used, es)
+            if renewed and await _hold_mailbox(db, project, used):
+                project.email_settings = {**project.email_settings, **renewed}
+            await db.commit()
+            return 0
         await _record_error(db, project, str(exc), used, _renewed(used, es))
         return 0
     if not await _hold_mailbox(db, project, used):
@@ -140,31 +153,74 @@ async def check_mailbox(db: AsyncSession, project: Project) -> int:
         **project.email_settings,
         **_renewed(used, es),
         "uidvalidity": result.uidvalidity,
-        "last_uid": result.last_uid,
+        # Emails that were read count as done one by one, below: a restart loses none of them.
+        "last_uid": int(es.get("last_uid") or 0) if result.raws else result.last_uid,
     }
     _set_status(project, "connected")
     await db.commit()
 
     imported = 0
-    for _uid, raw in result.raws:
-        bounce = mail.parse_bounce(raw)
-        if bounce is not None:
-            try:
-                if await apply_bounce(db, project, bounce):
-                    continue  # shown on the chat as "not delivered", not as a new chat
-            except Exception:  # noqa: BLE001
-                await db.rollback()
-                logger.exception("Reading a bounce failed (project %s)", project.id)
-        parsed = mail.parse_email(raw)
-        if parsed is None or parsed.from_email == str(project.email_address).lower():
-            continue  # our own sent replies, or an unreadable email
-        try:
-            if await import_email(db, project, parsed, bot_on=bool(es.get("bot_enabled"))):
-                imported += 1
-        except Exception:  # noqa: BLE001 - one bad email must not block the rest
-            await db.rollback()
-            logger.exception("Importing an email failed (project %s)", project.id)
+    for uid, raw in result.raws:
+        if await _import_raw(db, project, raw, bot_on=bool(es.get("bot_enabled"))):
+            imported += 1
+        if not await _hold_mailbox(db, project, used):
+            await db.commit()
+            break  # disconnected or changed meanwhile
+        project.email_settings = {**project.email_settings, "last_uid": uid}
+        await db.commit()
     return imported
+
+
+def _just_worked(es: dict[str, Any]) -> bool:
+    checked = int(es.get("checked_at_ms") or 0)
+    return es.get("status") == "connected" and time.time() * 1000 - checked < DROPS_OK_MS
+
+
+async def _import_raw(db: AsyncSession, project: Project, raw: bytes, bot_on: bool) -> bool:
+    """One email from the mailbox. True if it became a message. One that fails is tried once
+    more, then named in the error list, so a bad email never costs the others."""
+    pid = project.id
+    try:
+        bounce, parsed = mail.parse_bounce(raw), mail.parse_email(raw)
+    except Exception as exc:  # noqa: BLE001 - unreadable: it would fail the same way every minute
+        logger.exception("Reading an email failed (project %s)", pid)
+        await _record_lost(db, project, "", exc)
+        return False
+    if bounce is not None:
+        try:
+            if await apply_bounce(db, project, bounce):
+                return False  # shown on the chat as "not delivered", not as a new chat
+        except Exception:  # noqa: BLE001
+            logger.exception("Reading a bounce failed (project %s)", pid)
+            await db.rollback()
+            await db.refresh(project)  # a rollback forgets what was loaded
+    if parsed is None or parsed.from_email == str(project.email_address).lower():
+        return False  # our own sent replies, or an unreadable email
+    for last_try in (False, True):
+        try:
+            return await import_email(db, project, parsed, bot_on=bot_on)
+        except Exception as exc:  # noqa: BLE001 - one bad email must not block the rest
+            logger.exception("Importing an email failed (project %s)", pid)
+            await db.rollback()
+            await db.refresh(project)
+            # Without its own id a second try could show it twice.
+            if last_try or not parsed.message_id:
+                await _record_lost(db, project, parsed.from_email, exc)
+                return False
+    return False
+
+
+async def _record_lost(db: AsyncSession, project: Project, sender: str, exc: Exception) -> None:
+    db.add(
+        ErrorLog(
+            project_id=project.id,
+            kind="email",
+            ref=sender[:200],
+            detail=f"An email couldn't be imported, open it in the mailbox: {type(exc).__name__}",
+            created_at_ms=int(time.time() * 1000),
+        )
+    )
+    await db.commit()
 
 
 async def _store_attachments(

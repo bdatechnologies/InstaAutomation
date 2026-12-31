@@ -1102,15 +1102,17 @@ async def check_mailboxes(ctx: dict[str, Any]) -> None:
         return
     try:
         async with AsyncSessionLocal() as db:
-            projects = (
-                await db.scalars(select(Project).where(Project.email_address.is_not(None)))
+            ids = (
+                await db.scalars(select(Project.id).where(Project.email_address.is_not(None)))
             ).all()
-            for project in projects:
-                try:
-                    await check_mailbox(db, project)
-                except Exception:  # noqa: BLE001 - one mailbox must not stop the others
-                    await db.rollback()
-                    logger.exception("Checking mailbox failed (project %s)", project.id)
+        for pid in ids:
+            try:
+                async with AsyncSessionLocal() as db:  # its own: one failure can't touch the next
+                    project = await db.get(Project, pid)
+                    if project is not None:
+                        await check_mailbox(db, project)
+            except Exception:  # noqa: BLE001 - one mailbox must not stop the others
+                logger.exception("Checking mailbox failed (project %s)", pid)
     finally:
         await redis.delete("instaflow:email:check-lock")
 

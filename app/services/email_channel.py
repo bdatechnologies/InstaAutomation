@@ -152,6 +152,10 @@ def _quote_folder(name: str) -> str:
     return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+class MailboxDropped(MailboxError):
+    """The connection broke off (Gmail does this now and then): the next check usually works."""
+
+
 def _imap_login(cfg: MailboxConfig) -> imaplib.IMAP4_SSL:
     assert_public_host(cfg.imap_host, cfg.imap_port)
     try:
@@ -159,12 +163,15 @@ def _imap_login(cfg: MailboxConfig) -> imaplib.IMAP4_SSL:
             cfg.imap_host, cfg.imap_port, ssl_context=ssl.create_default_context(), timeout=TIMEOUT
         )
     except (OSError, imaplib.IMAP4.error) as exc:
-        raise MailboxError(f"Can't reach the mail server {cfg.imap_host}.") from exc
+        raise MailboxDropped(f"Can't reach the mail server {cfg.imap_host}.") from exc
     try:
         if cfg.oauth_token:
             imap.authenticate("XOAUTH2", lambda _challenge: xoauth2(cfg).encode())
         else:
             imap.login(cfg.username, cfg.password)
+    except (OSError, imaplib.IMAP4.abort) as exc:  # cut off while signing in, not refused
+        _safe_logout(imap)
+        raise MailboxDropped(f"Can't reach the mail server {cfg.imap_host}.") from exc
     except imaplib.IMAP4.error as exc:
         _safe_logout(imap)
         if cfg.oauth_token:
@@ -230,6 +237,8 @@ def check_connection_sync(cfg: MailboxConfig) -> tuple[int, int]:
     imap = _imap_login(cfg)
     try:
         result = _select(imap, cfg.folder)
+    except (OSError, imaplib.IMAP4.error) as exc:
+        raise MailboxDropped(f"The connection to {cfg.imap_host} broke off. Try again.") from exc
     finally:
         _safe_logout(imap)
     _smtp_login_check(cfg)
@@ -263,9 +272,17 @@ def fetch_new_sync(cfg: MailboxConfig, last_uid: int, uidvalidity: int) -> Fetch
         uids = sorted(int(x) for x in (data[0] or b"").split() if int(x) > last_uid)
         result = FetchResult(validity, last_uid)
         for uid in uids[:MAX_PER_CHECK]:
-            result.raws.append((uid, _fetch_one(imap, uid)))
+            try:
+                raw = _fetch_one(imap, uid)
+            except (OSError, imaplib.IMAP4.error):
+                if not result.raws:
+                    raise
+                break  # keep what was read; the next check reads the rest
+            result.raws.append((uid, raw))
             result.last_uid = uid
         return result
+    except (OSError, imaplib.IMAP4.error) as exc:
+        raise MailboxDropped(f"The connection to {cfg.imap_host} broke off.") from exc
     finally:
         _safe_logout(imap)
 

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useFileDrop } from '../fileDrop';
 import { useKeptState } from '../reloadMemory';
+import { readWork, useKeepOnLeave, workKey } from '../keptWork';
 import { PageShapes } from './Skeleton';
 import { ListBlocks } from './ListBlocks';
 import { Check, ChevronDown, ClipboardPaste, Clock, FileText, Globe, LayoutTemplate, Loader2, Lock, MessageCircleQuestion, Pencil, Plus, RefreshCw, Search, ThumbsDown, ThumbsUp, Trash2, Upload, Users, X } from 'lucide-react';
@@ -7,13 +9,14 @@ import { useAi } from '../aiSwitches';
 import { jsonBody, problemText as errorText, tryApi as api, type ProjectDetail } from '../api';
 import { parseQaBulk, type ParsedQA } from '../utils/parseQaBulk';
 import { EmptyState } from './EmptyState';
-import { KnowledgeTemplates } from './KnowledgeTemplates';
+import { KnowledgeTemplates, type KeptAnswers } from './KnowledgeTemplates';
 import { UnansweredQuestions } from './UnansweredQuestions';
 import { BatchTestCard, BotRulesCard } from './BotGuidance';
 import { FormattedText } from './FormattedText';
 import { InfoTip } from './SettingsUi';
 import { PageTour, TourButton, useTour, type TourStep } from './PageTour';
 import { ConfirmDialog } from './ConfirmDialog';
+import { Toast } from './Toast';
 import { Unfold } from './Unfold';
 import { HoverTips } from './HoverTips';
 import OverlayScrollbar from './OverlayScrollbar';
@@ -78,6 +81,21 @@ interface SitePage {
 /** A whole-site link is busy while it or any of its pages is still being read. */
 /** The files the bot can read (app/services/bot/file_text.py). */
 const FILE_TYPES = '.pdf,.docx,.xlsx,.pptx,.csv,.txt,.md,.html,.htm';
+const MAX_AT_ONCE = 20;
+
+/** Why the bot can't read this file, or null. The server checks the same again. */
+function wontRead(file: File): string | null {
+  const ending = /\.[^.]+$/.exec(file.name.toLowerCase())?.[0] ?? '';
+  if (/^\.(doc|xls|ppt)$/.test(ending)) return `it’s an old Office file. Save it as ${ending}x first.`;
+  if (!FILE_TYPES.split(',').includes(ending)) return 'use a PDF, Word, Excel, PowerPoint, CSV, text or web page file.';
+  if (!file.size) return 'the file is empty.';
+  return file.size > 10 * 1024 * 1024 ? 'it’s bigger than 10 MB.' : null;
+}
+
+/** Its own component, so dragging never redraws the page. */
+function DropDocuments({ onFiles }: { onFiles: (files: File[], folders: number) => void }) {
+  return useFileDrop('knowledge', onFiles) ? <Toast text="Drop to add to your documents" /> : null;
+}
 
 const siteBusy = (d: Doc) => d.status === 'processing' || (d.pages ?? []).some((p) => p.status === 'processing');
 
@@ -157,6 +175,20 @@ const SEARCH_FROM = 6;
 const qaId = (qa: { id: number }) => qa.id;
 const docId = (d: { id: number }) => d.id;
 
+interface KeptQa {
+  editingId?: number | 'new' | null;
+  question?: string;
+  alts?: string;
+  answer?: string;
+  audience?: Audience;
+  seenMs?: number | null;
+  opened?: string;
+  bulkText?: string;
+  bulkItems?: ParsedQA[];
+}
+const qaForm = (question: string, alts: string, answer: string, audience: Audience) =>
+  JSON.stringify([question.trim(), alts.trim(), answer.trim(), audience]);
+
 export function KnowledgePage({
   projectId,
   onOpenHelpArticle,
@@ -167,18 +199,23 @@ export function KnowledgePage({
 }) {
   const ai = useAi();
   const [project, setProject] = useState<ProjectDetail | null>(null);
-  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(() => readWork<KeptAnswers>(workKey('template', projectId))?.open ?? false);
   const [qasExpanded, setQasExpanded] = useKeptState('knowledge.open', false);
   const [qas, setQas] = useState<QA[]>([]);
   const tour = useTour('knowledge', project != null);
   const [docs, setDocs] = useState<Doc[]>([]);
   const [error, setError] = useState<string | null>(null);
 
-  const [editingId, setEditingId] = useState<number | 'new' | null>(null);
-  const [question, setQuestion] = useState('');
-  const [alts, setAlts] = useState('');
-  const [answer, setAnswer] = useState('');
-  const [audience, setAudience] = useState<Audience>('everyone');
+  // Half-typed Q&As that weren't saved when the page was left are there on coming back.
+  const [kept] = useState(() => readWork<KeptQa>(workKey('qa', projectId)));
+  const [editingId, setEditingId] = useState<number | 'new' | null>(kept?.editingId ?? null);
+  const [question, setQuestion] = useState(kept?.question ?? '');
+  const [alts, setAlts] = useState(kept?.alts ?? '');
+  const [answer, setAnswer] = useState(kept?.answer ?? '');
+  const [audience, setAudience] = useState<Audience>(kept?.audience ?? 'everyone');
+  const [stillHere, setStillHere] = useState(kept !== null);
+  /** The form as it was opened. */
+  const opened = useRef(kept?.opened ?? '');
   const [qaFilter, setQaFilter] = useKeptState<'all' | 'unhelpful' | 'stale'>('knowledge.filter', 'all');
   const [qaSearch, setQaSearch] = useState('');
   const qaListRef = useRef<HTMLDivElement>(null);
@@ -191,13 +228,22 @@ export function KnowledgePage({
   const [pageBusy, setPageBusy] = useState<string | null>(null);
 
   /** When the Q&A being edited was last saved, as this screen knew it. */
-  const [seenMs, setSeenMs] = useState<number | null>(null);
+  const [seenMs, setSeenMs] = useState<number | null>(kept?.seenMs ?? null);
   const [saving, setSaving] = useState(false);
 
-  const [bulkOpen, setBulkOpen] = useState(false);
-  const [bulkText, setBulkText] = useState('');
-  const [bulkItems, setBulkItems] = useState<ParsedQA[]>([]);
+  const [bulkOpen, setBulkOpen] = useState(Boolean(kept?.bulkText));
+  const [bulkText, setBulkText] = useState(kept?.bulkText ?? '');
+  const [bulkItems, setBulkItems] = useState<ParsedQA[]>(kept?.bulkItems ?? []);
   const [bulkSaving, setBulkSaving] = useState(false);
+  const whileSaving = useKeepOnLeave<KeptQa>(workKey('qa', projectId), () => {
+    const typing = editingId !== null && qaForm(question, alts, answer, audience) !== opened.current;
+    const pasting = bulkOpen && Boolean(bulkText.trim());
+    if (!typing && !pasting) return null;
+    return {
+      ...(typing ? { editingId, question, alts, answer, audience, seenMs, opened: opened.current } : {}),
+      ...(pasting ? { bulkText, bulkItems } : {}),
+    };
+  });
 
   const [testQuestion, setTestQuestion] = useState('');
   const [testing, setTesting] = useState(false);
@@ -205,13 +251,14 @@ export function KnowledgePage({
   const [turns, setTurns] = useState<{ question: string; result: TestResult }[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const [uploading, setUploading] = useState(false);
+  /** How far it is, while files are being added. */
+  const [uploading, setUploading] = useState<string | null>(null);
+  const [addedNote, setAddedNote] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [urlInput, setUrlInput] = useState('');
   const [addingUrl, setAddingUrl] = useState(false);
   const [wholeSite, setWholeSite] = useState(true);
   const [openSites, setOpenSites] = useState<Set<number>>(new Set());
-  const fileRef = useRef<HTMLInputElement>(null);
   const docsRef = useRef<HTMLElement>(null);
   const qaRef = useRef<HTMLElement>(null);
 
@@ -267,6 +314,7 @@ export function KnowledgePage({
   }, [busy, load]);
 
   const openEditor = (qa: QA | null, prefillQuestion = '') => {
+    setStillHere(false);
     setBulkOpen(false);
     setEditingId(qa ? qa.id : 'new');
     setQuestion(qa?.question ?? prefillQuestion);
@@ -274,9 +322,19 @@ export function KnowledgePage({
     setAnswer(qa?.answer ?? '');
     setAudience(qa?.audience ?? 'everyone');
     setSeenMs(qa?.updated_at_ms ?? null);
+    opened.current = qaForm(qa?.question ?? prefillQuestion, qa?.alt_questions.join('\n') ?? '', qa?.answer ?? '', qa?.audience ?? 'everyone');
+  };
+
+  const [askDiscard, setAskDiscard] = useState<QA | null>(null);
+  /** Opens a Q&A from the list, asking first if something else is half written. */
+  const editQa = (qa: QA) => {
+    const typing = editingId !== null && qaForm(question, alts, answer, audience) !== opened.current;
+    if (typing || (bulkOpen && bulkText.trim())) setAskDiscard(qa);
+    else openEditor(qa);
   };
 
   const openBulk = (initialText = '') => {
+    setStillHere(false);
     setEditingId(null);
     setBulkOpen(true);
     setBulkText(initialText);
@@ -302,9 +360,7 @@ export function KnowledgePage({
     }
   };
 
-  const saveBulk = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (bulkItems.length === 0) return;
+  const saveBulk = async (): Promise<boolean> => {
     setError(null);
     setNotice(null);
     setBulkSaving(true);
@@ -320,7 +376,7 @@ export function KnowledgePage({
         setBulkSaving(false);
         setError(await errorText(res));
         void load();
-        return;
+        return false;
       }
       const done = await res.json();
       created += done.created;
@@ -344,12 +400,11 @@ export function KnowledgePage({
     setBulkOpen(false);
     setBulkText('');
     setBulkItems([]);
-    await load();
+    void load();
+    return true;
   };
 
-  const saveQa = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (saving) return;
+  const saveQa = async (): Promise<boolean> => {
     setError(null);
     setSaving(true);
     const body = jsonBody({
@@ -367,11 +422,12 @@ export function KnowledgePage({
     if (!res.ok) {
       setError(await errorText(res));
       void load(); // the list shows what a teammate changed; the form keeps this text
-      return;
+      return false;
     }
     if (editingId === 'new') setQaSearch(''); // the new one is there to see
     setEditingId(null);
-    await load();
+    void load();
+    return true;
   };
 
   const deleteQa = (qa: QA) => setConfirmDel({ kind: 'qa', qa });
@@ -387,22 +443,74 @@ export function KnowledgePage({
     await load();
   };
 
-  const upload = async (file: File) => {
-    setError(null);
-    setUploading(true);
-    const form = new FormData();
-    form.append('file', file);
-    try {
-      const res = await api('/api/knowledge/docs', { method: 'POST', body: form });
-      if (!res.ok) setError(await errorText(res));
-    } catch {
-      setError("Couldn't reach the server. Check your connection and try again.");
-    } finally {
-      setUploading(false);
-      if (fileRef.current) fileRef.current.value = '';
+  /** One after the other. More can be dropped meanwhile: they join the line. */
+  const queue = useRef<File[]>([]);
+  const count = useRef({ total: 0, done: 0 });
+  const problemsNow = useRef<string[]>([]); // one list, also for files dropped while others are added
+  const projectNow = useRef(projectId);
+  projectNow.current = projectId;
+  const upload = async (picked: File[], folders = 0) => {
+    if (!uploading) problemsNow.current = [];
+    const problems = problemsNow.current;
+    if (folders) problems.push('Folders can’t be added. Open the folder and pick the files in it.');
+    const good = picked.filter((file) => {
+      const why = wontRead(file);
+      if (why) problems.push(`${file.name}: ${why}`);
+      return !why;
+    });
+    if (good.length > MAX_AT_ONCE) {
+      problems.unshift(`You can add ${MAX_AT_ONCE} files at a time. The first ${MAX_AT_ONCE} are being added.`);
+      good.length = MAX_AT_ONCE;
+    }
+    const tell = () => {
+      const more = problems.length - 5;
+      setError(problems.length ? [...problems.slice(0, 5), ...(more > 0 ? [`And ${more} more.`] : [])].join('\n') : null);
+    };
+    tell();
+    if (!good.length) return;
+    queue.current.push(...good);
+    count.current.total += good.length;
+    if (uploading) {
+      setUploading(`Adding ${count.current.done + 1} of ${count.current.total}…`);
+      return;
+    }
+    const project = projectId; // files go here, also when another project is opened meanwhile
+    let added = 0;
+    for (let file = queue.current.shift(); file; file = queue.current.shift()) {
+      const { done, total } = count.current;
+      setUploading(total > 1 ? `Adding ${done + 1} of ${total}…` : 'Adding your file…');
+      const form = new FormData();
+      form.append('file', file);
+      const res = await api('/api/knowledge/docs', {
+        method: 'POST',
+        body: form,
+        headers: { 'X-Project-Id': String(project) },
+      });
+      if (res.ok) added += 1;
+      else {
+        const why = await errorText(res);
+        problems.push(count.current.total > 1 && !why.includes(file.name) ? `${file.name}: ${why}` : why);
+      }
+      count.current.done += 1;
+    }
+    const several = count.current.total > 1;
+    count.current = { total: 0, done: 0 };
+    setUploading(null);
+    if (projectNow.current !== project) return;
+    if (problems.length) tell();
+    if (several && added) {
+      setAddedNote(`${added} ${added === 1 ? 'file' : 'files'} added`);
+      window.setTimeout(() => setAddedNote(null), 4000);
     }
     await load();
   };
+  // Leaving would drop the files still in line.
+  useEffect(() => {
+    if (!uploading) return;
+    const ask = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener('beforeunload', ask);
+    return () => window.removeEventListener('beforeunload', ask);
+  }, [uploading]);
 
   const toggleSite = (id: number) =>
     setOpenSites((prev) => {
@@ -631,7 +739,9 @@ export function KnowledgePage({
   );
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" data-files-here="knowledge">
+      <DropDocuments onFiles={(files, folders) => void upload(files, folders)} />
+      {uploading ? <Toast text={uploading} /> : addedNote && <Toast text={addedNote} />}
       <PageTour steps={KNOWLEDGE_TOUR} open={tour.open} onClose={tour.close} />
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="page-title text-white">
@@ -654,7 +764,7 @@ export function KnowledgePage({
       {/* Stays in view: Save and Upload can be far down the page. */}
       {error && (
         <div role="alert" className="sticky top-2 z-30 backdrop-blur-xl text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 p-2.5 rounded-lg flex justify-between gap-3">
-          <span>{error}</span>
+          <span className="whitespace-pre-line [overflow-wrap:anywhere]">{error}</span>
           <button onClick={() => setError(null)} aria-label="Dismiss">
             <X className="w-3.5 h-3.5" />
           </button>
@@ -680,6 +790,7 @@ export function KnowledgePage({
         <div className="space-y-4">
       {templatesOpen && (
         <KnowledgeTemplates
+          projectId={projectId}
           projectName={project?.name ?? 'your project'}
           existingQuestions={qas.map((q) => q.question)}
           onClose={() => setTemplatesOpen(false)}
@@ -779,7 +890,11 @@ export function KnowledgePage({
         )}
 
         <Unfold open={bulkOpen}>
-          <form onSubmit={saveBulk} className="space-y-3 border border-white/[0.06] rounded-xl p-3">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!bulkSaving && bulkItems.length) void whileSaving(saveBulk);
+            }} className="space-y-3 border border-white/[0.06] rounded-xl p-3">
             <div className="text-xs text-zinc-400">
               Paste multiple Q&amp;As at once—supports <span className="text-zinc-200">Q: / Also: / A:</span> blocks,
               YAML <span className="text-zinc-200">topics:</span> files, or JSON.
@@ -862,8 +977,17 @@ export function KnowledgePage({
           </form>
         </Unfold>
 
+        {stillHere && (editingId !== null || bulkOpen) && (
+          <p role="status" className="text-xs text-amber-300">
+            {editingId !== null ? 'Your unsaved Q&A is still here. Press Save to keep it.' : 'The text you pasted is still here. Press Import to add it.'}
+          </p>
+        )}
         <Unfold open={editingId !== null}>
-          <form onSubmit={saveQa} className="space-y-2 border border-white/[0.06] rounded-xl p-3">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!saving) void whileSaving(saveQa);
+            }} className="space-y-2 border border-white/[0.06] rounded-xl p-3">
             <input value={question} onChange={(e) => setQuestion(e.target.value)} onPaste={handleQuestionPaste} aria-label="Question" placeholder="Question, e.g. What are your opening hours? (or paste multiple Q&As)" maxLength={500} required className={input} />
             <textarea value={alts} onChange={(e) => setAlts(e.target.value)} rows={3} placeholder={'Other ways people ask it (one per line), e.g.\nwhen are you open\naap kab khulte ho'} className={input} />
             <textarea value={answer} onChange={(e) => setAnswer(e.target.value)} rows={3} placeholder="Answer" maxLength={4000} required className={input} />
@@ -955,7 +1079,7 @@ export function KnowledgePage({
                         <QaStats qa={qa} />
                       </div>
                       <div className="flex shrink-0 items-start">
-                        <button aria-label="Edit" data-tip="Edit" onClick={() => openEditor(qa)} className={iconBtn}>
+                        <button aria-label="Edit" data-tip="Edit" onClick={() => editQa(qa)} className={iconBtn}>
                           <Pencil className="w-4 h-4" />
                         </button>
                         <button aria-label="Delete" data-tip="Delete" onClick={() => deleteQa(qa)} className={`${iconBtn} hover:text-rose-400`}>
@@ -990,20 +1114,20 @@ export function KnowledgePage({
             <InfoTip text="Upload PDF, Word, Excel, PowerPoint, CSV, text or web page files (.pdf, .docx, .xlsx, .pptx, .csv, .txt, .md, .html), up to 10 MB each, or add a public URL. Use Update file or Sync now whenever you edit them." />
           </div>
           <label
-            data-tip="Add a file for the bot to read"
+            data-tip="Add files for the bot to read, or drop them on this page"
             className={`relative inline-flex items-center justify-center gap-1.5 text-xs min-w-[36px] min-h-[36px] px-2.5 sm:px-3 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100 cursor-pointer shrink-0 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-white/40 ${uploading ? 'opacity-50 pointer-events-none' : ''}`}
           >
             {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
             <span className="hidden sm:inline">Upload</span>
             <input
-              ref={fileRef}
               type="file"
+              multiple
               accept={FILE_TYPES}
-              aria-label="Upload file"
+              aria-label="Upload files"
               className="sr-only"
               onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) void upload(f);
+                void upload(Array.from(e.target.files ?? []));
+                e.target.value = '';
               }}
             />
           </label>
@@ -1137,21 +1261,32 @@ export function KnowledgePage({
         <HoverTips within={docsRef} />
       </section>
           <div data-tour="unanswered">
-            <UnansweredQuestions onReady={missesReady} learned={project === null ? null : qas.length - learning} onAdded={load} onOpenHelpArticle={onOpenHelpArticle} />
+            <UnansweredQuestions key={`unanswered-${projectId}`} projectId={projectId} onReady={missesReady} learned={project === null ? null : qas.length - learning} onAdded={load} onOpenHelpArticle={onOpenHelpArticle} />
           </div>
         </div>
 
         <div className="space-y-4">
           {testCard}
           <div data-tour="rules">
-            <BotRulesCard key={`rules-${projectId}`} onReady={rulesReady} />
+            <BotRulesCard key={`rules-${projectId}`} projectId={projectId} onReady={rulesReady} />
           </div>
           <div data-tour="batch">
-            <BatchTestCard key={`batch-${projectId}`} />
+            <BatchTestCard key={`batch-${projectId}`} projectId={projectId} />
           </div>
         </div>
       </div>
       </div>
+      <ConfirmDialog
+        open={askDiscard !== null}
+        title="Leave this text?"
+        message="What you're writing isn't saved yet. It will be lost."
+        confirmLabel="Leave it"
+        onConfirm={() => {
+          if (askDiscard) openEditor(askDiscard);
+          setAskDiscard(null);
+        }}
+        onCancel={() => setAskDiscard(null)}
+      />
       <ConfirmDialog
         open={confirmDel !== null}
         title={confirmDel?.kind === 'qa' ? 'Delete this Q&A?' : 'Remove this source?'}

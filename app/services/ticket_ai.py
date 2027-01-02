@@ -13,7 +13,7 @@ import re
 from typing import Any
 
 import numpy as np
-from sqlalchemy import exists, func, or_, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -550,22 +550,43 @@ def _avg(values: list[int]) -> int | None:
     return int(sum(values) / len(values)) if values else None
 
 
-def _period(rows: list[Any], start: int, end: int, now_ms: int) -> dict[str, Any]:
+def _first_reply(t: Any, reopenings: list[dict[str, Any]]) -> int | None:
+    """When the team first replied. Reopening a ticket clears its reply time, and keeps the one it
+    had in its history. Reopened before that was kept: nobody knows, so it isn't counted."""
+    if any("first_reply_at_ms" not in data for data in reopenings):
+        return None
+    had = [data["first_reply_at_ms"] for data in reopenings]
+    first: int | None = next((at for at in had if at), t.first_response_at_ms)
+    return first
+
+
+def _period(
+    rows: list[Any], events: list[Any], start: int, end: int, now_ms: int
+) -> dict[str, Any]:
     opened = [t for t in rows if start <= t.created_at_ms < end]
     resolved = [t for t in rows if t.resolved_at_ms and start <= t.resolved_at_ms < end]
-    replied = [t for t in opened if t.first_response_at_ms]
+    reopenings: dict[int, list[dict[str, Any]]] = {}
+    for e in events:
+        if e.kind == "reopened" or "first_reply_at_ms" in e.data:
+            reopenings.setdefault(e.ticket_id, []).append(e.data)
+    first_replies = [(t, _first_reply(t, reopenings.get(t.id, []))) for t in opened]
     # Tickets whose 24-hour promise is decided: answered, or past the deadline.
     decided = [t for t in opened if t.first_response_at_ms or t.due_at_ms <= now_ms]
     on_time = [
         t for t in decided if t.first_response_at_ms and t.first_response_at_ms <= t.due_at_ms
     ]
-    ratings = [t.rating for t in resolved if t.rating]
+    # By when the customer rated: a ticket reopened later keeps its rating. One rating a ticket,
+    # the latest.
+    latest = {
+        e.ticket_id: e.data.get("rating")
+        for e in events
+        if e.kind == "rated" and start <= e.created_at_ms < end
+    }
+    ratings = [n for n in latest.values() if n]
     return {
         "opened": len(opened),
         "resolved": len(resolved),
-        "avg_first_reply_ms": _avg(
-            [t.first_response_at_ms - t.created_at_ms for t in replied if t.first_response_at_ms]
-        ),
+        "avg_first_reply_ms": _avg([at - t.created_at_ms for t, at in first_replies if at]),
         "on_time_rate": round(len(on_time) / len(decided), 3) if decided else None,
         "avg_resolve_ms": _avg(
             [t.resolved_at_ms - t.created_at_ms for t in resolved if t.resolved_at_ms]
@@ -586,11 +607,11 @@ async def ticket_report(
         (
             await db.execute(
                 select(
+                    Ticket.id,
                     Ticket.created_at_ms,
                     Ticket.resolved_at_ms,
                     Ticket.first_response_at_ms,
                     Ticket.due_at_ms,
-                    Ticket.rating,
                     Ticket.category,
                     Ticket.channel,
                 ).where(
@@ -603,8 +624,36 @@ async def ticket_report(
             )
         ).all()
     )
-    current = _period(rows, start, now_ms + 1, now_ms)
-    previous = _period(rows, previous_start, start, now_ms)
+    # What a reopened ticket no longer says itself.
+    events = list(
+        (
+            await db.execute(
+                select(
+                    TicketEvent.ticket_id,
+                    TicketEvent.kind,
+                    TicketEvent.created_at_ms,
+                    TicketEvent.data,
+                )
+                .join(Ticket, Ticket.id == TicketEvent.ticket_id)
+                .where(
+                    *mine,
+                    Ticket.updated_at_ms >= previous_start,  # each of these is an update too
+                    or_(
+                        TicketEvent.kind.in_(("rated", "reopened")),
+                        and_(  # a teammate reopened it
+                            TicketEvent.kind == "status",
+                            TicketEvent.data["old"].as_string().in_((svc.RESOLVED, svc.CLOSED_TICKET)),
+                            TicketEvent.data["new"].as_string().in_(svc.ACTIVE),
+                        ),
+                    ),
+                    TicketEvent.created_at_ms >= previous_start,
+                )
+                .order_by(TicketEvent.created_at_ms, TicketEvent.id)
+            )
+        ).all()
+    )
+    current = _period(rows, events, start, now_ms + 1, now_ms)
+    previous = _period(rows, events, previous_start, start, now_ms)
     opened_now = [t for t in rows if start <= t.created_at_ms <= now_ms]
     by_category: dict[str, int] = {}
     by_channel: dict[str, int] = {}

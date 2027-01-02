@@ -2,10 +2,11 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import { createPortal, flushSync } from 'react-dom';
 import { inboxView } from '../inboxNotify';
 import { keepValue, useKeptState } from '../reloadMemory';
+import { heldFiles, liveWork, workKey } from '../keptWork';
 import { TicketCard } from './TicketCard';
 import { SlidingPill } from './SlidingPill';
 import { NOTIFICATIONS_REFRESH_EVENT } from './NotificationBell';
-import { api, getProjectId, jsonBody, downloadFile, stillness, TZ_OFFSET_MIN } from '../api';
+import { api, getProjectId, jsonBody, downloadFile, stillness, tryApi, TZ_OFFSET_MIN } from '../api';
 import {
   addReply,
   deliverReply,
@@ -83,11 +84,14 @@ import {
   Check,
   Link2,
   Lock,
+  Camera,
   Hash,
+  Laptop,
   FileText,
   ExternalLink,
   UserCheck,
   MoreHorizontal,
+  MoreVertical,
   Sparkles,
   AtSign,
   Eye,
@@ -145,6 +149,9 @@ import {
   type ChatTotals,
 } from '../chatListCache';
 import { smallPhoto } from '../smallPhoto';
+import { deviceName } from '../device';
+import { ASK_KINDS, AskedCard, askedFor, BotLimitRow, ChatFileRows, type AskKind, type BotLimit, type PhotoState } from './ChatFiles';
+import { DropHere, MAX_WAITING, WaitingFiles, letGo, sortFiles, waitingFile, type WaitingFile } from './WaitingFiles';
 import { useStillRows } from '../stillRows';
 
 interface EntrySource {
@@ -225,6 +232,9 @@ interface MessageAttachment {
   id?: number;
   title?: string;
   description?: string;
+  /** A request for a photo, PDF or video, and on the visitor's file: the request it answers. */
+  kind?: string;
+  ask?: string;
 }
 
 interface HelpArticleChoice {
@@ -379,6 +389,8 @@ interface StarredMessage {
 }
 
 interface LeadDetails {
+  /** May delete any photo or file here (others: only what they sent). */
+  deletes_files?: boolean;
   subscriber_id: string;
   priority?: boolean;
   merged_into?: string | null;
@@ -404,6 +416,10 @@ interface LeadDetails {
   page_url?: string | null;
   visited_pages?: string[];
   user_agent?: string | null;
+  storage?: { files: number; bytes: number };
+  photos?: PhotoState | null;
+  /** Only while the bot is stopped here by the channel's limit. */
+  bot_limit?: BotLimit | null;
   ip_address?: string | null;
   location?: VisitorPlace | null;
   notes?: LeadNote[];
@@ -658,6 +674,49 @@ function getMessageAttachments(m: MessageItem): { type: string; url: string; nam
   return out;
 }
 
+/** "photo", "2 photos", "video" or "file": what Delete would delete. */
+function fileWord(m: MessageItem): string {
+  const files = getMessageAttachments(m);
+  const kind = files.every((f) => f.type === files[0].type) ? files[0].type : 'file';
+  const word = kind === 'image' ? 'photo' : kind === 'video' ? 'video' : 'file';
+  return files.length > 1 ? `${files.length} ${word}s` : word;
+}
+
+/** The live event after the files of a message were deleted. */
+interface FilesDeleted {
+  message_id: number;
+  /** It was only a file: the whole message is gone. */
+  gone: boolean;
+  attachments: MessageAttachment[];
+}
+
+function MenuRow({
+  icon: Icon,
+  label,
+  onClick,
+  disabled,
+  danger,
+}: {
+  icon: typeof Pin;
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+  danger?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      disabled={disabled}
+      onClick={onClick}
+      className={`w-full h-8 flex items-center gap-2.5 text-left text-[12.5px] disabled:opacity-50 ${danger ? 'text-rose-300' : 'text-zinc-100'}`}
+    >
+      <Icon className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+      {label}
+    </button>
+  );
+}
+
 const STAGE_OPTIONS = ['opener', 'new', 'interested', 'qualified', 'customer'];
 
 const QUICK_REPLIES: { cmd: string; label: string; text: string }[] = [
@@ -668,11 +727,19 @@ const QUICK_REPLIES: { cmd: string; label: string; text: string }[] = [
   { cmd: '/closing', label: 'Wrap up conversation', text: 'Glad I could help! Feel free to reach back out anytime if you need anything else.' },
 ];
 
+const NO_FILES: WaitingFile[] = [];
+/** A half-written reply, or a note for the team only. */
+interface Draft {
+  text: string;
+  note: boolean;
+}
+
 const ATTACH_ACCEPT = 'image/*,video/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.txt,.zip';
 
 /** What to draw for a photo, file or article that isn't saved on the server yet. */
 function outgoingAttachments(o: OutgoingReply): MessageAttachment[] | undefined {
   if (o.article) return [{ type: 'article', ...o.article }];
+  if (o.ask) return [{ type: 'ask_file', kind: o.ask }];
   if (!o.media) return undefined;
   const { kind, name, size, url } = o.media;
   const here = previewOf(o.cid) ?? url;
@@ -684,6 +751,7 @@ function outgoingAttachments(o: OutgoingReply): MessageAttachment[] | undefined 
 function outgoingPreview(o: OutgoingReply): string {
   if (o.text) return o.text;
   if (o.article) return `📖 ${o.article.title || 'Article'}`;
+  if (o.ask) return askedFor(o.ask);
   if (o.media) return o.media.kind === 'image' ? '📷 Photo' : `📄 ${o.media.name || 'File'}`;
   return '';
 }
@@ -872,6 +940,12 @@ const ARTICLE_HINTS = ['Article titles', 'Words in articles'];
 const MERGE_HINTS = ['Customer names', 'Email addresses', 'Last messages'];
 const LINK_HINTS = ['Ticket numbers', 'Subjects', 'Customer names', 'Email addresses'];
 
+/** Phones: the open chat this step of the browser's history stands for. */
+const chatStep = (projectId: number): string | null => {
+  const at = window.history.state?.inboxChat as { id: string; project: number } | undefined;
+  return at?.project === projectId ? at.id : null;
+};
+
 export function LiveInbox({ projectId, initialSubscriberId = null, startList = null, startPerson = null, initialContact = null, backTo = null, onBackToList, onOpenHelpArticle, onConnectChannel }: LiveInboxProps) {
   const [threads, setThreads] = useState<ThreadItem[]>(() => savedChatList(projectId) ?? []);
   const [loadingThreads, setLoadingThreads] = useState(() => !savedChatList(projectId));
@@ -975,15 +1049,27 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   useStillRows(selectMode);
   useEffect(warmEmoji, []);
   const [selectedSubs, setSelectedSubs] = useState<string[]>([]);
+  // Another list, other chats: nothing stays picked that can't be seen (Delete can't be undone).
+  useEffect(() => {
+    setSelectedSubs((cur) => (cur.length ? [] : cur));
+  }, [filter, channelFilter, tagFilter, activeViewId, search]);
   const [bulkBusy, setBulkBusy] = useState(false);
-  const [activeSubId, setActiveSubId] = useState<string | null>(initialSubscriberId);
+  // On a phone, going back to the Inbox goes back to the chat that was open there.
+  const [firstChat] = useState(
+    () =>
+      initialSubscriberId ??
+      (startList || startPerson || !window.matchMedia('(max-width: 767px)').matches ? null : chatStep(projectId)),
+  );
+  const firstChatRef = useRef(firstChat);
+  const [activeSubId, setActiveSubId] = useState<string | null>(firstChat);
   // A chat that was deleted, or that this person isn't allowed to open (team-only access).
   const [missingChat, setMissingChat] = useState(false);
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [leadDetails, setLeadDetails] = useState<LeadDetails | null>(null);
   // WhatsApp-style pinned messages (up to 3 per chat, 7d / 30d / always).
-  const [pinMenuMsgId, setPinMenuMsgId] = useState<number | null>(null);
-  const [pinMenuAlign, setPinMenuAlign] = useState<'left' | 'right'>('left');
+  /** The open three-dots menu of a message, and the side it opens to. */
+  const [msgMenu, setMsgMenu] = useState<{ id: number; up: boolean; right: boolean; pinning: boolean } | null>(null);
+  const [deletingFiles, setDeletingFiles] = useState<MessageItem | null>(null);
   const [pinIdx, setPinIdx] = useState(0);
   const [pinBusy, setPinBusy] = useState(false);
   const [pinNotice, setPinNotice] = useState<string | null>(null);
@@ -1004,26 +1090,49 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const [jumpDate, setJumpDate] = useState('');
   const [jumpDateBusy, setJumpDateBusy] = useState(false);
   useEffect(() => {
-    setPinMenuMsgId(null);
-    setPinIdx(0);
-    setPinNotice(null);
-    setReplyTo(null);
-    setCopiedMsgId(null);
-    setJumpDate('');
-    setUnreadDividerMs(null);
-    unreadCapturedForRef.current = null;
-  }, [activeSubId]);
-  useEffect(() => {
     if (!pinNotice) return;
     const t = window.setTimeout(() => setPinNotice(null), 2600);
     return () => window.clearTimeout(t);
   }, [pinNotice]);
   useEffect(() => {
-    if (pinMenuMsgId === null) return;
-    const close = () => setPinMenuMsgId(null);
+    if (!msgMenu) return;
+    const close = () => setMsgMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      close();
+    };
     document.addEventListener('mousedown', close);
-    return () => document.removeEventListener('mousedown', close);
-  }, [pinMenuMsgId]);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', close);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [msgMenu]);
+  const openMsgMenu = (id: number, button: HTMLElement) => {
+    const box = messagesBoxRef.current?.getBoundingClientRect();
+    const at = button.getBoundingClientRect();
+    setMsgMenu((cur) =>
+      cur?.id === id
+        ? null
+        : {
+            id,
+            up: !box || at.top - box.top > 200,
+            right: Boolean(box && at.left - box.left > box.width / 2),
+            pinning: false,
+          },
+    );
+  };
+  /** Files of a message were deleted, here or by a teammate: gone from the screen at once. */
+  const dropFiles = (subId: string, gone: FilesDeleted) => {
+    messagesCacheRef.current.delete(subId);
+    if (activeSubRef.current !== subId) return;
+    setMessages((cur) =>
+      gone.gone
+        ? cur.filter((m) => m.id !== gone.message_id)
+        : cur.map((m) => (m.id === gone.message_id ? { ...m, attachments: gone.attachments } : m)),
+    );
+  };
   const applyPins = (subId: string, pins: PinnedMessage[]) => {
     setLeadDetails((cur) => {
       if (!cur || cur.subscriber_id !== subId) return cur;
@@ -1033,11 +1142,15 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     });
     setPinIdx((i) => (pins.length ? i % pins.length : 0));
   };
+  /** A problem to show above the messages, unless another chat was opened meanwhile. */
+  const tellHere = (subId: string, text: string) => {
+    if (activeSubRef.current === subId) setPinNotice(text);
+  };
   const pinMessage = async (msgId: number, duration: '7d' | '30d' | 'always') => {
     if (!activeSubId || pinBusy) return;
     const subId = activeSubId;
     setPinBusy(true);
-    setPinMenuMsgId(null);
+    setMsgMenu(null);
     try {
       const res = await api(`/api/inbox/threads/${subId}/pins`, {
         method: 'POST',
@@ -1045,12 +1158,12 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       });
       const data = await res.json().catch(() => null);
       if (!res.ok) {
-        setPinNotice(typeof data?.detail === 'string' ? data.detail : 'Could not pin message.');
+        tellHere(subId, typeof data?.detail === 'string' ? data.detail : 'Could not pin message.');
         return;
       }
       applyPins(subId, Array.isArray(data?.pinned_messages) ? data.pinned_messages : []);
     } catch {
-      setPinNotice('Could not reach the server.');
+      tellHere(subId, 'Could not reach the server.');
     } finally {
       setPinBusy(false);
     }
@@ -1059,11 +1172,12 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     if (!activeSubId || pinBusy) return;
     const subId = activeSubId;
     setPinBusy(true);
-    setPinMenuMsgId(null);
+    setMsgMenu(null);
     try {
-      const res = await api(`/api/inbox/threads/${subId}/pins/${msgId}`, { method: 'DELETE' });
+      const res = await tryApi(`/api/inbox/threads/${subId}/pins/${msgId}`, { method: 'DELETE' });
       const data = await res.json().catch(() => null);
       if (res.ok) applyPins(subId, Array.isArray(data?.pinned_messages) ? data.pinned_messages : []);
+      else tellHere(subId, 'Could not unpin. Try again.');
     } finally {
       setPinBusy(false);
     }
@@ -1073,8 +1187,9 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     const subId = activeSubId;
     setPinBusy(true);
     try {
-      const res = await api(`/api/inbox/threads/${subId}/pins`, { method: 'DELETE' });
+      const res = await tryApi(`/api/inbox/threads/${subId}/pins`, { method: 'DELETE' });
       if (res.ok) applyPins(subId, []);
+      else tellHere(subId, 'Could not unpin. Try again.');
     } finally {
       setPinBusy(false);
     }
@@ -1094,25 +1209,26 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     try {
       const res = await api(`/api/inbox/threads/${subId}/around?message_id=${msgId}&limit=100`);
       if (!res.ok) {
-        setPinNotice('Could not load that message.');
+        tellHere(subId, 'Could not load that message.');
         return;
       }
       const d = await res.json();
       if (activeSubRef.current !== subId) return;
       const aroundMsgs: MessageItem[] = Array.isArray(d?.messages) ? d.messages : [];
       if (aroundMsgs.length === 0) {
-        setPinNotice('Message not found in this chat.');
+        tellHere(subId, 'Message not found in this chat.');
         return;
       }
       setMessages(aroundMsgs);
       setHasOlder(Boolean(d?.has_more));
+      markNewer(Boolean(d?.has_newer));
       window.requestAnimationFrame(() => {
         window.requestAnimationFrame(() => {
           highlightAndScroll(d?.anchor_message_id ?? msgId);
         });
       });
     } catch {
-      setPinNotice('Could not reach the server.');
+      tellHere(subId, 'Could not reach the server.');
     }
   };
   const jumpToPin = (msgId: number) => {
@@ -1140,12 +1256,12 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
           });
       const data = await res.json().catch(() => null);
       if (!res.ok) {
-        setPinNotice(typeof data?.detail === 'string' ? data.detail : 'Could not update star.');
+        tellHere(subId, typeof data?.detail === 'string' ? data.detail : 'Could not update star.');
         return;
       }
       applyStars(subId, Array.isArray(data?.starred_messages) ? data.starred_messages : []);
     } catch {
-      setPinNotice('Could not reach the server.');
+      tellHere(subId, 'Could not reach the server.');
     } finally {
       setStarBusy(false);
     }
@@ -1178,18 +1294,19 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     try {
       const res = await api(`/api/inbox/threads/${subId}/around?ts_ms=${tsMs}&limit=100`);
       if (!res.ok) {
-        setPinNotice('Could not jump to that date.');
+        tellHere(subId, 'Could not jump to that date.');
         return;
       }
       const data = await res.json();
       if (activeSubRef.current !== subId) return;
       const aroundMsgs: MessageItem[] = Array.isArray(data?.messages) ? data.messages : [];
       if (aroundMsgs.length === 0) {
-        setPinNotice('No messages found around that date.');
+        tellHere(subId, 'No messages found around that date.');
         return;
       }
       setMessages(aroundMsgs);
       setHasOlder(Boolean(data?.has_more));
+      markNewer(Boolean(data?.has_newer));
       const anchor = data?.anchor_message_id ?? aroundMsgs[0]?.id;
       if (anchor != null) {
         window.requestAnimationFrame(() => {
@@ -1199,7 +1316,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         });
       }
     } catch {
-      setPinNotice('Could not reach the server.');
+      tellHere(subId, 'Could not reach the server.');
     } finally {
       setJumpDateBusy(false);
     }
@@ -1212,6 +1329,33 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const starredIds = new Set(starredList.map((s) => s.message_id));
   // Bounded LRU cache (last 100 opened contacts) so switching chats keeps Details mounted and instant.
   const leadDetailsCacheRef = useRef(new Map<string, LeadDetails>());
+  // The newest photo numbers of a chat, from live news or a save. An answer that was asked for
+  // before them is older and may not replace them.
+  const photoNewsRef = useRef(new Map<string, PhotoState>());
+  const showPhotos = (subId: string, photos: PhotoState) => {
+    photoNewsRef.current.set(subId, photos);
+    const kept = leadDetailsCacheRef.current.get(subId);
+    if (kept) rememberLeadDetails({ ...kept, photos });
+    setLeadDetails((cur) => (cur?.subscriber_id === subId ? { ...cur, photos } : cur));
+  };
+  const savePhotoLimit = async (subId: string, limit: number) => {
+    const before = photoNewsRef.current.get(subId);
+    try {
+      const res = await api(`/api/inbox/threads/${encodeURIComponent(subId)}/photos`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit }),
+      });
+      if (res.status === 404) return 'gone';
+      if (!res.ok) return 'failed';
+      const photos = (await res.json()) as PhotoState;
+      if (photoNewsRef.current.get(subId) === before) showPhotos(subId, photos);
+      return 'saved';
+    } catch {
+      return 'failed';
+    }
+  };
+
   const rememberLeadDetails = (lead: LeadDetails | null) => {
     if (!lead) return;
     const cache = leadDetailsCacheRef.current;
@@ -1243,7 +1387,9 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const chatFieldIds = new Set(chatFields.map((f) => f.id));
   const { teams, reload: reloadTeams } = useInboxTeams(projectId);
   const myTeamIds = new Set(teams.filter((t) => t.mine).map((t) => t.id));
-  const [replyText, setReplyText] = useState('');
+  // Each chat keeps its own half-written reply or note, also when the Inbox is left.
+  const draftsRef = useRef(liveWork<Draft>(workKey('replies', projectId)));
+  const [replyText, setReplyText] = useState(() => (activeSubId && draftsRef.current[activeSubId]?.text) || '');
   // Voice typing: spoken words are added to the reply box, never sent by themselves.
   const ai = useAi(); // AI buttons are only here if the project uses AI in the Inbox
   const dictation = useDictation(replyText, setReplyText, ai.inbox);
@@ -1284,9 +1430,6 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const [scheduleBusy, setScheduleBusy] = useState(false);
   const [scheduleError, setScheduleError] = useState('');
   const [sendError, setSendError] = useState('');
-  useEffect(() => {
-    setSendError('');
-  }, [activeSubId]);
   const [scheduledBusyId, setScheduledBusyId] = useState<number | null>(null);
   const scheduleRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -1297,12 +1440,24 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     document.addEventListener('mousedown', close);
     return () => document.removeEventListener('mousedown', close);
   }, [scheduleOpen]);
-  const [suggesting, setSuggesting] = useState(false);
+  const [suggestingIn, setSuggestingIn] = useState<string | null>(null); // the chat it was asked in
+  const suggesting = suggestingIn !== null && suggestingIn === activeSubId;
   const [summary, setSummary] = useState<
     { subId: string; loading: boolean; problem?: string; done?: string; waiting?: string; note?: string } | null
   >(null);
   const [suggestNote, setSuggestNote] = useState<string | null>(null);
-  const draftsRef = useRef<Record<string, string>>({});
+  // Pasted and dropped files wait here until Send: like drafts, each chat has its own.
+  const filesKey = workKey('files', projectId);
+  const [filesByChat, setFilesByChat] = useState<Record<string, WaitingFile[]>>(() =>
+    Object.fromEntries(Object.entries(heldFiles.get(filesKey) ?? {}).map(([chat, files]) => [chat, files.map(waitingFile)])),
+  );
+  useLayoutEffect(() => {
+    heldFiles.set(filesKey, Object.fromEntries(Object.entries(filesByChat).map(([chat, files]) => [chat, files.map((f) => f.file)])));
+  }, [filesKey, filesByChat]);
+  const filesByChatRef = useRef(filesByChat);
+  filesByChatRef.current = filesByChat;
+  useEffect(() => () => Object.values(filesByChatRef.current).forEach(letGo), []);
+  const waitingFiles = (activeSubId && filesByChat[activeSubId]) || NO_FILES;
   // Chats where the website visitor is typing right now (never what they type).
   const [typingSubs, setTypingSubs] = useState<Record<string, true>>({});
   const typingTimersRef = useRef<Record<string, number>>({});
@@ -1348,6 +1503,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const [toolsOpen, setToolsOpen] = useState(false);
   const [listsOpen, setListsOpen] = useState(false); // phones: the title's menu of lists and teams
   const articleAnim = useAnimatedOpen(articleOpen);
+  const [askOpen, setAskOpen] = useState(false);
+  const askAnim = useAnimatedOpen(askOpen);
   const [articleQuery, setArticleQuery] = useState('');
   const [articleChoices, setArticleChoices] = useState<HelpArticleChoice[] | null>(null);
   useEffect(() => {
@@ -1362,7 +1519,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   }, [articleOpen, articleQuery]);
   const [pendingMacro, setPendingMacro] = useState<QuickReplyMacro | null>(null);
   const [newTag, setNewTag] = useState('');
-  const [confirmAction, setConfirmAction] = useState<'delete' | 'bulk_delete' | 'block' | null>(null);
+  const [confirmAction, setConfirmAction] = useState<'delete' | 'bulk_delete' | 'block' | 'files' | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const emojiAnim = useAnimatedOpen(emojiOpen);
   const [editingNote, setEditingNote] = useState<{ id: string; text: string; saving?: boolean; error?: string } | null>(null);
@@ -1374,7 +1531,25 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const chatSearchInputRef = useRef<HTMLInputElement | null>(null);
   const [hasOlder, setHasOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  // After a jump far back, newer messages than those on screen aren't loaded.
+  const [hasNewer, setHasNewer] = useState(false);
+  const [loadingNewer, setLoadingNewer] = useState(false);
+  const hasNewerRef = useRef(false);
+  /** The next reload shows the newest messages, wherever the chat is now. */
+  const wantNewestRef = useRef(false);
+  const markNewer = (on: boolean) => {
+    hasNewerRef.current = on;
+    wantNewestRef.current = false;
+    setHasNewer(on);
+  };
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  /** The newest message seen in the open chat, also while an older part of it is on screen. */
+  const newestSeenRef = useRef({ chat: '', id: 0 });
+  /** Reloads of the open chat are numbered too: a late answer never replaces a newer one. */
+  const chatLoads = useRef({ last: 0, shown: 0 });
   const prependRef = useRef<{ height: number; top: number } | null>(null);
+  const appendedRef = useRef(false);
   // "Merge into another chat" and "Link to a ticket" pickers.
   const [picker, setPicker] = useState<'merge' | 'ticket' | null>(null);
   const [pickerQuery, setPickerQuery] = useState('');
@@ -1392,7 +1567,12 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const [addingNote, setAddingNote] = useState(false);
   const [noteText, setNoteText] = useState('');
   const [savingNote, setSavingNote] = useState(false);
-  const [isInternalNote, setIsInternalNote] = useState(false);
+  const [isInternalNote, setIsInternalNote] = useState(() => Boolean(activeSubId && draftsRef.current[activeSubId]?.note));
+  useLayoutEffect(() => {
+    if (!activeSubId) return;
+    if (replyText.trim()) draftsRef.current[activeSubId] = { text: replyText, note: isInternalNote };
+    else delete draftsRef.current[activeSubId];
+  }, [activeSubId, replyText, isInternalNote]);
   const lastTypingSentRef = useRef(0);
   const [teamMembers, setTeamMembers] = useState<InboxTeamMember[]>([]);
   const [currentUser, setCurrentUser] = useState<string | null>(null);
@@ -1643,21 +1823,37 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     if (res.ok) setTeamMembers(await res.json());
   };
 
+  /**
+   * A text that was asked for in one chat, for that chat's reply box. With another chat open by now
+   * it waits there as the draft, unless something else was written meanwhile.
+   */
+  const putInBox = (subId: string, text: string, asked: string, note: boolean) => {
+    if (activeSubRef.current === subId) {
+      setIsInternalNote(note);
+      setReplyText(text);
+      return;
+    }
+    if ((draftsRef.current[subId]?.text ?? '').trim() === asked.trim()) draftsRef.current[subId] = { text, note };
+  };
+
   const suggestReply = async () => {
     if (!activeSubId) return;
-    setSuggesting(true);
+    const subId = activeSubId;
+    const asked = replyText;
+    setSuggestingIn(subId);
     setSuggestNote(null);
     try {
       const res = await api('/api/tickets/suggest-reply', {
         method: 'POST',
-        ...jsonBody({ subscriber_id: activeSubId }),
+        ...jsonBody({ subscriber_id: subId }),
       });
       const data = await res.json().catch(() => null);
-      if (!res.ok || !data) {
+      if (activeSubRef.current !== subId) {
+        if (res.ok && data?.status === 'ok') putInBox(subId, data.text, asked, false);
+      } else if (!res.ok || !data) {
         setSuggestNote(typeof data?.detail === 'string' ? data.detail : 'Could not suggest a reply. Try again.');
       } else if (data.status === 'ok') {
-        setIsInternalNote(false);
-        setReplyText(data.text);
+        putInBox(subId, data.text, asked, false);
         setSuggestNote(
           data.source === 'ai'
             ? 'Drafted by AI from your Knowledge. Check it before sending.'
@@ -1673,27 +1869,32 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       }
     } catch {
       // Offline or the server didn't answer: say so instead of leaving the box silently empty.
-      setSuggestNote("Couldn't reach the server to suggest a reply. Try again.");
+      if (activeSubRef.current === subId) setSuggestNote("Couldn't reach the server to suggest a reply. Try again.");
     } finally {
-      setSuggesting(false);
+      setSuggestingIn((cur) => (cur === subId ? null : cur));
     }
   };
 
   const [rewriteOpen, setRewriteOpen] = useState(false);
   const rewriteAnim = useAnimatedOpen(rewriteOpen);
-  const [rewriting, setRewriting] = useState(false);
+  const [rewritingIn, setRewritingIn] = useState<string | null>(null);
+  const rewriting = rewritingIn !== null && rewritingIn === activeSubId;
   const [rewriteUndo, setRewriteUndo] = useState<string | null>(null);
   const rewrite = async (style: 'friendly' | 'shorter' | 'formal' | 'fix') => {
     setRewriteOpen(false);
     const draft = replyText;
-    if (!draft.trim()) return;
-    setRewriting(true);
+    const subId = activeSubId;
+    const note = isInternalNote;
+    if (!subId || !draft.trim()) return;
+    setRewritingIn(subId);
     setSuggestNote(null);
     try {
-      const res = await api('/api/inbox/rewrite', { method: 'POST', ...jsonBody({ text: draft, style }) });
+      const res = await tryApi('/api/inbox/rewrite', { method: 'POST', ...jsonBody({ text: draft, style }) });
       const data = await res.json().catch(() => null);
-      if (res.ok && data?.status === 'ok') {
-        setReplyText(data.text);
+      if (activeSubRef.current !== subId) {
+        if (res.ok && data?.status === 'ok') putInBox(subId, data.text, draft, note);
+      } else if (res.ok && data?.status === 'ok') {
+        putInBox(subId, data.text, draft, note);
         setRewriteUndo(draft);
         requestAnimationFrame(() => textareaRef.current?.focus());
       } else if (data?.status === 'no_ai') {
@@ -1702,7 +1903,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         setSuggestNote(typeof data?.detail === 'string' ? data.detail : "Couldn't rewrite this. Try again.");
       }
     } finally {
-      setRewriting(false);
+      setRewritingIn((cur) => (cur === subId ? null : cur));
     }
   };
 
@@ -1734,11 +1935,13 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const openThread = async (subId: string) => {
     if (activeSubId !== subId) {
       if (!activeSubId) cardsWillMove();
-      // Each chat keeps its own half-written reply, so a draft never goes to the wrong person.
-      if (activeSubId) draftsRef.current[activeSubId] = replyText;
-      setReplyText(draftsRef.current[subId] ?? '');
+      // Its own draft, so one never goes to the wrong person, and a note never to the customer.
+      const draft = draftsRef.current[subId];
+      setReplyText(draft?.text ?? '');
+      if (draft) setIsInternalNote(draft.note);
       setSuggestNote(null);
       setRewriteUndo(null);
+      markNewer(false);
       // Use cached messages for instant chat switching, or clear while showing a quiet loading state.
       const cachedMsgs = messagesCacheRef.current.get(subId);
       if (cachedMsgs) {
@@ -1789,22 +1992,51 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     // A background tab loads the chat without telling the customer it was seen.
     const seen = document.visibilityState === 'visible' ? '' : '&seen=false';
     // Reloading the same chat keeps the older messages already loaded on screen.
-    const limit = activeSubId === subId ? Math.max(100, messages.length) : 100;
+    const limit = activeSubId === subId && !wantNewestRef.current ? Math.max(100, messages.length) : 100;
+    const loads = chatLoads.current;
+    const nr = ++loads.last;
+    const photosBefore = photoNewsRef.current.get(subId);
     const show = (d: any) => {
+      if (nr < loads.shown) return;
+      loads.shown = nr;
       const nextHasMore = Boolean(d.has_more);
-      setHasOlder(nextHasMore);
       const page: MessageItem[] = d.messages || [];
       const first = page[0];
-      const reading = activeSubId === subId && first && latestRef.current && !latestRef.current.following();
-      // Reading further up: the oldest ones don't drop out from under you when new ones come in.
-      setMessages((cur) => {
-        const next = reading ? [...cur.filter((m) => m.id < first.id && m.created_at_ms <= first.created_at_ms), ...page] : page;
-        rememberMessages(subId, next, nextHasMore);
-        return next;
-      });
+      const newest = wantNewestRef.current;
+      const seen = newestSeenRef.current;
+      newestSeenRef.current = { chat: subId, id: page.reduce((top, m) => Math.max(top, m.id), seen.chat === subId ? seen.id : 0) };
+      const reading =
+        first &&
+        !newest &&
+        (hasNewerRef.current || (activeSubId === subId && latestRef.current && !latestRef.current.following()));
+      if (
+        reading &&
+        messagesRef.current.length > 0 &&
+        (hasNewerRef.current || (nextHasMore && !messagesRef.current.some((m) => m.id === first.id)))
+      ) {
+        // Messages between those on screen and these aren't loaded: scrolling down brings them.
+        markNewer(true);
+      } else {
+        setHasOlder(nextHasMore);
+        // Reading further up: the oldest ones don't drop out from under you when new ones come in.
+        setMessages((cur) => {
+          const next = reading ? [...cur.filter((m) => m.id < first.id && m.created_at_ms <= first.created_at_ms), ...page] : page;
+          rememberMessages(subId, next, nextHasMore);
+          return next;
+        });
+        if (newest) {
+          drawnFromRef.current = null;
+          latestRef.current?.follow();
+        }
+        markNewer(false);
+      }
       setMessagesLoading(false);
       setScheduled(d.scheduled || []);
       const nextLead: LeadDetails | null = d.lead || null;
+      // By the clock, so it counts on while the card is closed. (`d` may be shown twice.)
+      if (nextLead?.bot_limit) nextLead.bot_limit.until_ms ??= Date.now() + nextLead.bot_limit.resets_in_s * 1000;
+      const photoNews = photoNewsRef.current.get(subId);
+      if (nextLead && photoNews !== photosBefore) nextLead.photos = photoNews;
       rememberLeadDetails(nextLead);
       setLeadDetails(nextLead);
       if (unreadCapturedForRef.current !== subId) {
@@ -1830,6 +2062,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       res = await api(`/api/inbox/threads/${subId}?limit=${limit}${seen}`);
     } catch {
       if (activeSubRef.current === subId) setMessagesLoading(false);
+      wantNewestRef.current = false;
       return; // offline: the live connection reloads it when it's back
     }
     // The agent moved to another chat while this one loaded: drop the stale answer.
@@ -1845,8 +2078,17 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       loaded = true;
       show(d);
     } else {
+      wantNewestRef.current = false;
       setMessagesLoading(false);
     }
+  };
+
+  /** Back to the newest messages after a jump far back. */
+  const toNewest = () => {
+    const sub = activeSubRef.current;
+    if (!sub || !hasNewerRef.current) return;
+    wantNewestRef.current = true;
+    void openThreadRef.current(sub);
   };
 
   const loadViews = async () => {
@@ -1896,7 +2138,9 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       .then(() => (gone ? undefined : loadThreadsRef.current()));
     void loadTeam();
     void loadViews();
-    if (initialSubscriberId) void openThread(initialSubscriberId);
+    const first = initialSubscriberId ?? firstChatRef.current;
+    firstChatRef.current = null;
+    if (first) void openThread(first);
     api(`/api/saved-replies?project_id=${projectId}`)
       .then((r) => r.ok ? r.json() : [])
       .then((list: {
@@ -2123,6 +2367,20 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         if (subId === activeSubId) setLeadDetails((cur) => (cur ? { ...cur, ...patch } : cur));
         return;
       }
+      if (event.type === 'photos.changed' && subId) {
+        const photos = (event as { data?: PhotoState }).data;
+        if (photos) showPhotos(subId, photos);
+        return;
+      }
+      if (event.type === 'chat.pins' && subId) {
+        applyPins(subId, (event as { data?: { pinned_messages?: PinnedMessage[] } }).data?.pinned_messages ?? []);
+        return;
+      }
+      if (event.type === 'chat.stars' && subId) {
+        applyStars(subId, (event as { data?: { starred_messages?: StarredMessage[] } }).data?.starred_messages ?? []);
+        return;
+      }
+      if (event.type === 'files.deleted' && subId) dropFiles(subId, (event as { data: FilesDeleted }).data);
       if (event.type === 'message.created' && subId) {
         stopTyping(subId);
         if (event.data?.role === 'agent') {
@@ -2310,6 +2568,21 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const shownChatRef = useRef<ShownChat | null>(null);
   const latestRef = useRef<LatestHandle | null>(null);
   const outbox = useOutbox().filter((o) => o.project === projectId && (!o.author || o.author === effectiveCurrentUser));
+  // Which requests for a photo, PDF or video were answered. The bot's own (and a photo sent with
+  // the paperclip) carry no number: the newest photo request before it counts.
+  const receivedAsks = useMemo(() => {
+    const done = new Set<string>();
+    let photoAsk = '';
+    for (const m of messages) {
+      for (const a of m.attachments ?? []) {
+        if (m.role !== 'lead') {
+          if (a?.type === 'ask_file' && a.kind === 'photo') photoAsk = a.ask ?? '';
+        } else if (a?.ask) done.add(a.ask);
+        else if (a?.type === 'image' && photoAsk) done.add(photoAsk);
+      }
+    }
+    return done;
+  }, [messages]);
   const { arrived, waiting } = matchReplies(
     messages,
     leadDetails ? outbox.filter((o) => o.chat === activeSubId) : [],
@@ -2331,6 +2604,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       author: o.author,
       agent: myAgent ?? { name: o.author ?? 'You', initials: initialsOf(o.author) },
       outgoing: o,
+      reply_to: o.replyTo,
       attachments: outgoingAttachments(o),
     })),
   ];
@@ -2375,6 +2649,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   };
   const olderSoonRef = useRef<(box: HTMLElement) => void>(() => {});
   olderSoonRef.current = (box) => {
+    if (hasNewer && box.scrollHeight - box.scrollTop - box.clientHeight < OLDER_NOW_PX) void loadNewer();
     if (box.scrollTop > OLDER_SOON_PX || box.scrollHeight - box.scrollTop - box.clientHeight < 64) return;
     if (firstDrawn > 0) drawOlder(box, DRAWN);
     else if (hasOlder) void loadOlder();
@@ -2388,7 +2663,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     const kept = drawnFromRef.current;
     if (box.scrollHeight - box.scrollTop - box.clientHeight < 64) {
       // Back at the newest message for a moment: the old ones aren't needed any more.
-      if (kept) {
+      if (kept && !hasNewer) {
         trimTimer.current = window.setTimeout(() => {
           drawnFromRef.current = null;
           if (kept.at < newestFrom) drawAgain((n) => n + 1);
@@ -2425,6 +2700,14 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       return;
     }
     if (!box) return;
+    if (appendedRef.current) {
+      // The next part of the history was added below: stay here. Going up a hair tells the button
+      // above the reply box (JumpToLatest) that this isn't the end any more.
+      appendedRef.current = false;
+      if (latestRef.current?.following()) box.scrollTop -= 2;
+      shownChatRef.current = moveNewMessages(box, null, activeSubId, 0);
+      return;
+    }
     const shown = shownChatRef.current;
     if (!leadDetails || shown?.chat !== activeSubId) {
       latestRef.current?.follow(); // just opened: at its newest message
@@ -2445,6 +2728,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     }
     const from = box.scrollTop;
     box.scrollTop = box.scrollHeight;
+    latestRef.current?.atEnd();
     shownChatRef.current = leadDetails
       ? moveNewMessages(box, shownChatRef.current, activeSubId, box.scrollTop - from)
       : null;
@@ -2464,40 +2748,65 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
 
   /** After a send: clear the box only if the agent is still on that chat. If they moved on,
    * what's in the box now is a new draft for someone else: keep it, and drop the sent one. */
-  const finishSend = (subId: string) => {
+  const finishSend = (subId: string, sent?: string) => {
+    // `sent`: it took a while, so what was typed after it meanwhile stays.
+    const left = (cur: string) => {
+      if (sent === undefined) return '';
+      const text = cur.trimStart();
+      return text.startsWith(sent) ? text.slice(sent.length).trimStart() : cur;
+    };
     if (activeSubRef.current === subId) {
-      setReplyText('');
+      setReplyText(left);
       setRewriteUndo(null);
+      return;
     }
-    delete draftsRef.current[subId];
+    const draft = draftsRef.current[subId];
+    const rest = draft ? left(draft.text) : '';
+    if (draft && rest.trim()) draftsRef.current[subId] = { ...draft, text: rest };
+    else delete draftsRef.current[subId];
   };
 
   const sendReply = async () => {
     if (isInternalNote) {
       if (!activeSubId || !replyText.trim() || savingNote) return;
+      const text = replyText.trim();
+      const here = () => activeSubRef.current === activeSubId;
       setSavingNote(true);
       setSendError('');
       try {
         const res = await api(`/api/inbox/threads/${activeSubId}/notes`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: replyText.trim() }),
+          body: JSON.stringify({ text }),
         });
         if (res.ok) {
-          finishSend(activeSubId);
-          if (activeSubRef.current === activeSubId) await openThread(activeSubId);
+          finishSend(activeSubId, text);
+          if (here()) await openThreadRef.current(activeSubId);
         } else {
           const err = (await res.json().catch(() => null)) as { detail?: unknown } | null;
-          setSendError(typeof err?.detail === 'string' ? err.detail : 'Could not save internal note.');
+          if (here()) setSendError(typeof err?.detail === 'string' ? err.detail : 'Could not save internal note.');
         }
       } catch {
-        setSendError('Network error — could not save internal note.');
+        if (here()) setSendError('Network error — could not save internal note.');
       } finally {
         setSavingNote(false);
       }
       return;
     }
-    if (!activeSubId || !replyText.trim()) return;
+    if (!activeSubId) return;
+    // From the ref: a second Enter before the box is redrawn must not send them again.
+    const { [activeSubId]: waited = [], ...others } = filesByChatRef.current;
+    const files = waited.map((f) => f.file);
+    if (files.length) {
+      letGo(waited);
+      filesByChatRef.current = others;
+      setFilesByChat(others);
+      setSendError('');
+    }
+    if (!replyText.trim()) {
+      void sendFiles(files);
+      return;
+    }
     const email = leadDetails?.channel === 'email';
     const macro = pendingMacro;
     const text = replyText.trim();
@@ -2515,43 +2824,26 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     setBccInput('');
     setBccOpen(false);
     setEmailExpanded(false);
-    if (quoted) {
-      const subId = activeSubId;
-      void (async () => {
-        try {
-          const res = await api(`/api/inbox/threads/${subId}/reply`, {
-            method: 'POST',
-            ...jsonBody({
-              text,
-              reply_to_id: quoted.id,
-              ...(ccPayload ? { cc: ccPayload } : {}),
-              ...(bccPayload ? { bcc: bccPayload } : {}),
-            }),
-          });
-          if (!res.ok) {
-            const data = await res.json().catch(() => null);
-            setPinNotice(typeof data?.detail === 'string' ? data.detail : 'Could not send reply.');
-            return;
-          }
-          if (macro) await executeMacroActions(subId, macro);
-          else if (activeSubRef.current === subId) await openThreadRef.current(subId);
-        } catch {
-          setPinNotice('Could not reach the server.');
-        }
-      })();
-      return;
-    }
     queueReply(text, macro, {
       cc: ccPayload,
       bcc: bccPayload,
+      replyTo: quoted ?? undefined,
     });
+    void sendFiles(files);
   };
+
+  /** Not only of those on screen: after a jump back, an old message must not pass for this reply. */
+  const newestId = () =>
+    messages.reduce(
+      (top, m) => Math.max(top, m.id),
+      newestSeenRef.current.chat === activeSubId ? newestSeenRef.current.id : 0,
+    );
 
   /** Show the reply in the chat right away, and send it. */
   const queueReply = (
     text: string,
     macro: QuickReplyMacro | null,
-    extra: Pick<OutgoingReply, 'cc' | 'bcc' | 'article'> = {},
+    extra: Pick<OutgoingReply, 'cc' | 'bcc' | 'article' | 'ask' | 'replyTo'> = {},
   ) => {
     if (!activeSubId) return;
     void deliver(
@@ -2563,9 +2855,10 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         macro: macro ?? undefined,
         ...extra,
         createdAt: Math.max(Date.now(), (messages[messages.length - 1]?.created_at_ms ?? 0) + 1),
-        afterId: messages.reduce((top, m) => Math.max(top, m.id), 0),
+        afterId: newestId(),
       }),
     );
+    toNewest(); // it goes at the end, so that is where you go
   };
 
   // Replies that a page reload or signing out cut off carry on, for the person who wrote them.
@@ -2584,7 +2877,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       if (here && activeSubRef.current === reply.chat) void openThreadRef.current(reply.chat);
       return;
     }
-    if (reply.macro && here) await executeMacroActions(reply.chat, reply.macro as QuickReplyMacro);
+    // Also when another project was opened meanwhile: the reply went out, so the rest is done too.
+    if (reply.macro) await executeMacroActions(reply.chat, reply.macro as QuickReplyMacro, reply.project ?? projectId);
     else if (here && activeSubRef.current === reply.chat) await openThreadRef.current(reply.chat);
     else if (here) void loadChats([reply.chat]);
     // Normally replaced by the saved message by now.
@@ -2596,6 +2890,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     discardReply(reply.cid);
     setIsInternalNote(false);
     setReplyText((cur) => (cur.trim() ? `${reply.text}\n${cur}` : reply.text));
+    if (reply.replyTo) setReplyTo(reply.replyTo);
     if (reply.macro) setPendingMacro(reply.macro as QuickReplyMacro);
     if (reply.cc) {
       setCcList(reply.cc);
@@ -2615,16 +2910,60 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     queueReply(text, null, { article: { id: article.id, title: article.title, description: article.description } });
   };
 
-  useEffect(() => {
+  const sendAsk = (kind: AskKind) => {
+    if (!activeSubId) return;
+    const text = replyText.trim();
+    finishSend(activeSubId);
+    setAskOpen(false);
+    queueReply(text, null, { ask: kind });
+  };
+
+  // Another chat: whatever was open or half filled in for the last one goes away, before it can be
+  // seen or saved here. (Its reply, note and waiting files are kept per chat.)
+  useLayoutEffect(() => {
     activeSubRef.current = activeSubId;
+    // Messages
+    setMsgMenu(null);
+    setPinIdx(0);
+    setPinNotice(null);
+    setCopiedMsgId(null);
+    setJumpDate('');
+    setUnreadDividerMs(null);
+    unreadCapturedForRef.current = null;
+    setChatSearchOpen(false);
+    setChatSearchQuery('');
+    setChatSearchIdx(0);
+    setViewer(null);
+    setOpenReply(null);
+    markNewer(false);
+    // The reply box
+    setReplyTo(null);
+    setSendError('');
+    setPendingMacro(null);
+    setAskOpen(false);
+    setArticleOpen(false);
+    setToolsOpen(false);
+    setRewriteOpen(false);
     setScheduleOpen(false);
     setScheduleError('');
-    setPendingMacro(null);
+    setCcList(leadDetails?.email_cc ?? []);
     setCcEdited(false);
+    setCcInput('');
+    setCcOpen(false);
     setBccList([]);
     setBccInput('');
     setBccOpen(false);
     setEmailExpanded(false);
+    // The Details card, menus and questions
+    setEditingContact(false);
+    setAddingNote(false);
+    setNoteText('');
+    setNewTag('');
+    setSnoozeOpen(false);
+    setArticleNote(null);
+    setPicker(null);
+    setConfirmAction((cur) => (cur === 'bulk_delete' ? cur : null));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSubId]);
 
   // Load who is copied whenever an email conversation opens or reloads (unless being edited).
@@ -2701,12 +3040,13 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     setBccInput('');
     setBccOpen(false);
     setEmailExpanded(false);
-    setReplyText('');
-    setRewriteUndo(null);
   };
 
   const scheduleReply = async (sendAtMs: number) => {
     if (!activeSubId || !replyText.trim() || scheduleBusy) return;
+    const sub = activeSubId;
+    const text = replyText.trim();
+    const here = () => activeSubRef.current === sub;
     setScheduleBusy(true);
     setScheduleError('');
     try {
@@ -2714,7 +3054,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          text: replyText.trim(),
+          text,
           send_at_ms: sendAtMs,
           ...(ccEdited ? { cc: ccList } : {}),
           ...(bccList.length ? { bcc: bccList } : {}),
@@ -2725,10 +3065,12 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         setScheduleError(typeof err?.detail === 'string' ? err.detail : 'Could not schedule it.');
         return;
       }
-      if (activeSubRef.current !== activeSubId) return;
-      setScheduleOpen(false);
-      clearEmailComposer();
-      await showChange(activeSubId);
+      finishSend(sub, text); // also with another chat open, or it would be sent twice
+      if (here()) {
+        setScheduleOpen(false);
+        clearEmailComposer();
+      }
+      await showChange(sub);
     } catch {
       setScheduleError("Couldn't reach the server. Check your internet and try again.");
     } finally {
@@ -2751,6 +3093,13 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         setReplyText((cur) => (cur.trim() ? `${cur.trimEnd()}\n\n${item.text}` : item.text));
         if (item.bcc.length) setBccList(item.bcc);
         requestAnimationFrame(() => textareaRef.current?.focus());
+      } else if (res && action === 'edit') {
+        // Another chat is open by now: it waits in its own chat's box.
+        const kept = draftsRef.current[activeSubId];
+        draftsRef.current[activeSubId] = {
+          text: kept?.text.trim() ? `${kept.text.trimEnd()}\n\n${item.text}` : item.text,
+          note: kept?.note ?? false, // never turns a note into a reply
+        };
       }
       await showChange(activeSubId);
     } finally {
@@ -2768,11 +3117,35 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     return () => window.removeEventListener('keydown', onKey);
   }, [emailExpanded]);
 
+  /** Picked, pasted or dropped: they wait above the reply box, so a wrong one never reaches a customer. */
+  const attachFiles = (picked: File[], folders: number) => {
+    if (!activeSubId) return;
+    if (isInternalNote) {
+      setSendError('Notes can only have text. Switch to reply to send a file.');
+      return;
+    }
+    const chat = activeSubId;
+    const { good, problem } = sortFiles(picked, folders, MAX_WAITING - waitingFiles.length);
+    if (good.length) {
+      const added = good.map(waitingFile);
+      setFilesByChat((cur) => ({ ...cur, [chat]: [...(cur[chat] ?? []), ...added] }));
+    }
+    setSendError(problem);
+    if (!dictation.listening) textareaRef.current?.focus();
+  };
+  const removeFile = (id: number) => {
+    if (!activeSubId) return;
+    letGo(waitingFiles.filter((f) => f.id === id));
+    setFilesByChat((cur) => ({ ...cur, [activeSubId]: (cur[activeSubId] ?? []).filter((f) => f.id !== id) }));
+    setSendError('');
+    textareaRef.current?.focus();
+  };
+
   /** Photos and files show in the chat at once, and go out in the order they were picked. */
   const sendFiles = async (picked: File[]) => {
     if (!activeSubId || !picked.length) return;
     const chat = activeSubId;
-    const afterId = messages.reduce((top, m) => Math.max(top, m.id), 0);
+    const afterId = newestId();
     const newest = messages[messages.length - 1]?.created_at_ms ?? 0;
     const sizes = await Promise.all(picked.map((f) => (f.type.startsWith('image/') ? photoSize(f) : undefined)));
     picked.forEach((file, i) => {
@@ -2791,6 +3164,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       );
       if (reply.status === 'sending') void deliver(reply);
     });
+    if (activeSubRef.current === chat) toNewest();
   };
 
   const handleAddTag = async (e: React.FormEvent) => {
@@ -2802,7 +3176,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       "Couldn't add the tag.",
     );
     if (res) {
-      setNewTag('');
+      if (activeSubRef.current === activeSubId) setNewTag('');
       await showChange(activeSubId);
     }
   };
@@ -2837,7 +3211,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         "Couldn't save the contact.",
       );
       if (res) {
-        setEditingContact(false);
+        if (activeSubRef.current === activeSubId) setEditingContact(false);
         await showChange(activeSubId);
       }
     } finally {
@@ -2873,7 +3247,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   const saveChatField = async (fieldId: string, value: FieldValue | null): Promise<string | null> => {
     if (!activeSubId) return 'No chat open';
     const sid = activeSubId;
-    const res = await api(`/api/inbox/threads/${encodeURIComponent(sid)}/fields`, {
+    const res = await tryApi(`/api/inbox/threads/${encodeURIComponent(sid)}/fields`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ values: { [fieldId]: value } }),
@@ -3048,13 +3422,13 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     setArticleBusy(true);
     setArticleNote(null);
     try {
-      const res = await api('/api/help/articles/from-chat', {
+      const res = await tryApi('/api/help/articles/from-chat', {
         method: 'POST',
         ...jsonBody({ subscriber_id: activeSubId }),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.id) {
-        setArticleNote(typeof data?.detail === 'string' ? data.detail : 'Could not write the article. Try again.');
+        if (activeSubRef.current === activeSubId) setArticleNote(typeof data?.detail === 'string' ? data.detail : 'Could not write the article. Try again.');
       } else {
         onOpenHelpArticle(data.id);
       }
@@ -3146,6 +3520,35 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+
+  /** The next messages below, after a jump far back. */
+  const loadNewer = async () => {
+    const sub = activeSubId;
+    const last = messages[messages.length - 1]?.id;
+    if (!sub || !last || !hasNewerRef.current || wantNewestRef.current || loadingNewer) return;
+    setLoadingNewer(true);
+    try {
+      const res = await api(`/api/inbox/threads/${sub}/around?message_id=${last}&limit=200`);
+      if (!res.ok) return;
+      const d = await res.json();
+      const now = messagesRef.current;
+      if (activeSubRef.current !== sub || now[now.length - 1]?.id !== last) return;
+      const have = new Set(now.map((m) => m.id));
+      const newer = ((d.messages || []) as MessageItem[]).filter((m) => !have.has(m.id));
+      if (newer.length) {
+        appendedRef.current = true;
+        // What is drawn above stays, or the chat would move.
+        const drawn = drawnFromRef.current;
+        drawnFromRef.current = { chat: sub, at: drawn?.chat === sub ? Math.min(drawn.at, drawFrom) : drawFrom };
+        setMessages((cur) => [...cur, ...newer]);
+      }
+      if (!wantNewestRef.current) markNewer(newer.length > 0 && Boolean(d.has_newer));
+    } catch {
+      /* offline: the button stays, try again */
+    } finally {
+      setLoadingNewer(false);
+    }
+  };
 
   /** "Load older messages": the next page above the oldest one on screen. */
   const loadOlder = async () => {
@@ -3282,8 +3685,10 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         "Couldn't save the note.",
       );
       if (res) {
-        setNoteText('');
-        setAddingNote(false);
+        if (activeSubRef.current === activeSubId) {
+          setNoteText('');
+          setAddingNote(false);
+        }
         await showChange(activeSubId);
       }
     } finally {
@@ -3322,6 +3727,53 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   // Phones: a chat swiped in the list. Shown at once, and taken back if it couldn't be saved.
   const phone = usePhone();
   const [snoozeSub, setSnoozeSub] = useState<string | null>(null);
+
+  // Phones: an open chat is a step of its own in the browser's history, so Back closes it and shows
+  // the list. Not on computers, and not for a chat opened from another page: Back goes there.
+  const ownBack = useRef(false);
+  const fromElsewhere = backTo !== null;
+  useEffect(() => {
+    if (!phone) return;
+    // A moment later: the app writes this page's address first.
+    const t = window.setTimeout(() => {
+      if (window.location.pathname !== '/inbox') return;
+      const state = window.history.state;
+      if (activeSubId && !fromElsewhere) {
+        const step = { ...state, inboxChat: { id: activeSubId, project: projectId } };
+        if (state?.inboxChat) window.history.replaceState(step, '');
+        else window.history.pushState(step, '');
+      } else if (!activeSubId && state?.inboxChat) {
+        ownBack.current = true; // closed with a button: its step goes too
+        window.history.back();
+      }
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [phone, activeSubId, fromElsewhere, projectId]);
+  useEffect(() => {
+    if (!phone) return;
+    const onPop = () => {
+      if (ownBack.current) {
+        ownBack.current = false;
+        // Another chat was opened meanwhile: it gets its step after all.
+        const open = activeSubRef.current;
+        if (open && !chatStep(projectId)) {
+          window.history.pushState({ ...window.history.state, inboxChat: { id: open, project: projectId } }, '');
+        }
+        return;
+      }
+      if (window.location.pathname !== '/inbox') return;
+      const chat = chatStep(projectId);
+      if (chat === activeSubRef.current) return;
+      if (chat) {
+        void openThreadRef.current(chat);
+        return;
+      }
+      setShowDetails(false);
+      setActiveSubId(null);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, [phone, projectId]);
   const setChatStatus = async (t: ThreadItem, next: ConversationStatus, until?: number) => {
     const show = (status: ThreadItem['conversation_status'], at: number | null | undefined) =>
       setThreads((cur) =>
@@ -3366,12 +3818,6 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
   };
 
   useEffect(() => {
-    setChatSearchOpen(false);
-    setChatSearchQuery('');
-    setChatSearchIdx(0);
-  }, [activeSubId]);
-
-  useEffect(() => {
     setChatSearchIdx(0);
   }, [chatSearchQuery]);
 
@@ -3396,6 +3842,20 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     setChatSearchIdx((cur) => (cur + delta + chatMatchIds.length) % chatMatchIds.length);
   };
 
+  const deleteFiles = async () => {
+    if (!activeSubId || !deletingFiles) return;
+    setConfirmBusy(true);
+    // The live event takes it off the screen, here and at everyone else.
+    await change(
+      `/api/inbox/threads/${activeSubId}/messages/${deletingFiles.id}/files`,
+      { method: 'DELETE' },
+      "Couldn't delete it.",
+    );
+    setConfirmBusy(false);
+    setConfirmAction(null);
+    void showChange(activeSubId);
+  };
+
   const deleteConversation = async () => {
     if (!activeSubId) return;
     setConfirmBusy(true);
@@ -3409,12 +3869,15 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     if (res) {
       leadDetailsCacheRef.current.delete(activeSubId);
       messagesCacheRef.current.delete(activeSubId);
-      cardsWillMove();
-      setActiveSubId(null);
-      setLeadDetails(null);
-      setMessages([]);
-      setScheduled([]);
-      setShowDetails(false);
+      delete draftsRef.current[activeSubId];
+      if (activeSubRef.current === activeSubId) {
+        cardsWillMove();
+        setActiveSubId(null);
+        setLeadDetails(null);
+        setMessages([]);
+        setScheduled([]);
+        setShowDetails(false);
+      }
       await loadThreads();
     }
   };
@@ -3448,6 +3911,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       deleted.forEach((id) => {
         leadDetailsCacheRef.current.delete(id);
         messagesCacheRef.current.delete(id);
+        delete draftsRef.current[id];
       });
       setSelectedSubs((cur) => cur.filter((id) => !deleted.includes(id)));
       if (activeSubId && deleted.includes(activeSubId)) {
@@ -3656,8 +4120,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     setViewError(null);
     const body = { name: d.name, shared: d.shared, filters: d.filters };
     const res = d.id
-      ? await api(`/api/inbox/views/${d.id}`, { method: 'PATCH', ...jsonBody(body) })
-      : await api('/api/inbox/views', { method: 'POST', ...jsonBody(body) });
+      ? await tryApi(`/api/inbox/views/${d.id}`, { method: 'PATCH', ...jsonBody(body) })
+      : await tryApi('/api/inbox/views', { method: 'POST', ...jsonBody(body) });
     setViewSaving(false);
     if (!res.ok) {
       const data = await res.json().catch(() => null);
@@ -3672,7 +4136,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
 
   const deleteView = async (id: number) => {
     setViewSaving(true);
-    const res = await api(`/api/inbox/views/${id}`, { method: 'DELETE' });
+    const res = await tryApi(`/api/inbox/views/${id}`, { method: 'DELETE' });
     setViewSaving(false);
     if (!res.ok && res.status !== 404) {
       setViewError('Couldn’t delete the view. Try again.');
@@ -4008,6 +4472,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
     },
   ];
   const activeStatus: ConversationStatus = leadDetails ? statusOf(leadDetails) : 'open';
+  const canSend = Boolean(replyText.trim()) || (!isInternalNote && waitingFiles.length > 0);
   const slashQuery = replyText.startsWith('/') ? replyText.slice(1).trim().toLowerCase() : '';
   const slashOpen = replyText.startsWith('/') && !replyText.includes('\n');
   const allReplies: QuickReplyMacro[] = [...savedReplies, ...QUICK_REPLIES];
@@ -4050,18 +4515,23 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       .replace(/\{\{\s*email\s*\}\}/gi, () => email);
   };
 
-  const executeMacroActions = async (subId: string, macro: QuickReplyMacro) => {
+  const executeMacroActions = async (subId: string, macro: QuickReplyMacro, project: number) => {
+    const init = (method: string, body: unknown): RequestInit => ({
+      method,
+      headers: { 'Content-Type': 'application/json', 'X-Project-Id': String(project) },
+      body: JSON.stringify(body),
+    });
     const sorry = 'The reply was sent, but not everything else this quick reply does worked.';
     const ops: Promise<unknown>[] = [];
     // All of them: another chat, with other tags, can be on screen by now.
     for (const tag of macro.add_tags ?? []) {
-      ops.push(change(`/api/inbox/threads/${subId}/tags`, { method: 'POST', ...jsonBody({ tag }) }, sorry));
+      ops.push(change(`/api/inbox/threads/${subId}/tags`, init('POST', { tag }), sorry));
     }
     if (macro.assign_to !== undefined && macro.assign_to !== null) {
       const targetUser =
         macro.assign_to === '__me__' ? effectiveCurrentUser || null : macro.assign_to || null;
       ops.push(
-        change(`/api/inbox/threads/${subId}`, { method: 'PATCH', ...jsonBody({ assigned_to: targetUser }) }, sorry),
+        change(`/api/inbox/threads/${subId}`, init('PATCH', { assigned_to: targetUser }), sorry),
       );
     }
     if (macro.set_status) {
@@ -4073,11 +4543,11 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       };
       const payload = statusMap[macro.set_status];
       ops.push(
-        change(`/api/inbox/threads/${subId}/status`, { method: 'POST', ...jsonBody(payload) }, sorry),
+        change(`/api/inbox/threads/${subId}/status`, init('POST', payload), sorry),
       );
     }
     if (ops.length > 0) await Promise.all(ops);
-    await showChange(subId);
+    if (getProjectId() === project) await showChange(subId);
   };
 
   const hasMacroActions = (q: QuickReplyMacro) =>
@@ -5301,6 +5771,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
         key={activeSubId ?? 'empty'}
         data-vt="chat"
         data-chat={activeSubId ?? undefined}
+        data-files-here="chat"
         data-loaded={leadDetails !== null}
         className={`${
           activeSubId ? 'flex' : 'hidden md:flex'
@@ -5971,6 +6442,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                     })),
                     ...(leadDetails?.notes ?? [])
                       .filter((n) => !hasOlder || !messages.length || n.created_at_ms >= messages[0].created_at_ms)
+                      .filter((n) => !hasNewer || !messages.length || n.created_at_ms <= messages[messages.length - 1].created_at_ms)
                       .map((n) => ({
                       kind: 'note' as const,
                       key: `note-${n.id}`,
@@ -6010,6 +6482,19 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       >
                         {loadingOlder ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ArrowUp className="w-3.5 h-3.5" />}
                         {loadingOlder ? 'Loading…' : 'Load older messages'}
+                      </button>
+                    </div>
+                  ) : null;
+                  const newerButton = hasNewer ? (
+                    <div key="newer" className="flex justify-center">
+                      <button
+                        type="button"
+                        onClick={() => void loadNewer()}
+                        disabled={loadingNewer}
+                        className="apple-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] font-medium text-zinc-300 bg-white/[0.06] hover:bg-white/[0.1] disabled:opacity-60"
+                      >
+                        {loadingNewer ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ArrowUp className="w-3.5 h-3.5 rotate-180" />}
+                        {loadingNewer ? 'Loading…' : 'Load newer messages'}
                       </button>
                     </div>
                   ) : null;
@@ -6187,7 +6672,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       m, settled, leadDetails, dayLabel, showDay, showGap, cont, hasNext, mergedStart, showUnreadDivider, senderLabel,
                       isLead ? '' : seenAt, !isLead && m.id === lastOutgoingId, activeChatMatchId === m.id, pinHighlightId === m.id,
                       isLead && chatSearchOpen ? chatSearchQuery : '', starredIds.has(m.id), pinnedIds.has(m.id), starBusy, pinBusy,
-                      pinMenuMsgId === m.id && pinMenuAlign, copiedMsgId === m.id,
+                      msgMenu?.id === m.id && msgMenu, copiedMsgId === m.id,
                       getMessageAttachments(m).length ? chatImages.length : 0,
                     ];
                     const made = madeBubbles.current.rows.get(item.key);
@@ -6410,6 +6895,16 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                                 );
                               })()}
                               {m.attachments
+                                ?.filter((a) => a?.type === 'ask_file')
+                                .map((a, aIdx) => (
+                                  <AskedCard
+                                    key={`ask-${a.ask ?? aIdx}`}
+                                    kind={a.kind}
+                                    received={Boolean(a.ask) && receivedAsks.has(a.ask!)}
+                                    spaced={Boolean((m.text || '').trim())}
+                                  />
+                                ))}
+                              {m.attachments
                                 ?.filter((a) => a?.type === 'article')
                                 .map((a, aIdx) => {
                                   const inner = (
@@ -6513,114 +7008,85 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                           {!m.outgoing && m.id > 0 && (
                             <div
                               onMouseDown={(e) => e.stopPropagation()}
-                              className={`relative shrink-0 self-center ${hasNext ? '' : 'mb-4'} transition-[opacity,transform] duration-150 ease-out ${
-                                pinMenuMsgId === m.id
-                                  ? 'opacity-100 scale-100'
-                                  : 'opacity-0 scale-[0.94] group-hover/msg:opacity-100 group-hover/msg:scale-100 focus-within:opacity-100 focus-within:scale-100'
-                              } ${isLead ? 'order-last -ml-1' : '-order-1 -mr-1'}`}
+                              className={`relative shrink-0 self-center ${hasNext ? '' : 'mb-4'} ${isLead ? 'order-last -ml-1.5' : '-order-1 -mr-1.5'}`}
                             >
-                              <div className="msg-action-pill flex items-center gap-[1px] p-[3px] rounded-full bg-[#1c1c20]/40 backdrop-blur-xl backdrop-saturate-150 border border-white/[0.18] shadow-[0_8px_24px_rgba(0,0,0,0.32),0_1px_2px_rgba(0,0,0,0.22),inset_0_1px_0_rgba(255,255,255,0.22)]">
-                                {leadDetails?.channel !== 'web' && (
-                                  <button
-                                    type="button"
-                                    aria-label="Reply to message"
-                                    title="Reply"
-                                    onClick={() => startReplyTo(m)}
-                                    className="w-7 h-7 rounded-full flex items-center justify-center text-white/80 hover:text-white hover:bg-white/[0.16] active:scale-[0.88] transition-[background-color,color,transform] duration-150"
-                                  >
-                                    <CornerUpLeft className="w-[14px] h-[14px]" strokeWidth={1.75} />
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  aria-label={starredIds.has(m.id) ? 'Unstar message' : 'Star message'}
-                                  title={starredIds.has(m.id) ? 'Unstar' : 'Star'}
-                                  disabled={starBusy}
-                                  onClick={() => void toggleStarMessage(m.id)}
-                                  className={`w-7 h-7 rounded-full flex items-center justify-center active:scale-[0.88] transition-[background-color,color,transform] duration-150 disabled:opacity-50 ${
-                                    starredIds.has(m.id)
-                                      ? 'text-sky-300 bg-sky-500/25 hover:bg-sky-500/35'
-                                      : 'text-white/80 hover:text-white hover:bg-white/[0.16]'
-                                  }`}
-                                >
-                                  <Bookmark className={`w-[14px] h-[14px] ${starredIds.has(m.id) ? 'fill-current' : ''}`} strokeWidth={1.75} />
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-label={pinnedIds.has(m.id) ? 'Unpin message' : 'Pin message'}
-                                  title={pinnedIds.has(m.id) ? 'Unpin' : 'Pin message'}
-                                  disabled={pinBusy}
-                                  onClick={(e) => {
-                                    if (pinnedIds.has(m.id)) {
-                                      void unpinMessage(m.id);
-                                      return;
-                                    }
-                                    if (pinMenuMsgId === m.id) {
-                                      setPinMenuMsgId(null);
-                                      return;
-                                    }
-                                    const boxRect = messagesBoxRef.current?.getBoundingClientRect();
-                                    const btnRect = e.currentTarget.getBoundingClientRect();
-                                    setPinMenuAlign(boxRect && btnRect.left - boxRect.left > boxRect.width / 2 ? 'right' : 'left');
-                                    setPinMenuMsgId(m.id);
-                                  }}
-                                  className={`w-7 h-7 rounded-full flex items-center justify-center active:scale-[0.88] transition-[background-color,color,transform] duration-150 disabled:opacity-50 ${
-                                    pinnedIds.has(m.id)
-                                      ? 'bg-amber-500/25 text-amber-300 hover:bg-amber-500/35'
-                                      : pinMenuMsgId === m.id
-                                        ? 'bg-white/[0.18] text-white'
-                                        : 'text-white/80 hover:text-white hover:bg-white/[0.16]'
-                                  }`}
-                                >
-                                  <Pin className="w-[14px] h-[14px]" strokeWidth={1.75} />
-                                </button>
-                                {(m.text || '').trim() && (
-                                  <button
-                                    type="button"
-                                    aria-label="Copy message"
-                                    title={copiedMsgId === m.id ? 'Copied' : 'Copy'}
-                                    onClick={() => void copyMessageText(m)}
-                                    className={`w-7 h-7 rounded-full flex items-center justify-center active:scale-[0.88] transition-[background-color,color,transform] duration-150 ${
-                                      copiedMsgId === m.id
-                                        ? 'text-emerald-300 bg-emerald-500/25'
-                                        : 'text-white/80 hover:text-white hover:bg-white/[0.16]'
-                                    }`}
-                                  >
-                                    {copiedMsgId === m.id ? (
-                                      <Check className="w-[14px] h-[14px]" strokeWidth={1.75} />
-                                    ) : (
-                                      <Copy className="w-[14px] h-[14px]" strokeWidth={1.75} />
-                                    )}
-                                  </button>
-                                )}
-                              </div>
-                              {pinMenuMsgId === m.id && (
+                              <button
+                                type="button"
+                                aria-label="Message options"
+                                aria-haspopup="menu"
+                                aria-expanded={msgMenu?.id === m.id}
+                                onClick={(e) => openMsgMenu(m.id, e.currentTarget)}
+                                className={`msg-dots w-7 h-7 flex items-center justify-center text-zinc-300 hover:text-white ${
+                                  msgMenu?.id === m.id ? 'is-open' : ''
+                                }`}
+                              >
+                                <MoreVertical className="w-[18px] h-[18px]" strokeWidth={2.2} />
+                              </button>
+                              {msgMenu?.id === m.id && (
                                 <div
                                   role="menu"
-                                  style={{ transformOrigin: pinMenuAlign === 'right' ? 'bottom right' : 'bottom left' }}
-                                  className={`ios-up-enter absolute bottom-full mb-2 z-40 w-40 rounded-[16px] bg-[#1c1c1f] border border-white/[0.09] p-1.5 shadow-2xl ${
-                                    pinMenuAlign === 'right' ? 'right-0' : 'left-0'
-                                  }`}
+                                  style={{ transformOrigin: `${msgMenu.up ? 'bottom' : 'top'} ${msgMenu.right ? 'right' : 'left'}` }}
+                                  className={`ios-menu-list ios-up-enter absolute ${msgMenu.up ? 'bottom-full mb-1' : 'top-full mt-1'} ${
+                                    msgMenu.right ? 'right-0' : 'left-0'
+                                  } msg-menu z-40 w-40 rounded-[16px]`}
                                 >
-                                  <div className="px-2.5 pt-1 pb-1 text-[10.5px] font-medium text-zinc-500">Pin for</div>
-                                  {(
-                                    [
-                                      ['7d', '7 days'],
-                                      ['30d', '30 days'],
-                                      ['always', 'Always'],
-                                    ] as const
-                                  ).map(([dur, label]) => (
-                                    <button
-                                      key={dur}
-                                      type="button"
-                                      role="menuitem"
-                                      onClick={() => void pinMessage(m.id, dur)}
-                                      className="w-full h-8 px-2.5 rounded-xl flex items-center gap-2.5 text-left text-[12.5px] text-zinc-200 hover:text-white hover:bg-white/[0.07] transition-colors"
-                                    >
-                                      <Pin className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                                      {label}
-                                    </button>
-                                  ))}
+                                  <div>
+                                    {msgMenu.pinning ? (
+                                      <>
+                                        <div className="px-2.5 pt-1 pb-1 text-[10.5px] font-medium text-zinc-500">Pin for</div>
+                                        {(
+                                          [
+                                            ['7d', '7 days'],
+                                            ['30d', '30 days'],
+                                            ['always', 'Always'],
+                                          ] as const
+                                        ).map(([dur, label]) => (
+                                          <MenuRow key={dur} icon={Pin} label={label} onClick={() => void pinMessage(m.id, dur)} />
+                                        ))}
+                                      </>
+                                    ) : (
+                                      <>
+                                        {leadDetails?.channel !== 'web' && (
+                                          <MenuRow icon={CornerUpLeft} label="Reply" onClick={() => { setMsgMenu(null); startReplyTo(m); }} />
+                                        )}
+                                        <MenuRow
+                                          icon={Bookmark}
+                                          label={starredIds.has(m.id) ? 'Unstar' : 'Star'}
+                                          disabled={starBusy}
+                                          onClick={() => { setMsgMenu(null); void toggleStarMessage(m.id); }}
+                                        />
+                                        <MenuRow
+                                          icon={Pin}
+                                          label={pinnedIds.has(m.id) ? 'Unpin' : 'Pin'}
+                                          disabled={pinBusy}
+                                          onClick={() => {
+                                            if (pinnedIds.has(m.id)) void unpinMessage(m.id);
+                                            else setMsgMenu((cur) => cur && { ...cur, pinning: true });
+                                          }}
+                                        />
+                                        {(m.text || '').trim() && (
+                                          <MenuRow
+                                            icon={copiedMsgId === m.id ? Check : Copy}
+                                            label={copiedMsgId === m.id ? 'Copied' : 'Copy'}
+                                            onClick={() => void copyMessageText(m)}
+                                          />
+                                        )}
+                                        {getMessageAttachments(m).length > 0 &&
+                                          (leadDetails?.deletes_files || (m.role === 'agent' && m.author === effectiveCurrentUser)) && (
+                                            <MenuRow
+                                              icon={Trash2}
+                                              label={`Delete ${fileWord(m)}`}
+                                              danger
+                                              onClick={() => {
+                                                setMsgMenu(null);
+                                                setDeletingFiles(m);
+                                                setConfirmAction('files');
+                                              }}
+                                            />
+                                          )}
+                                      </>
+                                    )}
+                                  </div>
                                 </div>
                               )}
                             </div>
@@ -6649,7 +7115,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                     );
                     madeBubbles.current.rows.set(item.key, { of, row });
                     return row;
-                  })];
+                  }), newerButton];
                 })()}
                 {scheduled.map((item) => {
                   const failed = item.status === 'failed';
@@ -6742,10 +7208,13 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
 
             {/* Antigravity-Inspired Floating Double-Layer Composer */}
             <div className="relative z-20 px-3 md:px-5 pb-3 md:pb-4 pt-1.5 shrink-0">
-              <JumpToLatest ref={latestRef} boxRef={messagesBoxRef} />
+              <div className="contents" onClickCapture={toNewest}>
+                <JumpToLatest ref={latestRef} boxRef={messagesBoxRef} />
+              </div>
               {(() => {
                 const composer = (
               <div
+                data-files-here="chat"
                 className={
                   emailExpanded
                     ? 'fixed z-[70] inset-x-3 md:inset-x-[8%] xl:inset-x-[16%] top-[4vh] bottom-[4vh] flex flex-col'
@@ -6879,7 +7348,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
 
                 {/* Composer Card */}
                 <div
-                  className={`rounded-[22px] px-3.5 pt-2.5 pb-2 shadow-[0_1px_2px_rgba(0,0,0,0.2),0_10px_30px_rgba(0,0,0,0.22)] transition-[border-color,box-shadow] duration-200 ${
+                  className={`relative rounded-[22px] px-3.5 pt-2.5 pb-2 shadow-[0_1px_2px_rgba(0,0,0,0.2),0_10px_30px_rgba(0,0,0,0.22)] transition-[border-color,box-shadow] duration-200 ${
                     emailExpanded ? 'flex-1 min-h-0 flex flex-col' : ''
                   } ${
                     isInternalNote
@@ -6887,6 +7356,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       : 'bg-[#191a1e] border border-white/[0.08] focus-within:border-[#0a84ff]/60 focus-within:ring-4 focus-within:ring-[#0a84ff]/[0.12]'
                   }`}
                 >
+                  <DropHere note={isInternalNote} onFiles={attachFiles} />
                   {isInternalNote && (
                     <div className="flex items-center justify-between gap-2 pb-1.5 mb-1 border-b border-amber-500/20 text-[11px] text-amber-300">
                       <span className="inline-flex items-center gap-1.5 font-medium">
@@ -7062,7 +7532,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       role="alert"
                       className="flex items-center justify-between gap-2 px-2.5 py-1.5 mb-2 rounded-xl bg-rose-500/10 border border-rose-500/25 text-[11.5px] text-rose-400"
                     >
-                      <span className="truncate">{sendError}</span>
+                      <span className="min-w-0 [overflow-wrap:anywhere]">{sendError}</span>
                       <button
                         type="button"
                         onClick={() => setSendError('')}
@@ -7082,6 +7552,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                         <span>They replied by email. If they don&apos;t see your answer in the chat, it&apos;s emailed to them.</span>
                       </div>
                     )}
+                  <WaitingFiles files={waitingFiles} note={isInternalNote} onRemove={removeFile} />
                   <textarea
                     data-tour="reply-box"
                     ref={textareaRef}
@@ -7222,6 +7693,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                   )}
                   <div className={`${emailExpanded ? 'max-md:relative' : ''} ${dictation.listening ? 'hidden' : 'flex'} items-center justify-between pt-2 gap-2`}>
                     <div className="flex items-center gap-1 min-w-0 flex-wrap">
+                      {/* Not in a note: files always go to the customer. */}
+                      {!isInternalNote && (
                       <label className="group relative apple-press w-8 h-8 rounded-full text-zinc-400 hover:text-white hover:bg-white/[0.08] cursor-pointer flex items-center justify-center shrink-0">
                         <Paperclip className="w-4 h-4" />
                         <ToolTip align="left">Attach a photo, video or file</ToolTip>
@@ -7232,11 +7705,12 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                           className="hidden"
                           aria-label="Attach a photo, video or file"
                           onChange={(e) => {
-                            void sendFiles(Array.from(e.target.files ?? []));
-                            e.target.value = '';
+                            attachFiles(Array.from(e.target.files ?? []), 0);
+                            e.target.value = ''; // so the same file can be picked again
                           }}
                         />
                       </label>
+                      )}
                       {leadDetails?.channel === 'email' && !isInternalNote && !emailExpanded && (
                         <ToolBtn
                           deskOnly
@@ -7374,6 +7848,49 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                           )}
                         </div>
                       )}
+                      {!isInternalNote && leadDetails?.channel === 'web' && (
+                        <div className="max-md:hidden md:relative shrink-0">
+                          <ToolBtn
+                            label={leadDetails.photos?.on === false ? 'Photos from visitors are off in the chatbot settings' : 'Ask for a photo, PDF or video'}
+                            active={askOpen}
+                            hideTip={askOpen}
+                            disabled={!activeSubId || leadDetails.photos?.on === false}
+                            onClick={() => setAskOpen((v) => !v)}
+                          >
+                            <Camera className="w-4 h-4" />
+                          </ToolBtn>
+                          {askAnim.mounted && (
+                            <>
+                              {askOpen && <div className="fixed inset-0 z-30" onClick={() => setAskOpen(false)} />}
+                              <div
+                                role="menu"
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Escape') setAskOpen(false);
+                                }}
+                                className={`ios-menu-list ${askAnim.closing ? 'ios-up-exit' : 'ios-up-enter'} absolute bottom-full left-0 mb-2 z-40 w-56 rounded-[16px] bg-[#1c1c1f]/95 backdrop-blur-xl border border-white/[0.08] shadow-[0_12px_40px_rgba(0,0,0,0.5)]`}
+                              >
+                                <div>
+                                  {ASK_KINDS.map(({ kind, label, hint, icon: Icon }) => (
+                                    <button
+                                      key={kind}
+                                      type="button"
+                                      role="menuitem"
+                                      onClick={() => sendAsk(kind)}
+                                      className="w-full text-left px-2.5 py-1.5 flex items-center gap-2.5 text-xs text-zinc-200 hover:text-white"
+                                    >
+                                      <Icon className="w-4 h-4 text-zinc-400 shrink-0" />
+                                      <span>
+                                        <span className="block">{label}</span>
+                                        <span className="block text-[10.5px] text-zinc-500">{hint}</span>
+                                      </span>
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      )}
                       {ai.inbox && (<>
                       <span className="max-md:hidden w-px h-4 bg-white/[0.1] mx-0.5 sm:mx-1 shrink-0" aria-hidden />
                       <ToolBtn
@@ -7476,6 +7993,18 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                                 }}
                               />
                             )}
+                            {!isInternalNote && leadDetails?.channel === 'web' && leadDetails.photos?.on !== false &&
+                              ASK_KINDS.map(({ kind, label, icon: Icon }) => (
+                                <SheetRow
+                                  key={kind}
+                                  icon={<Icon className="w-[18px] h-[18px] text-zinc-400" />}
+                                  label={label}
+                                  onClick={() => {
+                                    setToolsOpen(false);
+                                    sendAsk(kind);
+                                  }}
+                                />
+                              ))}
                             <SheetRow
                               icon={<Smile className="w-[18px] h-[18px] text-zinc-400" />}
                               label="Emoji"
@@ -7626,11 +8155,11 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       {leadDetails?.channel === 'email' && !isInternalNote && (
                         <div className="relative" ref={scheduleRef}>
                           <ToolBtn
-                            label="Schedule send"
+                            label={waitingFiles.length ? 'Files can’t be scheduled: send them now' : 'Schedule send'}
                             align="right"
                             active={scheduleOpen}
                             hideTip={scheduleOpen}
-                            disabled={!replyText.trim()}
+                            disabled={!replyText.trim() || waitingFiles.length > 0}
                             onClick={() => {
                               setScheduleError('');
                               setScheduleOpen((v) => !v);
@@ -7648,11 +8177,11 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                       )}
                       <button
                         type="button"
-                        disabled={!replyText.trim() || savingNote}
+                        disabled={!canSend || savingNote}
                         onClick={() => void sendReply()}
                         title={isInternalNote ? 'Save internal note (Enter)' : 'Send reply (Enter)'}
                         className={`w-[30px] h-[30px] rounded-full flex items-center justify-center transition-all ${
-                          replyText.trim() && !savingNote
+                          canSend && !savingNote
                             ? isInternalNote
                               ? 'bg-amber-400 text-zinc-950 hover:bg-amber-300 shadow-sm active:scale-95'
                               : 'send-blue hover:brightness-110 shadow-sm active:scale-95'
@@ -7920,6 +8449,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                         )}
                       </div>
 
+                      {/* A website chat's id means nothing to the team. */}
+                      {leadDetails.channel !== 'web' && (
                       <div className="px-3 py-2.5 flex items-center justify-between gap-2 text-zinc-300 min-w-0">
                         <div className="flex items-center gap-2 min-w-0">
                           <Hash className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
@@ -7940,6 +8471,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                           )}
                         </button>
                       </div>
+                      )}
 
                       {leadDetails.location && <VisitorLocation place={leadDetails.location} />}
 
@@ -7963,17 +8495,40 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
 
                       {leadDetails.user_agent && (
                         <div className="px-3 py-2.5 flex items-center gap-2 text-zinc-300 min-w-0">
-                          <Smartphone className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                          <span className="text-zinc-400 truncate font-mono text-[11px]">
-                            {leadDetails.user_agent}
-                          </span>
+                          {deviceName(leadDetails.user_agent).phone ? (
+                            <Smartphone className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                          ) : (
+                            <Laptop className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                          )}
+                          <span className="text-zinc-200 truncate">{deviceName(leadDetails.user_agent).name}</span>
                         </div>
                       )}
+                      {leadDetails.bot_limit && (
+                        <BotLimitRow
+                          key={`limit:${leadDetails.subscriber_id}`}
+                          chat={leadDetails.subscriber_id}
+                          stop={leadDetails.bot_limit}
+                          onFree={() => {
+                            rememberLeadDetails({ ...leadDetails, bot_limit: null });
+                            setLeadDetails((cur) =>
+                              cur?.subscriber_id === leadDetails.subscriber_id ? { ...cur, bot_limit: null } : cur,
+                            );
+                          }}
+                        />
+                      )}
+                      <ChatFileRows
+                        key={leadDetails.subscriber_id}
+                        chat={leadDetails.subscriber_id}
+                        storage={leadDetails.storage}
+                        photos={leadDetails.photos}
+                        onLimit={(limit) => savePhotoLimit(leadDetails.subscriber_id, limit)}
+                      />
                     </div>
                   )}
                 </div>
 
                 <TicketCard
+                  key={leadDetails.subscriber_id} // a half-written ticket stays with its own chat
                   subscriberId={leadDetails.subscriber_id}
                   refreshToken={leadDetails}
                   defaultSubject={[...messages].reverse().find((m) => m.role === 'lead')?.text ?? ''}
@@ -8624,25 +9179,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
 
                       {addingNote && (
                         <form onSubmit={handleAddNote} className="space-y-2">
-                          {pendingMacro && !isInternalNote && (
-                    <div className="flex items-center justify-between gap-2 pb-1.5 mb-1 border-b border-emerald-400/15 text-[11px] text-emerald-200">
-                      <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-                        <Zap className="w-3 h-3 text-emerald-400 shrink-0" />
-                        <span className="truncate">
-                          On send: {formatMacroBadges(pendingMacro).join(' · ')}
-                        </span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setPendingMacro(null)}
-                        aria-label="Clear macro actions"
-                        className="text-emerald-300/70 hover:text-white shrink-0"
-                      >
-                        ×
-                      </button>
-                    </div>
-                  )}
-                  <textarea
+                          <textarea
                             rows={2}
                             autoFocus
                             value={noteText}
@@ -8985,7 +9522,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
       <PopUp
         open={confirmAction !== null}
         onClose={() => !confirmBusy && setConfirmAction(null)}
-        label={confirmAction === 'block' ? 'Block this contact?' : 'Delete conversation?'}
+        label={confirmAction === 'block' ? 'Block this contact?' : confirmAction === 'files' ? 'Delete file?' : 'Delete conversation?'}
         className="w-full max-w-sm bg-[#141416] border border-[#262629] rounded-2xl p-5 shadow-2xl space-y-4"
         header={
           <div className="flex items-start gap-3 px-5 pb-3 md:p-0">
@@ -9002,13 +9539,19 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
               <h3 className="text-[17px] md:text-sm font-semibold text-white">
                 {confirmAction === 'bulk_delete'
                   ? `Delete ${selectedSubs.length} conversation${selectedSubs.length === 1 ? '' : 's'}?`
+                  : confirmAction === 'files'
+                    ? `Delete ${deletingFiles && getMessageAttachments(deletingFiles).length > 1 ? 'these' : 'this'} ${deletingFiles && getMessageAttachments(deletingFiles).length ? fileWord(deletingFiles) : 'file'}?`
                   : confirmAction === 'delete'
                     ? 'Delete conversation?'
                     : 'Block this contact?'}
               </h3>
               <p className="text-[13px] md:text-xs text-zinc-400 mt-1 leading-relaxed">
-                {confirmAction !== 'block'
-                  ? 'This permanently deletes the selected conversation(s), messages, photos, and files. This can’t be undone.'
+                {confirmAction === 'files'
+                  ? leadDetails?.channel === 'web'
+                    ? 'It goes for good, from this chat, the visitor’s chat and our storage. This can’t be undone.'
+                    : 'It goes for good from this chat and our storage. The customer keeps their own copy. This can’t be undone.'
+                  : confirmAction !== 'block'
+                  ? 'This permanently deletes the selected conversation(s), messages, photos, and files, also of chats merged into them. This can’t be undone.'
                   : 'The bot and flows will stop replying, and their chats will move to Blocked.'}
               </p>
             </div>
@@ -9031,6 +9574,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
             onClick={() => {
               if (confirmAction === 'bulk_delete') void bulkDeleteConversations();
               else if (confirmAction === 'delete') void deleteConversation();
+              else if (confirmAction === 'files') void deleteFiles();
               else if (confirmAction === 'block') void setBlocked(true);
             }}
             className={`flex-1 md:flex-none min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-full md:rounded-lg text-sm md:text-xs font-semibold text-white disabled:opacity-50 ${

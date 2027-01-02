@@ -8,7 +8,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from typing import Any
 
 import redis.asyncio as aioredis
@@ -140,25 +140,28 @@ async def relay_channel(
     websocket: WebSocket,
     channel: str,
     forward: Callable[[LiveEvent], Awaitable[None]],
+    also: Sequence[tuple[str, Callable[[LiveEvent], Awaitable[None]]]] = (),
 ) -> None:
     hub = _get_hub()
-    queue = await hub.listen(channel)
+    heard = [(name, await hub.listen(name), send) for name, send in ((channel, forward), *also)]
 
-    async def pump() -> None:
+    async def pump(queue: Listener, send: Callable[[LiveEvent], Awaitable[None]]) -> None:
         while (event := await queue.get()) is not None:
-            await forward(event)
+            await send(event)
 
     async def wait_for_disconnect() -> None:
         # Clients never send anything; receive() returns when they go away.
         while (await websocket.receive())["type"] != "websocket.disconnect":
             pass
 
-    tasks = [asyncio.create_task(pump()), asyncio.create_task(wait_for_disconnect())]
+    tasks = [asyncio.create_task(pump(queue, send)) for _, queue, send in heard]
+    tasks.append(asyncio.create_task(wait_for_disconnect()))
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        with contextlib.suppress(Exception):
-            await hub.leave(channel, queue)
+        for name, queue, _ in heard:
+            with contextlib.suppress(Exception):
+                await hub.leave(name, queue)

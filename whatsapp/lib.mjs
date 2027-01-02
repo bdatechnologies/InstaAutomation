@@ -1,4 +1,6 @@
-// Small pure helpers, kept apart from the WhatsApp engine so they can be unit-tested.
+// Small helpers, kept apart from the WhatsApp engine so they can be unit-tested.
+
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 
 export function digits(value) {
   return String(value ?? '').replace(/\D/g, '');
@@ -40,6 +42,109 @@ export function mediaPlaceholder(type) {
     vcard: 'a contact card',
   };
   return `(Sent ${kinds[type] || 'something'} on WhatsApp. Open WhatsApp on the phone to see it.)`;
+}
+
+const CUT = '\n\n(Cut here. Open WhatsApp on the phone to read the rest.)';
+const MAX_TEXT = 7_900; // the API keeps 8,000
+
+/** What the team reads for one message. A photo with words under it says there is a photo. */
+export function messageText({ type, hasMedia, body }) {
+  let text = String(body ?? '').trim();
+  if (type === 'vcard') text = mediaPlaceholder(type); // its body is code
+  else if (!text && (hasMedia || type !== 'chat')) text = mediaPlaceholder(type);
+  else if (hasMedia && type !== 'chat') text = `${mediaPlaceholder(type)}\n\n${text}`;
+  if (text.length <= MAX_TEXT) return text;
+  // Never half of an emoji: the API can't read that.
+  return text.slice(0, MAX_TEXT - CUT.length).replace(/[\uD800-\uDBFF]$/, '').trimEnd() + CUT;
+}
+
+const HOUR_MS = 3_600_000;
+
+/**
+ * Messages on their way to the API. One that can't be delivered waits, with the later ones of
+ * the same chat behind it, and is kept in a file, so neither a restart of the API nor one of
+ * this service loses it. `post(event)` gives the HTTP status, or throws when nobody answers.
+ */
+export class Outbox {
+  constructor({ file, post, log = () => {}, max = 2_000 }) {
+    Object.assign(this, { file, post, log, max });
+    this.items = []; // oldest first: { event, since }
+    this.chats = new Map(); // chat -> its last delivery
+    this.unsaved = false;
+  }
+
+  /** Deliver what was still waiting before the restart. */
+  load() {
+    if (!existsSync(this.file)) return;
+    try {
+      this.items = JSON.parse(readFileSync(this.file, 'utf8'));
+    } catch (err) {
+      this.log('could not read waiting messages', String(err));
+    }
+    for (const item of this.items) void this.#queue(item);
+  }
+
+  /** Resolves when the API has it (true) or it is given up (false). */
+  add(event) {
+    const item = { event, since: Date.now() };
+    this.items.push(item);
+    if (this.items.length > this.max) {
+      this.items.shift();
+      this.log('too many waiting messages, oldest dropped');
+    }
+    this.#save();
+    return this.#queue(item);
+  }
+
+  #queue(item) {
+    const chat = `${item.event.project_id} ${item.event.chat}`;
+    const sent = (this.chats.get(chat) || Promise.resolve()).then(() => this.#deliver(item));
+    this.chats.set(chat, sent);
+    void sent.then(() => this.chats.get(chat) === sent && this.chats.delete(chat));
+    return sent;
+  }
+
+  async #deliver(item) {
+    for (let wait = 2_000; this.items.includes(item); wait = Math.min(60_000, wait * 2)) {
+      let status = 0;
+      try {
+        status = await this.post(item.event);
+      } catch (err) {
+        if (wait === 2_000) this.log('could not reach api, message waits', String(err));
+      }
+      if (status >= 200 && status < 300) return this.#done(item, true);
+      if (status && wait === 2_000) this.log('api did not take a message', status);
+      // Asking again can't help: the message itself is refused.
+      const refused = [400, 413, 422].includes(status);
+      if (refused || Date.now() - item.since > (status === 500 ? 6 : 24) * HOUR_MS) {
+        this.log('message given up', status);
+        return this.#done(item, false);
+      }
+      await new Promise((r) => setTimeout(r, wait));
+    }
+    return false;
+  }
+
+  #done(item, delivered) {
+    this.items = this.items.filter((i) => i !== item);
+    this.#save();
+    return delivered;
+  }
+
+  /** Once for everything that changed in this moment. */
+  #save() {
+    if (this.unsaved) return;
+    this.unsaved = true;
+    setImmediate(() => {
+      this.unsaved = false;
+      try {
+        writeFileSync(`${this.file}.new`, JSON.stringify(this.items));
+        renameSync(`${this.file}.new`, this.file); // never half a file
+      } catch (err) {
+        this.log('could not save waiting messages', String(err));
+      }
+    });
+  }
 }
 
 /**

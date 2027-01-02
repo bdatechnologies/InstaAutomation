@@ -6,6 +6,8 @@ export interface LatestHandle {
   following: () => boolean;
   /** Go along with new messages again (the chat was opened, or you wrote something). */
   follow: () => void;
+  /** The chat was just scrolled to its end. */
+  atEnd: () => void;
   /** This many arrived while reading further up. */
   missed: (count: number) => void;
 }
@@ -21,6 +23,8 @@ export const JumpToLatest = forwardRef<LatestHandle, { boxRef: RefObject<HTMLEle
   function JumpToLatest({ boxRef }, ref) {
     const following = useRef(true);
     const gliding = useRef(false);
+    /** Where the chat was last put at its end. Only someone scrolling gets above it. */
+    const placed = useRef(Infinity);
     const [away, setAway] = useState(false);
     const [missed, setMissed] = useState(0);
 
@@ -33,6 +37,9 @@ export const JumpToLatest = forwardRef<LatestHandle, { boxRef: RefObject<HTMLEle
     useImperativeHandle(ref, () => ({
       following: () => following.current,
       follow: arrived,
+      atEnd: () => {
+        placed.current = boxRef.current?.scrollTop ?? Infinity;
+      },
       missed: (count) => setMissed((n) => n + count),
     }));
 
@@ -42,7 +49,10 @@ export const JumpToLatest = forwardRef<LatestHandle, { boxRef: RefObject<HTMLEle
       const onScroll = () => {
         if (box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_PX) {
           gliding.current = false;
+          placed.current = box.scrollTop;
           arrived();
+        } else if (following.current && box.scrollTop >= placed.current - 1) {
+          stay(); // nobody scrolled up: many messages or photos just made the chat longer
         } else if (!gliding.current) {
           following.current = false;
           setAway(true);
@@ -54,7 +64,9 @@ export const JumpToLatest = forwardRef<LatestHandle, { boxRef: RefObject<HTMLEle
       };
       // The keyboard opened, the reply box grew or a photo came in: stay at the newest message.
       const stay = () => {
-        if (following.current && !gliding.current) box.scrollTop = box.scrollHeight;
+        if (!following.current || gliding.current) return;
+        box.scrollTop = box.scrollHeight;
+        placed.current = box.scrollTop;
       };
       const size = new ResizeObserver(stay);
       size.observe(box);

@@ -15,6 +15,8 @@ from app.core.text import storable_json
 KB, MB = 1024, 1024 * 1024
 # The first match counts. Uploads get their own limit plus room for the form around the file.
 BODY_LIMITS: tuple[tuple[str, int], ...] = (
+    # Only with a teammate's open request, which is checked before the video is read.
+    ("/api/widget/upload/video/", 51 * MB),
     ("/api/widget/upload", 11 * MB),
     ("/api/media/upload", 16 * MB),
     ("/api/knowledge/docs", 11 * MB),

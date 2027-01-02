@@ -1,12 +1,13 @@
 """Async Meta Instagram Graph API v21.0 client."""
 
+import hashlib
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
 from app.core.config import get_settings
-from app.core.redis import is_meta_held, set_meta_hold
+from app.core.redis import get_redis, is_meta_held, set_meta_hold
 
 RATE_LIMIT_ERROR_CODES = {4, 17, 32, 613}
 
@@ -82,8 +83,12 @@ async def _request(
     query = dict(params or {})
     headers = {"Authorization": f"Bearer {token}"}
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.request(method, url, headers=headers, params=query, json=json_body)
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.request(method, url, headers=headers, params=query, json=json_body)
+    except httpx.HTTPError as exc:
+        # Like any refusal: callers carry on with the other messages and tell the team.
+        raise MetaAPIError(503, "Instagram didn't answer in time") from exc
 
     try:
         data: dict[str, Any] = resp.json()
@@ -99,6 +104,32 @@ async def _request(
         raise MetaAPIError(resp.status_code, str(msg), code=int(code) if code is not None else None)
 
     return data
+
+
+def _out_key(ig_user_id: str, recipient_id: str) -> str:
+    return f"instaflow:ig-out:{ig_user_id}:{recipient_id}"
+
+
+def _words(text: str) -> str:
+    return hashlib.sha256(" ".join(text.split()).encode()).hexdigest()[:24]
+
+
+async def note_dm(ig_user_id: str, recipient_id: str, text: str) -> None:
+    """We are about to send this. Instagram reports it back, sometimes before we have saved it,
+    and it must not look like a teammate writing in the Instagram app."""
+    key = _out_key(ig_user_id, recipient_id)
+    await get_redis().sadd(key, _words(text))  # type: ignore[misc]
+    await get_redis().expire(key, 60)
+
+
+async def who_wrote(
+    ig_user_id: str, recipient_id: str, text: str
+) -> Literal["us", "perhaps us", "teammate"]:
+    """Who sent a message that Instagram reports back and we haven't saved."""
+    going_out = await get_redis().smembers(_out_key(ig_user_id, recipient_id))  # type: ignore[misc]
+    if not going_out:
+        return "teammate"
+    return "us" if _words(text) in going_out else "perhaps us"
 
 
 async def send_private_reply(
@@ -177,6 +208,7 @@ async def send_dm(
     attachment_type: str = "image",
 ) -> str | None:
     """Send a Direct Message (text, buttons, quick replies, or Cloudinary media)."""
+    await note_dm(ig_user_id, recipient_id, text)
     if attachment_url:
         media_payload = {
             "recipient": {"id": recipient_id},

@@ -196,3 +196,27 @@ async def test_two_teammates_pausing_one_chat_keeps_the_bot_quiet(
     assert (await api_client.post(url)).json() == {"status": "paused"}
     assert (await api_client.post(url)).json() == {"status": "active"}
     assert (await api_client.post(url, json={"paused": None})).status_code == 422
+
+
+async def test_a_page_also_hears_the_visitors_other_chats() -> None:
+    main, other = inbox_lead_channel(1, "web:a"), inbox_lead_channel(1, "web:b")
+    socket, got = FakeSocket(), {"main": [], "other": []}  # type: tuple[FakeSocket, dict[str, list[Any]]]
+
+    async def to_main(event: dict[str, Any]) -> None:
+        got["main"].append(event)
+
+    async def to_other(event: dict[str, Any]) -> None:
+        got["other"].append(event)
+
+    task = asyncio.create_task(
+        realtime.relay_channel(socket, main, to_main, [(other, to_other)])  # type: ignore[arg-type]
+    )
+    await _until(lambda: realtime._hub is not None and len(realtime._hub._listeners) == 2)
+    await publish_inbox_event(1, "web:b", "message.created", {"role": "bot", "text": "b"})
+    await publish_inbox_event(1, "web:a", "message.created", {"role": "bot", "text": "a"})
+    await _until(lambda: got["main"] and got["other"])
+    assert [e["data"]["text"] for e in got["main"] + got["other"]] == ["a", "b"]
+    socket.gone.set()
+    await asyncio.wait_for(task, 5)
+    assert realtime._hub is not None and realtime._hub._listeners == {}
+    await realtime.close_hub()

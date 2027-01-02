@@ -13,8 +13,11 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.models.knowledge import KnowledgeDoc
+from app.models.project import Project
 from app.services.bot.engine import BotReply
+from app.services.help_site import site_settings
 
 MAX_SOURCES = 5
 # "[2]" but not a Markdown link "[label](url)"; the space before it goes too when it is removed.
@@ -49,9 +52,9 @@ async def cite(
     raw = _split_lists(reply.text)
     if reply.source != "ai":
         page = await db.scalar(
-            select(KnowledgeDoc.source_url).where(KnowledgeDoc.id == reply.used[0].entry.doc_id)
+            select(KnowledgeDoc).where(KnowledgeDoc.id == reply.used[0].entry.doc_id)
         )
-        if not page:  # a typed Q&A or an uploaded file: there is no page to open
+        if page is None or not await _opens(db, page):  # a typed Q&A or an uploaded file: there is no page to open
             return strip_citations(reply.text), []
         raw = f"{strip_citations(reply.text)} [1]"  # a page's own words
     wanted = [int(n) for n in _MARK.findall(raw)]
@@ -64,6 +67,7 @@ async def cite(
             await db.scalars(select(KnowledgeDoc).where(KnowledgeDoc.id.in_(doc_ids)))
         ).all()
     } if doc_ids else {}
+    urls = {doc_id: await _opens(db, d) for doc_id, d in docs.items()}
 
     number_of_doc: dict[int, int] = {}
     sources: list[dict[str, Any]] = []
@@ -74,7 +78,7 @@ async def cite(
             return ""
         doc = docs.get(reply.used[n - 1].entry.doc_id or 0)
         # A typed Q&A, an unknown number or (for customers) an uploaded file: nothing to open.
-        if doc is None or not (doc.source_url or with_files):
+        if doc is None or not (urls[doc.id] or with_files):
             return ""
         if doc.id not in number_of_doc:
             if len(sources) >= MAX_SOURCES:
@@ -85,8 +89,8 @@ async def cite(
                 "n": number_of_doc[doc.id],
                 "label": doc.filename,
             }
-            if doc.source_url:
-                item["url"] = doc.source_url
+            if url := urls[doc.id]:
+                item["url"] = url
             sources.append(item)
         lead = " " if match.group(0)[0] in " \t" else ""
         return f"{lead}[{number_of_doc[doc.id]}]"
@@ -95,6 +99,16 @@ async def cite(
     text = _REPEAT.sub(r"\1", text)
     text = _BEFORE_STOP.sub(r"\2 \1", text).strip()
     return _once_per_run(text), sources
+
+
+async def _opens(db: AsyncSession, doc: KnowledgeDoc) -> str:
+    """The page to open for this source: none for a help article while the help site is off."""
+    url = doc.source_url or ""
+    if url.startswith(f"{get_settings().BASE_URL.rstrip('/')}/help/"):
+        project = await db.get(Project, doc.project_id)  # as a rule loaded already: no query
+        if project is None or not site_settings(project)["enabled"]:
+            return ""
+    return url
 
 
 def _once_per_run(text: str) -> str:

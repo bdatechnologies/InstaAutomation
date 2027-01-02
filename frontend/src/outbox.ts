@@ -42,6 +42,10 @@ export interface OutgoingReply {
   /** How much of `media` is uploaded, in percent. */
   progress?: number;
   article?: OutgoingArticle;
+  /** The message it answers, shown as a quote above it. */
+  replyTo?: { id: number; role: string; preview: string };
+  /** Asks a website visitor for this kind of file. */
+  ask?: 'photo' | 'pdf' | 'video';
   /** Trying again can't help: too big, or the file is gone after a page reload. */
   final?: boolean;
   /** A quick reply whose actions (tag, assign, close) run once this is sent. */
@@ -64,7 +68,11 @@ const TIMEOUT_MS = 60_000;
 const RETRY_MS = [2_000, 4_000, 8_000, 15_000, 30_000];
 /** Uploads may take long, as long as they get further. */
 const STALLED_MS = 90_000;
-export const MAX_FILE_BYTES = 15 * 1024 * 1024;
+/** Videos up to 15 MB; anything else up to 10 MB, the most our file storage takes. */
+export function fileTooBig(file: File): string | null {
+  const most = /^(video|audio)\//.test(file.type) ? 15 : 10;
+  return imageTooBig(file) ?? (file.size > most * 1024 * 1024 ? `This file is bigger than ${most} MB.` : null);
+}
 /** After this long without a connection, ask before sending: the chat may have moved on. */
 const GIVE_UP_MS = 60 * 60_000;
 
@@ -161,7 +169,7 @@ export function addReply(reply: Omit<OutgoingReply, 'cid' | 'status' | 'queuedAt
   const added: OutgoingReply = { ...reply, cid, status: 'sending', queuedAt: Date.now() };
   if (file) {
     files.set(cid, { file, preview: URL.createObjectURL(file) });
-    const tooBig = imageTooBig(file) ?? (file.size > MAX_FILE_BYTES ? 'This file is bigger than 15 MB.' : null);
+    const tooBig = fileTooBig(file);
     if (tooBig) {
       Object.assign(added, { status: 'failed', final: true, error: tooBig });
     }
@@ -287,6 +295,8 @@ async function post(cid: string): Promise<Outcome> {
             }
           : {}),
         ...(article ? { article_id: article.id } : {}),
+        ...(reply.replyTo ? { reply_to_id: reply.replyTo.id } : {}),
+        ...(reply.ask ? { ask_file: reply.ask } : {}),
       }),
     });
     if (res.ok) {
@@ -371,7 +381,7 @@ interface SavedMessage {
   role: string;
   text: string;
   author?: string | null;
-  attachments?: { type?: string; url?: string; id?: number }[];
+  attachments?: { type?: string; url?: string; id?: number; kind?: string }[];
 }
 
 /** The same photo, file or article, or neither has one. */
@@ -379,7 +389,8 @@ function sameExtras(m: SavedMessage, r: OutgoingReply): boolean {
   if (r.media) return Boolean(r.media.url) && Boolean(m.attachments?.some((a) => a?.url === r.media?.url));
   const article = m.attachments?.find((a) => a?.type === 'article');
   if (r.article) return article?.id === r.article.id;
-  return !m.attachments?.some((a) => a?.type === 'article' || a?.url);
+  if (r.ask) return Boolean(m.attachments?.some((a) => a?.type === 'ask_file' && a.kind === r.ask));
+  return !m.attachments?.some((a) => a?.type === 'article' || a?.type === 'ask_file' || a?.url);
 }
 
 /** Which of these replies are already in the chat, and which still have to be shown. */

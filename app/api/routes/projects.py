@@ -33,8 +33,11 @@ from app.services.audit import audited
 from app.services.chat_access import SCOPE_MANAGER
 from app.services.chat_settings import CHAT_EDITOR_KEYS, clean_chat_settings
 from app.services.chatbot_rules import clean_chatbot_rules, merge_rules, rule_stats
-from app.services.conversations import schedule_media_cleanup
-from app.services.media.cleanup import delete_unused_media, project_media
+from app.services.media.cleanup import (
+    delete_unused_media,
+    project_media,
+    schedule_media_cleanup,
+)
 from app.services.project_lock import lock_project, lock_projects
 from app.services.shared_result import shared_result
 from app.services.tickets import clean_settings, ticket_settings

@@ -3,7 +3,7 @@
 from collections import Counter
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.knowledge import BotReplyLog, KnowledgeDoc, KnowledgeItem
@@ -11,6 +11,14 @@ from app.models.project import Project
 
 DAY_MS = 24 * 60 * 60 * 1000
 TOP_N = 5
+# The card compares up to 90 days with the 90 before them; anything older is never read.
+KEEP_DAYS = 200
+
+
+async def prune(db: AsyncSession, now_ms: int) -> None:
+    old = BotReplyLog.created_at_ms < now_ms - KEEP_DAYS * DAY_MS
+    await db.execute(delete(BotReplyLog).where(old))
+    await db.commit()
 
 
 def _rate(answered: int, total: int) -> int | None:

@@ -15,6 +15,7 @@ from app.models.flow import Flow, FlowStart
 from app.models.lead import Lead
 from app.models.project import Project
 from app.models.setting import ErrorLog
+from app.services import bot_limits
 from app.services.flow import steps, talk
 from app.services.flow.engine import (
     ScheduleDelayFn,
@@ -110,6 +111,9 @@ async def continue_flow(
             (await Trail.open(db, flow, lead)).add(node, PAUSED, "stop")
         await talk.set_waiting(db, lead, None)
         return False
+
+    if not await bot_limits.take(project, lead, midway=True):
+        return False  # far over the limit: the bot is asked next, and stays quiet too
 
     node_id = str(waiting.get("node_id"))
     edges = (flow.published_graph or {}).get("edges", [])
@@ -244,6 +248,7 @@ async def _start_matching(
         answered = await begin_flow(
             db, flow, lead, project.ig_token, project.ig_user_id,
             schedule_delay=schedule_delay, started_at_ms=now_ms,
+            to_message=trigger != "ticket_raised",
         )
         if answered is not None:
             return answered

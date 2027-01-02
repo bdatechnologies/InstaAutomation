@@ -31,6 +31,7 @@ from app.services import help_import as importer
 from app.services import help_site as site
 from app.services.audit import audited
 from app.services.bot.crawler import validate_public_url
+from app.services.media.cleanup import article_files, schedule_media_cleanup
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/help", tags=["help-center"])
@@ -916,13 +917,18 @@ async def discard_changes(
     dependencies=[Depends(audited("Deleted a help article"))],
 )
 async def delete_article(
-    article_id: int, project: Project = Depends(get_project), db: AsyncSession = Depends(get_db)
+    article_id: int,
+    request: Request,
+    project: Project = Depends(get_project),
+    db: AsyncSession = Depends(get_db),
 ) -> None:
     await hc.hold(db, project)
     a = await _article(db, project, article_id)
+    media = await article_files(db, [a])
     await hc.drop_from_bot(db, project, a)
     await db.delete(a)
     await db.commit()
+    await schedule_media_cleanup(getattr(request.app.state, "arq", None), media)
 
 
 # --- many articles at once -----------------------------------------------------------------
@@ -960,6 +966,7 @@ async def bulk_articles(
         )
     ).all()
     author = str(admin.get("sub") or "")
+    media = await article_files(db, list(rows)) if body.action == "delete" else []
     done = 0
     skipped: list[dict[str, Any]] = []
     for a in rows:
@@ -996,6 +1003,7 @@ async def bulk_articles(
             await db.delete(a)
         done += 1
     await db.commit()
+    await schedule_media_cleanup(getattr(request.app.state, "arq", None), media)
     if body.action == "publish":
         await _queue_bot_sync(request)
     return {"done": done, "skipped": skipped}

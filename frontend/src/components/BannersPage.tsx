@@ -20,7 +20,9 @@ import {
 import { EmptyState } from './EmptyState';
 import { BoneRows } from './Skeleton';
 import { downloadFile, jsonBody, problemText, tryApi as api, type ProjectDetail } from '../api';
+import { readWork, useKeepOnLeave, workKey, writeWork } from '../keptWork';
 import { MobileBottomSheet, SheetGroup, SheetRow } from './MobileBottomSheet';
+import { ConfirmDialog } from './ConfirmDialog';
 import { InfoTip, Switch } from './SettingsUi';
 import { ButtonPicture, StripPicture, SwitchesPicture, WherePicture } from './BannerPictures';
 import { PageTour, TourButton, useTour, type TourStep } from './PageTour';
@@ -267,7 +269,7 @@ function BannerPreview({ d, phone, place }: { d: Design; phone: boolean; place: 
   useEffect(() => setSent(false), [d.action, d.thanks_text]);
   const button = (label: string) => (
     <span
-      className="inline-flex items-center justify-center whitespace-nowrap rounded-full px-3.5 py-1.5 font-semibold"
+      className={`inline-flex items-center justify-center max-w-full rounded-full px-3.5 py-1.5 font-semibold ${phone ? 'text-center [overflow-wrap:anywhere]' : 'whitespace-nowrap'}`}
       style={{ background: d.button_color, color: d.button_text_color, fontSize: size - 1, lineHeight: 1.3 }}
     >
       {label || 'Learn more'}
@@ -485,16 +487,30 @@ function Chips<T extends string>({ value, options, onChange }: { value: T; optio
   );
 }
 
+/** Changes that weren't saved when the page was left (the menu, another project, the browser's
+ *  Back): they wait in this tab, for this person, and are there on coming back. */
+interface KeptEdit {
+  draft: Draft;
+  pagesOnly: string;
+  pagesHide: string;
+  before: unknown;
+}
 function BannerEditor({
   initial,
+  storeKey,
   onClose,
   onSaved,
 }: {
   initial: Banner | null;
+  storeKey: string;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
-  const [draft, setDraft] = useState<Draft>(() => ({
+  const [kept] = useState(() => {
+    const found = readWork<KeptEdit>(storeKey);
+    return found && found.draft.id === (initial?.id ?? null) ? found : null;
+  });
+  const [draft, setDraft] = useState<Draft>(() => kept?.draft ?? ({
     id: initial?.id ?? null,
     name: initial?.name ?? '',
     enabled: initial?.enabled ?? false,
@@ -506,8 +522,8 @@ function BannerEditor({
   const [savedMsg, setSavedMsg] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const editorTour = useTour('banner-editor', true);
-  const [pagesOnly, setPagesOnly] = useState((initial?.design.pages_only ?? []).join('\n'));
-  const [pagesHide, setPagesHide] = useState((initial?.design.pages_hide ?? []).join('\n'));
+  const [pagesOnly, setPagesOnly] = useState(() => kept?.pagesOnly ?? (initial?.design.pages_only ?? []).join('\n'));
+  const [pagesHide, setPagesHide] = useState(() => kept?.pagesHide ?? (initial?.design.pages_hide ?? []).join('\n'));
   const d = draft.design;
   const set = (patch: Partial<Design>) => setDraft((cur) => ({ ...cur, design: { ...cur.design, ...patch } }));
 
@@ -526,22 +542,42 @@ function BannerEditor({
   };
   /** As opened, or last saved. Only what was changed here is saved: an old form must not switch a
    *  banner back on that someone else switched off, or show an unchanged one to everyone again. */
-  const before = useRef(now);
+  const before = useRef(kept ? (kept.before as typeof now) : now);
+  const [askLeave, setAskLeave] = useState(false);
+  const unsaved = JSON.stringify(before.current) !== JSON.stringify(now);
+  const leave = () => (unsaved ? setAskLeave(true) : onClose());
+  const dropped = useRef(false); // "Leave" was chosen
+  const whileSaving = useKeepOnLeave<KeptEdit>(storeKey, () =>
+    dropped.current || JSON.stringify(before.current) === JSON.stringify(now)
+      ? null
+      : { draft, pagesOnly, pagesHide, before: before.current },
+  );
+  useEffect(() => {
+    if (!unsaved) return;
+    // Closing or reloading the tab: the browser asks.
+    const ask = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener('beforeunload', ask);
+    return () => window.removeEventListener('beforeunload', ask);
+  }, [unsaved]);
 
   const sending = useRef(false); // fast double clicks arrive before the button turns off
   const save = async () => {
     if (sending.current) return;
     sending.current = true;
     try {
-      await send();
+      await whileSaving(send);
     } finally {
       sending.current = false;
     }
   };
-  const send = async () => {
+  const send = async (): Promise<boolean> => {
     setSaving(true);
     setError(null);
-    const body = draft.id === null ? now : changedOnly(before.current, now);
+    const changed = changedOnly(before.current, now);
+    const body =
+      draft.id === null
+        ? now
+        : { ...changed, ...(changed.design && { design: changedOnly(before.current.design, now.design) }) };
     const res =
       draft.id === null
         ? await api('/api/banners', { method: 'POST', ...jsonBody(body) })
@@ -550,27 +586,40 @@ function BannerEditor({
       setSaving(false);
       const data = await res.json().catch(() => null);
       setError(typeof data?.detail === 'string' ? data.detail : 'Couldn’t save the banner. Try again.');
-      return;
+      return false;
     }
     before.current = now;
     setSavedMsg(true);
     setTimeout(() => setSavedMsg(false), 2500);
     await onSaved(); // a new banner's form closes now: Save can't be pressed again before that
     setSaving(false);
+    return true;
   };
 
   return (
     <div className="space-y-4">
       <PageTour steps={EDITOR_TOUR} open={editorTour.open} onClose={editorTour.close} />
+      <ConfirmDialog
+        open={askLeave}
+        title="Leave without saving?"
+        message="The changes you made to this banner will be lost."
+        confirmLabel="Leave"
+        onConfirm={() => {
+          dropped.current = true;
+          onClose();
+        }}
+        onCancel={() => setAskLeave(false)}
+      />
       <div className="max-md:sticky max-md:-top-4 max-md:z-20 max-md:-mx-1 max-md:px-1 max-md:py-2 bg-[#141416] md:bg-transparent flex flex-wrap items-center justify-between gap-3">
         <span className="flex items-center gap-2">
-          <button type="button" onClick={onClose} className="inline-flex items-center gap-1.5 text-sm text-zinc-400 hover:text-white">
+          <button type="button" onClick={leave} className="inline-flex items-center gap-1.5 text-sm text-zinc-400 hover:text-white">
             <ArrowLeft className="w-4 h-4" /> All banners
           </button>
           <TourButton compact={editorTour.seen} onClick={editorTour.start} />
         </span>
         <div className="flex items-center gap-3" data-tour="b-save">
-          {savedMsg && <span className="text-xs text-emerald-400">Saved</span>}
+          {savedMsg && !unsaved && <span className="text-xs text-emerald-400">Saved</span>}
+          {unsaved && (draft.id !== null || kept) && !saving && <span className="text-xs text-amber-300">Not saved</span>}
           <Switch checked={draft.enabled} onChange={(v) => setDraft({ ...draft, enabled: v })} label={draft.enabled ? 'On' : 'Off'} />
           <button
             type="button"
@@ -599,6 +648,11 @@ function BannerEditor({
           )}
         </div>
       </div>
+      {kept && unsaved && (
+        <p role="status" className="text-xs text-amber-300">
+          Your unsaved changes are still here. Press Save to keep them.
+        </p>
+      )}
       {error && (
         <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 p-2.5 rounded-lg flex justify-between gap-3">
           <span>{error}</span>
@@ -729,7 +783,7 @@ function BannerEditor({
 
           <Section title="Who sees it and where" tour="b-audience" info="Page rules work like the chat button's: /pricing means that page and everything under it, / means the home page only, and * matches anything (like /blog/*).">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <Field label="Only on these pages" hint="One per line. Empty: every page.">
+              <Field label="Only on these pages" hint="One per line. You can paste a page’s full address. Empty: every page.">
                 <textarea value={pagesOnly} onChange={(e) => setPagesOnly(e.target.value)} rows={3} placeholder={'/shop\n/pricing'} className={`${inputCls} resize-y font-mono text-xs`} />
               </Field>
               <Field label="Never on these pages" hint="One per line.">
@@ -740,7 +794,7 @@ function BannerEditor({
               <Field label="Devices">
                 <Chips value={d.devices} options={[['all', 'All'], ['desktop', 'Computers'], ['mobile', 'Phones']]} onChange={(v) => set({ devices: v })} />
               </Field>
-              <Field label="Visitors" hint="New: on their first visit to your website.">
+              <Field label="Visitors" hint="New: on their first visit to your website. A visit ends after 30 minutes away.">
                 <Chips value={d.audience} options={[['everyone', 'Everyone'], ['new', 'New'], ['returning', 'Returning']]} onChange={(v) => set({ audience: v })} />
               </Field>
             </div>
@@ -884,17 +938,27 @@ export function BannersPage({
     run();
   };
 
+  const storeKey = workKey('banner', projectId);
   const load = useCallback(async () => {
     const res = await api('/api/banners');
     if (res.ok) {
       const list: Banner[] = await res.json();
       setBanners(list);
       setEditing((cur) => (cur && cur !== 'new' ? list.find((b) => b.id === cur.id) ?? null : cur));
+      const kept = readWork<KeptEdit>(storeKey);
+      if (kept) {
+        const banner = kept.draft.id === null ? 'new' : list.find((b) => b.id === kept.draft.id);
+        if (banner) setEditing(banner);
+        else {
+          writeWork(storeKey, null);
+          setError('The banner you were changing has been deleted, so your changes are gone.');
+        }
+      }
     } else {
       setBanners((cur) => cur ?? []); // what is on screen stays: they are not gone
       setError(await problemText(res, 'Couldn’t load the banners. Try again.'));
     }
-  }, []);
+  }, [storeKey]);
 
   useEffect(() => {
     setEditing(null);
@@ -941,7 +1005,13 @@ export function BannersPage({
     }
   };
 
+  const copying = useRef(false); // a double click makes one copy
   const duplicate = async (b: Banner) => {
+    if (copying.current) return;
+    copying.current = true;
+    await copy(b).finally(() => (copying.current = false));
+  };
+  const copy = async (b: Banner) => {
     const res = await api('/api/banners', {
       method: 'POST',
       ...jsonBody({ name: `${b.name} (copy)`.slice(0, 60), enabled: false, design: b.design, starts_at_ms: b.starts_at_ms, ends_at_ms: b.ends_at_ms }),
@@ -971,6 +1041,7 @@ export function BannersPage({
         <BannerEditor
           key={editing === 'new' ? 'new' : editing.id}
           initial={editing === 'new' ? null : editing}
+          storeKey={storeKey}
           onClose={() => setEditing(null)}
           onSaved={() => {
             const wasNew = editing === 'new';
@@ -1103,8 +1174,8 @@ export function BannersPage({
                         {b.design.placement === 'top' ? 'Top' : 'Bottom'} · {b.design.style === 'bar' ? 'Bar' : 'Floating'}
                         {b.status === 'scheduled' && b.starts_at_ms ? ` · starts ${fmtDate(b.starts_at_ms)}` : ''}
                         {b.status === 'live' && b.ends_at_ms ? ` · ends ${fmtDate(b.ends_at_ms)}` : ''}
-                        {` · ${b.views} views · ${rate}% clicked`}
-                        {b.design.action === 'email' ? ` · ${b.signups} emails` : ''}
+                        {` · ${b.views} ${b.views === 1 ? 'view' : 'views'} · ${rate}% clicked`}
+                        {b.design.action === 'email' ? ` · ${b.signups} ${b.signups === 1 ? 'email' : 'emails'}` : ''}
                       </div>
                     </div>
                     {confirmDelete === b.id ? (

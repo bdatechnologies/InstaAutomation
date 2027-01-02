@@ -77,6 +77,16 @@ def _page(name: str, ctx: dict[str, Any], status_code: int = 200) -> HTMLRespons
     return response
 
 
+def _missing(request: Request, project: Project | None = None) -> HTMLResponse:
+    """A friendly page for an address that leads nowhere. Not cached: it may exist in a minute."""
+    if project is None:
+        response = _page("help/no_site.html", {"request": request}, status_code=404)
+    else:
+        response = _page("help/missing.html", _ctx(request, project), status_code=404)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 def _article_card(project: Project, a: site.Listed) -> dict[str, Any]:
     return {
         "title": a.published_title,
@@ -87,7 +97,9 @@ def _article_card(project: Project, a: site.Listed) -> dict[str, Any]:
 
 @router.get("/help/{slug}", response_class=HTMLResponse, include_in_schema=False)
 async def help_home(slug: str, request: Request, db: AsyncSession = Depends(get_db)) -> Response:
-    project = await _site(db, slug)
+    project = await site.site_by_slug(db, slug)
+    if project is None:
+        return _missing(request)
     articles = await site.published_articles(db, project)
     cols = []
     counts = Counter(a.collection_id for a in articles)
@@ -113,7 +125,9 @@ async def help_home(slug: str, request: Request, db: AsyncSession = Depends(get_
 async def help_collection(
     slug: str, ref: str, request: Request, db: AsyncSession = Depends(get_db)
 ) -> Response:
-    project = await _site(db, slug)
+    project = await site.site_by_slug(db, slug)
+    if project is None:
+        return _missing(request)
     cid = _ref_id(ref)
     c = None
     if cid:
@@ -123,7 +137,7 @@ async def help_collection(
             )
         )
     if c is None:
-        raise HTTPException(status_code=404, detail="Collection not found")
+        return _missing(request, project)
     if ref != f"{c.id}-{c.slug}":
         return RedirectResponse(_path(_collection_url(project, c)), status_code=301)
     loose, grouped = site.group_by_section(
@@ -150,7 +164,9 @@ async def help_collection(
 async def help_article(
     slug: str, ref: str, request: Request, db: AsyncSession = Depends(get_db)
 ) -> Response:
-    project = await _site(db, slug)
+    project = await site.site_by_slug(db, slug)
+    if project is None:
+        return _missing(request)
     aid = _ref_id(ref)
     a = None
     if aid:
@@ -160,14 +176,15 @@ async def help_article(
             )
         )
     if a is None or not hc.is_published(a) or a.internal:
-        raise HTTPException(status_code=404, detail="Article not found")
-    url = hc.article_url(project, a)
-    if ref != f"{a.id}-{a.slug}":
-        return RedirectResponse(_path(url), status_code=301)  # old or shortened links still work
+        return _missing(request, project)
     if a.signed_in_only:
         # The help site has no sign-in: these are read in the chat on the client's website,
-        # where the site vouches for the customer. Nothing of the article is shown here.
+        # where the site vouches for the customer. Nothing of the article is shown here, and
+        # this comes before the redirect below, whose address has the title in it.
         return _page("help/locked.html", _ctx(request, project), status_code=403)
+    if ref != f"{a.id}-{a.slug}":
+        # Old or shortened links still work.
+        return RedirectResponse(_path(hc.article_url(project, a)), status_code=301)
     return await _render_article(request, db, project, a, preview=False)
 
 
@@ -264,10 +281,13 @@ async def _render_article(
 async def help_search_page(
     slug: str,
     request: Request,
-    q: str = Query(default="", max_length=200),
+    q: str = "",
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    project = await _site(db, slug)
+    project = await site.site_by_slug(db, slug)
+    if project is None:
+        return _missing(request)
+    q = q[:200]
     busy = bool(q) and not await _may_search(request)
     hits = []
     if q and not busy:

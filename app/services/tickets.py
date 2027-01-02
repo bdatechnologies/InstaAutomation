@@ -15,10 +15,10 @@ import json
 import re
 import statistics
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.redis import get_redis, publish_inbox_event
@@ -28,6 +28,7 @@ from app.models.message import Message
 from app.models.project import Project
 from app.models.ticket import Ticket, TicketEvent
 from app.services import custom_fields as cf
+from app.services import zones
 from app.services.conversations import CLOSED, apply_status, lock_lead, publish_status
 from app.services.conversations import OPEN as CONVO_OPEN
 
@@ -112,7 +113,7 @@ def within_working_hours(project: Project, at_ms: int) -> bool:
     s = ticket_settings(project)
     if not s["hours_enabled"]:
         return True
-    local = datetime.fromtimestamp(at_ms / 1000, UTC) + timedelta(minutes=s["tz_offset_minutes"])
+    local = zones.local(s["tz_offset_minutes"], at_ms)
     if local.weekday() not in s["days"]:
         return False
     return bool(s["start"] <= local.strftime("%H:%M") < s["end"])
@@ -123,13 +124,13 @@ def next_open_ms(project: Project, at_ms: int) -> int | None:
     s = ticket_settings(project)
     if within_working_hours(project, at_ms):
         return None
-    offset = timedelta(minutes=s["tz_offset_minutes"])
+    zone = s["tz_offset_minutes"]
     hour, minute = (int(x) for x in s["start"].split(":"))
-    local = datetime.fromtimestamp(at_ms / 1000, UTC) + offset
+    local = zones.local(zone, at_ms)
     for ahead in range(8):  # the same weekday again is a week away
         opens = (local + timedelta(days=ahead)).replace(hour=hour, minute=minute, second=0, microsecond=0)
         if opens > local and opens.weekday() in s["days"]:
-            return int((opens - offset).timestamp() * 1000)
+            return zones.moment_ms(zone, opens)
     return None
 
 
@@ -143,20 +144,18 @@ def working_ms_between(project: Project, start_ms: int, end_ms: int) -> int:
     s = ticket_settings(project)
     if not s["hours_enabled"]:
         return end_ms - start_ms
-    offset = timedelta(minutes=s["tz_offset_minutes"])
+    zone = s["tz_offset_minutes"]
     sh, sm = (int(x) for x in s["start"].split(":"))
     eh, em = (int(x) for x in s["end"].split(":"))
-    day = (datetime.fromtimestamp(start_ms / 1000, UTC) + offset).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-    last = datetime.fromtimestamp(end_ms / 1000, UTC) + offset
+    day = zones.local(zone, start_ms).replace(hour=0, minute=0, second=0, microsecond=0)
+    last = zones.local(zone, end_ms)
     total = 0
     for _ in range(400):  # a chat waiting over a year is not worth counting precisely
         if day > last:
             break
         if day.weekday() in s["days"]:
-            open_ms = int((day.replace(hour=sh, minute=sm) - offset).timestamp() * 1000)
-            close_ms = int((day.replace(hour=eh, minute=em) - offset).timestamp() * 1000)
+            open_ms = zones.moment_ms(zone, day.replace(hour=sh, minute=sm))
+            close_ms = zones.moment_ms(zone, day.replace(hour=eh, minute=em))
             total += max(0, min(close_ms, end_ms) - max(open_ms, start_ms))
         day += timedelta(days=1)
     return total
@@ -404,8 +403,7 @@ def public_view(ticket: Ticket) -> dict[str, Any]:
 
 def local_time(project: Project, at_ms: int) -> str:
     """A time as the customer reads it, in the project's time zone, e.g. "Fri 1:29 PM"."""
-    offset = ticket_settings(project)["tz_offset_minutes"]
-    local = datetime.fromtimestamp(at_ms / 1000, UTC) + timedelta(minutes=offset)
+    local = zones.local(ticket_settings(project)["tz_offset_minutes"], at_ms)
     return local.strftime("%a %I:%M %p").replace(" 0", " ")
 
 
@@ -545,11 +543,41 @@ async def create_ticket(
     db.add(_event(ticket, "created", actor, at_ms, source=source))
     await db.commit()
     await publish(ticket)
-    if ticket.team_id is not None:
-        await notify_ticket_team(
-            db, ticket, ticket.team_id, "New ticket {number} for {team}", skip=_username(actor)
-        )
+    await _notify_new_ticket(db, ticket, _username(actor))
     return ticket
+
+
+async def _notify_new_ticket(db: AsyncSession, ticket: Ticket, skip: str | None) -> None:
+    await _ring(db, ticket, f"New ticket #{display_id(ticket)}", skip)
+    await db.commit()
+
+
+async def _ring(db: AsyncSession, ticket: Ticket, news: str, skip: str | None = None) -> None:
+    """A saved bell for the ticket's team and the person whose chat it is (caller commits). With
+    neither (or when nobody there can open the project any more), for the admins and the
+    project's managers, so a ticket raised while everyone was away is still seen."""
+    from app.services.notifications import add_notifications, project_leads, project_usernames
+
+    here = set(await project_usernames(db, ticket.project_id))
+    team = await db.get(InboxTeam, ticket.team_id) if ticket.team_id is not None else None
+    members = [m for m in (team.members or []) if m in here] if team else []
+    told: list[tuple[list[str], str]] = []
+    if team and members:
+        told.append((members, f"{news} for {team.name}"))
+    if ticket.assignee in here and ticket.assignee not in members:
+        told.append(([ticket.assignee], f"{news} in your chat"))
+    if not told:
+        told.append((await project_leads(db, ticket.project_id), news))
+    for names, title in told:
+        await add_notifications(
+            db,
+            ticket.project_id,
+            [n for n in names if n != skip],
+            "ticket",
+            ticket.subscriber_id,
+            title,
+            ticket.subject,
+        )
 
 
 def _username(actor: str) -> str | None:
@@ -622,7 +650,11 @@ async def set_status(
     else:
         ticket.resolved_at_ms = None
         ticket.closed_at_ms = None
-    db.add(_event(ticket, "status", actor, at_ms, old=previous, new=status))
+    kept: dict[str, Any] = {}
+    # A customer's own reopening went through mark_reopened already.
+    if status in ACTIVE and previous not in ACTIVE and actor != "customer":
+        kept = _promise_again(ticket, at_ms)
+    db.add(_event(ticket, "status", actor, at_ms, old=previous, new=status, **kept))
     closes_chat = status == RESOLVED and lead is not None and lead.conversation_status != CLOSED
     reopens_chat = (
         status in ACTIVE
@@ -690,10 +722,12 @@ async def on_customer_message(
 
     Changes are left in the session for the caller to commit; returns the changed ticket.
     """
+    # The active one first: it isn't always the newest (a teammate can reopen an older ticket),
+    # and reopening another beside it would give the chat two.
     ticket = await db.scalar(
         select(Ticket)
         .where(Ticket.project_id == project_id, Ticket.subscriber_id == subscriber_id)
-        .order_by(Ticket.id.desc())
+        .order_by(case((Ticket.status.in_(ACTIVE), 0), else_=1), Ticket.id.desc())
         .limit(1)
         .with_for_update()
         .execution_options(populate_existing=True)
@@ -703,7 +737,7 @@ async def on_customer_message(
     if ticket.status == PENDING:
         db.add(_event(ticket, "status", "customer", at_ms, old=PENDING, new=OPEN))
     elif ticket.status == RESOLVED:
-        mark_reopened(db, ticket, "customer", at_ms)
+        await mark_reopened(db, ticket, "customer", at_ms)
     else:
         return None
     ticket.status = OPEN
@@ -711,13 +745,23 @@ async def on_customer_message(
     return ticket
 
 
-def mark_reopened(db: AsyncSession, ticket: Ticket, actor: str, at_ms: int) -> None:
-    """A resolved ticket comes back: the 24-hour reply promise starts again."""
-    ticket.reopened_count += 1
-    ticket.resolved_at_ms = None
+def _promise_again(ticket: Ticket, at_ms: int) -> dict[str, Any]:
+    """A finished ticket comes back: the 24-hour reply promise starts again. Returns the reply it
+    had (or None), to keep in its history: the ticket itself only knows the latest promise."""
+    before = ticket.first_response_at_ms
     ticket.first_response_at_ms = None
     ticket.due_at_ms = at_ms + REPLY_WITHIN_HOURS * HOUR_MS
-    db.add(_event(ticket, "reopened", actor, at_ms))
+    return {"first_reply_at_ms": before}
+
+
+async def mark_reopened(db: AsyncSession, ticket: Ticket, actor: str, at_ms: int) -> None:
+    """A resolved ticket comes back: the 24-hour reply promise starts again, and the people it
+    belongs to hear about it (caller commits)."""
+    ticket.reopened_count += 1
+    ticket.resolved_at_ms = None
+    db.add(_event(ticket, "reopened", actor, at_ms, **_promise_again(ticket, at_ms)))
+    with db.no_autoflush:  # the caller is still changing the chat (see add_notifications)
+        await _ring(db, ticket, f"Ticket #{display_id(ticket)} reopened")
 
 
 async def set_rating(

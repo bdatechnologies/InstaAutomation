@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { DarkSelect } from './DarkSelect';
 import { Check, Pencil, Plus, Tag, Trash2, UserCheck, X, Zap } from 'lucide-react';
 import { jsonBody, problemText, tryApi as api } from '../api';
+import { readWork, useKeepOnLeave, workKey } from '../keptWork';
+import { ConfirmDialog } from './ConfirmDialog';
 import { EmptyState } from './EmptyState';
 import { useRevealScroll } from './revealScroll';
 
@@ -24,6 +26,12 @@ interface ReplyFormState {
   assign_to: string; // '__keep__' | '__me__' | '__unassign__' | username
   set_status: string; // '' | MacroStatus
   auto_send: boolean;
+}
+
+/** A saved reply typed but not saved; id null: a new one. */
+interface KeptReply {
+  id: number | null;
+  form: ReplyFormState;
 }
 
 const EMPTY_FORM: ReplyFormState = {
@@ -49,9 +57,18 @@ export function SavedRepliesCard({ projectId }: { projectId: number }) {
   const [replies, setReplies] = useState<SavedReply[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [team, setTeam] = useState<{ username: string; display_name: string }[]>([]);
-  const [adding, setAdding] = useState(false);
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [form, setForm] = useState<ReplyFormState>(EMPTY_FORM);
+  const storeKey = workKey('saved-reply', projectId);
+  const [kept] = useState(() => readWork<KeptReply>(storeKey));
+  const [stillHere, setStillHere] = useState(kept !== null);
+  const [adding, setAdding] = useState(kept !== null && kept.id === null);
+  const [editingId, setEditingId] = useState<number | null>(kept?.id ?? null);
+  const [form, setForm] = useState<ReplyFormState>(kept?.form ?? EMPTY_FORM);
+  const opened = useRef(JSON.stringify(EMPTY_FORM)); // the form as it was opened
+  const whileSaving = useKeepOnLeave<KeptReply>(storeKey, () =>
+    (adding || editingId !== null) && (form.title.trim() || form.text.trim()) && JSON.stringify(form) !== opened.current
+      ? { id: editingId, form }
+      : null,
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
@@ -63,8 +80,14 @@ export function SavedRepliesCard({ projectId }: { projectId: number }) {
   const load = async () => {
     const res = await api(`/api/saved-replies?project_id=${projectId}`);
     if (!res.ok) return setError(await problemText(res));
-    setReplies(await res.json());
+    const list: SavedReply[] = await res.json();
+    setReplies(list);
     setLoaded(true);
+    // The one being changed was deleted meanwhile: its text becomes a new reply.
+    if (kept?.id && !list.some((r) => r.id === kept.id)) {
+      setEditingId(null);
+      setAdding(true);
+    }
   };
 
   useEffect(() => {
@@ -80,29 +103,41 @@ export function SavedRepliesCard({ projectId }: { projectId: number }) {
     if (adding || editingId !== null) titleRef.current?.focus({ preventScroll: true });
   }, [adding, editingId]);
 
+  const [askDiscard, setAskDiscard] = useState<SavedReply | null>(null);
+  /** Opens a reply, asking first if another one is half written. */
+  const edit = (r: SavedReply) => {
+    if ((adding || editingId !== null) && JSON.stringify(form) !== opened.current) setAskDiscard(r);
+    else startEdit(r);
+  };
+
   const startAdd = () => {
     setForm(EMPTY_FORM);
+    opened.current = JSON.stringify(EMPTY_FORM);
+    setStillHere(false);
     setEditingId(null);
     setAdding(true);
   };
 
   const startEdit = (r: SavedReply) => {
-    setForm({
+    const now: ReplyFormState = {
       title: r.title,
       text: r.text,
       tagsText: (r.add_tags || []).join(', '),
       assign_to: r.assign_to === null ? '__keep__' : r.assign_to === '' ? '__unassign__' : r.assign_to,
       set_status: r.set_status || '',
       auto_send: Boolean(r.auto_send),
-    });
+    };
+    setForm(now);
+    opened.current = JSON.stringify(now);
+    setStillHere(false);
     setEditingId(r.id);
     setAdding(false);
   };
 
-  const cancel = () => { setAdding(false); setEditingId(null); setError(null); };
+  const cancel = () => { setAdding(false); setEditingId(null); setError(null); setStillHere(false); };
 
-  const save = async () => {
-    if (!form.title.trim() || !form.text.trim()) return;
+  const save = async (): Promise<boolean> => {
+    if (!form.title.trim() || !form.text.trim()) return false;
     setBusy(true);
     setError(null);
     const parsedTags = form.tagsText
@@ -122,12 +157,14 @@ export function SavedRepliesCard({ projectId }: { projectId: number }) {
       set_status: (form.set_status || null) as MacroStatus | null,
       auto_send: form.auto_send,
     };
+    let ok = false;
     if (editingId !== null) {
       const res = await api(`/api/saved-replies/${editingId}?project_id=${projectId}`, {
         method: 'PATCH',
         ...jsonBody(payload),
       });
       if (res.ok) {
+        ok = true;
         const updated: SavedReply = await res.json();
         setReplies((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
         setEditingId(null);
@@ -138,12 +175,15 @@ export function SavedRepliesCard({ projectId }: { projectId: number }) {
         ...jsonBody(payload),
       });
       if (res.ok) {
+        ok = true;
         const created: SavedReply = await res.json();
         setReplies((prev) => [...prev, created].sort((a, b) => a.title.localeCompare(b.title)));
         setAdding(false);
       } else setError(await problemText(res));
     }
+    if (ok) setStillHere(false);
     setBusy(false);
+    return ok;
   };
 
   const remove = async (id: number) => {
@@ -161,6 +201,22 @@ export function SavedRepliesCard({ projectId }: { projectId: number }) {
           {error}
         </p>
       )}
+      {stillHere && (adding || editingId !== null) && (
+        <p role="status" className="text-xs text-amber-300">
+          Your unsaved reply is still here. Save it to keep it.
+        </p>
+      )}
+      <ConfirmDialog
+        open={askDiscard !== null}
+        title="Leave this reply?"
+        message="The reply you're writing isn't saved. Its text will be lost."
+        confirmLabel="Leave it"
+        onConfirm={() => {
+          if (askDiscard) startEdit(askDiscard);
+          setAskDiscard(null);
+        }}
+        onCancel={() => setAskDiscard(null)}
+      />
       {/* Reply list */}
       {loaded && replies.length === 0 && (
         <div
@@ -196,7 +252,7 @@ export function SavedRepliesCard({ projectId }: { projectId: number }) {
             form={form}
             team={team}
             onChange={setForm}
-            onSave={save}
+            onSave={() => void whileSaving(save)}
             onCancel={cancel}
             busy={busy}
             titleRef={titleRef}
@@ -214,7 +270,7 @@ export function SavedRepliesCard({ projectId }: { projectId: number }) {
               form={form}
               team={team}
               onChange={setForm}
-              onSave={save}
+              onSave={() => void whileSaving(save)}
               onCancel={cancel}
               busy={busy}
               titleRef={titleRef}
@@ -266,7 +322,7 @@ export function SavedRepliesCard({ projectId }: { projectId: number }) {
               <div className="flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
                 <button
                   type="button"
-                  onClick={() => startEdit(r)}
+                  onClick={() => edit(r)}
                   className="w-7 h-7 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.08]"
                   title="Edit"
                 >

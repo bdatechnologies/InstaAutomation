@@ -3,11 +3,12 @@ import { EmptyState } from './EmptyState';
 import { SlidingPill } from './SlidingPill';
 import { smallBtn, useHandOver, workText } from './HandOver';
 import { PageShapes } from './Skeleton';
+import { RolePreview, RolesDialog } from './RolePreview';
 import { KeyRound, Mail, Pencil, Plus, ShieldOff, Trash2, Upload, UsersRound, X } from 'lucide-react';
 import { jsonBody, problemText, tryApi as api, type ProjectSummary } from '../api';
 import { useLiveReload } from '../live';
 import { ActivityCard } from './ActivityCard';
-import { useRevealScroll } from './revealScroll';
+import { useSlideOpen } from './useSlideOpen';
 import {
   TEAM_GRID,
   TeamCount,
@@ -44,13 +45,9 @@ const NOT_LOADED = 'Could not load teammates. Check your connection and try agai
 const TEAM_CHANGED = /^(team|projects|reconnected)$/;
 
 /** The two roles. "Only their teams' chats" is a limit on an agent, not a role of its own. */
-const LEVELS: { value: 'all' | 'manager'; label: string; about: string }[] = [
-  { value: 'all', label: 'Agent', about: 'Answers chats and tickets.' },
-  {
-    value: 'manager',
-    label: 'Manager',
-    about: 'Runs the whole project: chatbot, automations, contacts, reports and settings. No other project, and can’t add people.',
-  },
+const LEVELS: { value: 'all' | 'manager'; label: string }[] = [
+  { value: 'all', label: 'Agent' },
+  { value: 'manager', label: 'Manager' },
 ];
 
 const card = 'bg-white/[0.04] border border-white/[0.03] rounded-[22px] p-5 space-y-4';
@@ -85,10 +82,7 @@ export function TeamPage({
   const lastEditingRef = useRef<number | 'new' | null>(null);
   if (editing !== null) lastEditingRef.current = editing;
   const shownEditing = editing ?? lastEditingRef.current;
-  const formWrapRef = useRef<HTMLDivElement | null>(null);
-  // The form sits at the top of the page: glide up (or down) so it's in view, even when
-  // the pencil was clicked far down the list.
-  useRevealScroll(editing !== null, editing, formWrapRef, formWrapRef, formWrapRef);
+  const form = useSlideOpen(editing !== null, editing);
 
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -102,6 +96,10 @@ export function TeamPage({
   const [isAdmin, setIsAdmin] = useState(false);
   const [selectedProjects, setSelectedProjects] = useState<number[]>([]);
   const [projectScopes, setProjectScopes] = useState<Record<number, ChatScope>>({});
+  /** The project whose role was touched last: the preview shows that one. */
+  const [previewId, setPreviewId] = useState<number | null>(null);
+  const [rolesOpen, setRolesOpen] = useState(false);
+  const closeRoles = useCallback(() => setRolesOpen(false), []);
   const [saving, setSaving] = useState(false);
   const sending = useRef(false); // fast double clicks arrive before the button turns off
   /** The person as the form was opened: only what was changed here is saved. */
@@ -166,6 +164,7 @@ export function TeamPage({
     Object.fromEntries(selectedProjects.map((pid) => [String(pid), projectScopes[pid] ?? 'all']));
 
   const toggleProject = (pid: number) => {
+    setPreviewId(pid);
     setSelectedProjects((prev) =>
       prev.includes(pid) ? prev.filter((id) => id !== pid) : [...prev, pid],
     );
@@ -504,8 +503,23 @@ export function TeamPage({
     );
   };
 
+  const previewed = projects.filter((p) => selectedProjects.includes(p.id));
+  const inProject = previewed.find((p) => p.id === previewId) ?? previewed[0];
+  const scopeThere = (inProject && projectScopes[inProject.id]) || 'all';
+  const preview = isAdmin ? (
+    <RolePreview role="admin" teamsOnly={false} chatEditor={false} />
+  ) : inProject ? (
+    <RolePreview
+      role={scopeThere === 'manager' ? 'manager' : 'agent'}
+      teamsOnly={scopeThere === 'teams'}
+      chatEditor={Boolean(inProject.team_chat_editor)}
+      where={inProject.name}
+    />
+  ) : null;
+
   return (
     <div className="space-y-4">
+      <RolesDialog open={rolesOpen} onClose={closeRoles} />
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-x-3 flex-wrap min-w-0">
           <h2 className="page-title text-white">Team</h2>
@@ -513,14 +527,23 @@ export function TeamPage({
             <TeamCount total={members.filter((m) => m.is_active).length + (mainAdmin ? 1 : 0)} people={people} />
           )}
         </div>
-        {editing === null && (
-          <button onClick={openNew} className={primaryBtn}>
-            <Plus className="w-4 h-4" />
-            <span>
-              Add<span className="max-sm:sr-only"> teammate</span>
-            </span>
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setRolesOpen(true)}
+            className="apple-press inline-flex items-center min-h-[44px] md:min-h-0 rounded-full bg-white/[0.08] hover:bg-white/[0.14] px-4 py-2 text-sm font-medium text-zinc-100 transition-colors"
+          >
+            Roles
           </button>
-        )}
+          {editing === null && (
+            <button onClick={openNew} className={primaryBtn}>
+              <Plus className="w-4 h-4" />
+              <span>
+                Add<span className="max-sm:sr-only"> teammate</span>
+              </span>
+            </button>
+          )}
+        </div>
       </div>
 
       {error && (
@@ -541,18 +564,16 @@ export function TeamPage({
         </div>
       )}
 
-      <div
-        ref={formWrapRef}
-        aria-hidden={editing === null}
-        style={{ transitionTimingFunction: 'var(--fold)' }}
-        className={`-mt-4 grid transition-[grid-template-rows,opacity,padding-top] duration-300 motion-reduce:transition-none ${
-          editing !== null ? 'grid-rows-[1fr] opacity-100 pt-4' : 'grid-rows-[0fr] opacity-0 pt-0 pointer-events-none'
-        }`}
-      >
-        <div className="overflow-hidden min-h-0">
+      <div ref={form.outer} aria-hidden={editing === null} className={`overflow-hidden ${form.visible ? '' : 'hidden'}`}>
+        <div ref={form.inner}>
           {shownEditing !== null &&
             ((editing: number | 'new') => (
-            <form onSubmit={save} className={card}>
+            // On a wide screen the preview stands next to the fields, so the form stays short.
+            <form
+              onSubmit={save}
+              className={`${card} ${editingMe ? '' : 'xl:grid xl:grid-cols-[minmax(0,1fr)_32rem] xl:grid-rows-[auto_1fr] xl:gap-x-8'}`}
+            >
+              <div className="space-y-4">
               <div className="text-sm font-medium text-white">
                 {editing === 'new' ? 'New teammate' : `Edit @${username}`}
               </div>
@@ -696,7 +717,10 @@ export function TeamPage({
                       .map((p) => {
                         const scope = projectScopes[p.id] ?? 'all';
                         const role = scope === 'manager' ? 'manager' : 'all';
-                        const choose = (next: ChatScope) => setProjectScopes((prev) => ({ ...prev, [p.id]: next }));
+                        const choose = (next: ChatScope) => {
+                          setProjectScopes((prev) => ({ ...prev, [p.id]: next }));
+                          setPreviewId(p.id);
+                        };
                         return (
                           <div key={p.id} className="flex flex-wrap items-center gap-2">
                             <span className="w-32 truncate text-xs text-zinc-300">{p.name}</span>
@@ -739,13 +763,6 @@ export function TeamPage({
                           </div>
                         );
                       })}
-                    <ul className="text-xs text-zinc-500 leading-relaxed space-y-0.5">
-                      {LEVELS.map((l) => (
-                        <li key={l.value}>
-                          <span className="text-zinc-300">{l.label}:</span> {l.about}
-                        </li>
-                      ))}
-                    </ul>
                   </div>
                 )}
               </div>
@@ -763,6 +780,14 @@ export function TeamPage({
                   </span>
                 </span>
               </label>}
+              </div>
+              {preview && !editingMe && (
+                <div className="max-w-[34rem] xl:col-start-2 xl:row-start-1 xl:row-span-2">
+                  <div className="mb-2 text-xs text-zinc-400">What they’ll see</div>
+                  {preview}
+                </div>
+              )}
+              <div className="space-y-4">
               {editing !== 'new' && !editingMe && (
                 <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
                   <input
@@ -784,11 +809,13 @@ export function TeamPage({
                   Cancel
                 </button>
               </div>
+              </div>
             </form>
             ))(shownEditing)}
         </div>
       </div>
 
+      <div ref={form.below} className="space-y-4">
       {gone.map((username) => (
         <div
           key={username}
@@ -812,7 +839,7 @@ export function TeamPage({
             <TeammateCard
               name={mainAdmin.display_name}
               avatarUrl={mainAdmin.avatar_url}
-              role="admin"
+              role="owner"
               you={mainAdmin.username === currentUsername}
               status={statusOf(mainAdmin)}
               counts={{ chats: mainAdmin.open_chats, tickets: mainAdmin.open_tickets }}
@@ -845,6 +872,7 @@ export function TeamPage({
       {showActivity && loaded && !error && (
         <ActivityCard names={Object.fromEntries(members.map((m) => [m.username, m.display_name]))} />
       )}
+      </div>
     </div>
   );
 }

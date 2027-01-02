@@ -39,6 +39,7 @@ from app.api.routes import (
     inbox_views,
     knowledge,
     legal,
+    limits,
     links,
     live,
     media,
@@ -268,6 +269,7 @@ def create_app() -> FastAPI:
     app.include_router(whatsapp.router)
     # app.include_router(telegram.router)  # Telegram switched off for now
     app.include_router(legal.router)
+    app.include_router(limits.router)
 
     # Serve compiled React SPA in production
     if STATIC_DIR.exists():

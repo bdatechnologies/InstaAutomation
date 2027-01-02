@@ -40,6 +40,7 @@ from app.workers.tasks import (
     test_flow_answer,
     unlink_phones_job,
     wake_snoozed_conversations,
+    watch_storage_job,
     widget_bot_reply,
 )
 
@@ -94,6 +95,7 @@ class WorkerSettings:
         cron(refresh_gravatar_photos, minute=set(range(60)), timeout=240),
         cron(look_after_knowledge, minute=set(range(60)), timeout=1800),
         cron(learn_help_articles_job, minute=set(range(60)), timeout=1800),
+        cron(watch_storage_job, minute=7),
         cron(close_resolved_tickets, minute={0, 15, 30, 45}),
         cron(analyze_tickets, minute=set(range(60)), timeout=300),
     ]

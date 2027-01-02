@@ -9,7 +9,7 @@ from app.services.media.attachments import AttachmentError, store_attachment
 
 router = APIRouter(prefix="/api/media", tags=["media"])
 
-MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # videos; documents less, see attachments.py
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB, the same as in frontend/src/smallPhoto.ts
 
 
@@ -19,12 +19,7 @@ async def upload_media(
     _user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Upload an image, video, audio or document to Cloudinary (free tier)."""
-    content = await file.read()
-    if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="File exceeds 15MB limit",
-        )
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
     if (file.content_type or "").startswith("image/") and len(content) > MAX_IMAGE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,

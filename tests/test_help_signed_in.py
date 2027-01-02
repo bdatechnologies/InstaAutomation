@@ -11,6 +11,7 @@ from app.core.config import get_settings
 from app.core.security import WidgetVisitor, create_widget_token
 from app.models.project import Project
 from app.services import help_center as hc
+from app.services import help_search
 from app.services.bot import embedder as embedder_mod
 from app.services.bot.embedder import DIM
 from app.services.bot.knowledge import embed_query, get_index, search
@@ -110,6 +111,8 @@ async def test_signed_in_articles(api_client: AsyncClient, db_session: AsyncSess
     member = {**hdr, "X-Widget-Token": token(True)}
     tab = (await api_client.get("/api/widget/memkey/help", headers=member)).json()
     assert sorted(a["title"] for a in tab["other"]) == ["Delivery times", "Member discounts"]
+    # On a busy computer the search is still resting from the one above, and finds this one later.
+    help_search._indexes[shop.id].rest_until = 0.0
     hits = (await api_client.get("/api/widget/memkey/help/search?q=members", headers=member))
     assert [h["title"] for h in hits.json()] == ["Member discounts"]
     art = (await api_client.get(path, headers=member)).json()

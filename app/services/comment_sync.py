@@ -14,10 +14,10 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_settings
 from app.models.flow import Flow
 from app.models.project import Project
 from app.models.setting import ErrorLog
+from app.services import bot_limits
 from app.services.alerts import send_alert
 from app.services.comments import handle_comment
 from app.services.flow.engine import ScheduleDelayFn
@@ -73,7 +73,6 @@ async def sync_missed_comments(
         return 0
 
     own_handle = (project.ig_handle or "").lower()
-    settings = get_settings()
     read_from = since - OVERLAP_MS
     newest = since
     handled = 0
@@ -115,7 +114,7 @@ async def sync_missed_comments(
                         ),
                         project=project,
                         flows=flows,
-                        hourly_dm_limit=settings.HOURLY_DM_LIMIT,
+                        hourly_dm_limit=bot_limits.limit(project, "instagram_hour"),
                         now_ms=now_ms,
                         schedule_delay=schedule_delay,
                     )

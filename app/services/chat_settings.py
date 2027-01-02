@@ -253,6 +253,8 @@ _EDITOR: dict[str, Check] = {
     "side_offset": _number(0, 120),
     "bottom_offset": _number(0, 120),
     "proactive_delay_seconds": _number(0, 120),
+    "photo_limit": _number(1, 20),
+    "photo_day_limit": _number(1, 100),
     "starter_prompts": _starters,
     "home_links": _list_of(clean_home_links, MAX_HOME_LINKS),
     "proactive_rules": _list_of(clean_proactive_rules, MAX_PROACTIVE_RULES),

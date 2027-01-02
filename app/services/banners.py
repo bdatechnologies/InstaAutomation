@@ -64,7 +64,7 @@ class BannerError(ValueError):
 
 
 def _text(raw: Any, limit: int, default: str = "") -> str:
-    text = re.sub(r"\s+", " ", str(raw if raw is not None else default)).strip()[:limit]
+    text = re.sub(r"[\s\x00]+", " ", str(raw if raw is not None else default)).strip()[:limit]
     return text or default
 
 
@@ -73,6 +73,19 @@ def _int(raw: Any, default: int, lo: int, hi: int) -> int:
         return max(lo, min(hi, int(raw)))
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _link(raw: Any) -> str:
+    """A web address, a page of the site itself ("/sale", "#prices"), or nothing. People type
+    "example.com/sale", and phones write "Https://"; javascript:, mailto: and the like are out."""
+    link = str(raw or "").replace("\x00", "").strip()[:500]
+    if link.startswith(("/", "#")):
+        return link
+    web = re.match(r"^(https?)://(?=[^\s/?#])", link, re.I)
+    if web:
+        return web.group(1).lower() + link[len(web.group(1)):]
+    bare = re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?([/?#]\S*)?$", link, re.I)
+    return "https://" + link if bare else ""
 
 
 def clean_design(raw: dict[str, Any], *, strict: bool = True) -> dict[str, Any]:
@@ -94,12 +107,7 @@ def clean_design(raw: dict[str, Any], *, strict: bool = True) -> dict[str, Any]:
     out["button_label"] = _text(d["button_label"], 30, "Learn more")
     out["email_placeholder"] = _text(d["email_placeholder"], 40, "Your email")
     out["thanks_text"] = _text(d["thanks_text"], 120, "Thanks! We'll be in touch.")
-    link = str(d["link_url"] or "").strip()[:500]
-    if link and not link.startswith(("https://", "http://", "/")):
-        # People type "example.com/sale"; anything else (javascript:, mailto:...) is dropped.
-        bare = re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+([/?#]\S*)?$", link, re.I)
-        link = "https://" + link if bare else ""
-    out["link_url"] = link
+    out["link_url"] = _link(d["link_url"])
     out["pages_only"] = clean_path_rules(d["pages_only"])
     out["pages_hide"] = clean_path_rules(d["pages_hide"])
     if strict:
@@ -135,11 +143,13 @@ def status_of(banner: WebsiteBanner, now_ms: int) -> str:
     return "live"
 
 
-def for_widget(banner: WebsiteBanner) -> dict[str, Any]:
+def for_widget(banner: WebsiteBanner, now_ms: int) -> dict[str, Any]:
     """What the website receives: the design plus an id and a version, so a visitor who closed
     a banner sees it again once the team changes it."""
     return {
         "id": banner.id,
         "version": banner.updated_at_ms,
+        # How long it still runs, not when it ends: a visitor's own clock can be wrong.
+        "ends_in_ms": max(0, banner.ends_at_ms - now_ms) if banner.ends_at_ms else None,
         **clean_design(banner.design or {}, strict=False),
     }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Loader2, Pencil, Plus, Trash2, UserPlus, UsersRound, X } from 'lucide-react';
 import { jsonBody, tryApi as api } from '../api';
+import { changedOnly } from '../changedOnly';
 import { useRevealScroll } from './revealScroll';
 import { DarkSelect } from './DarkSelect';
 import { TeamIcon, TeamLookPicker } from './teamIcons';
@@ -43,6 +44,8 @@ interface Person {
 }
 
 interface Draft {
+  /** The team as it was opened: only what is changed here is saved. */
+  was: InboxTeam | null;
   id: number | null;
   name: string;
   members: string[];
@@ -106,7 +109,7 @@ export function InboxTeamsCard() {
     const team = teams.find((t) => String(t.id) === wanted);
     if (!team) return;
     // Opening the editor glides it into view (useRevealScroll below).
-    setDraft({ id: team.id, name: team.name, members: [...team.members], grant: [], icon: team.icon, color: team.color });
+    setDraft({ was: team, id: team.id, name: team.name, members: [...team.members], grant: [], icon: team.icon, color: team.color });
   }, [teams]);
 
   useRevealScroll(draft !== null, draft?.id ?? null, rootRef, formWrapRef);
@@ -137,7 +140,7 @@ export function InboxTeamsCard() {
     setError(null);
     const res = await api(`/api/inbox/teams/${teamId}`, {
       method: 'PATCH',
-      ...jsonBody({ members: [...team.members, u] }),
+      ...jsonBody({ members: [...team.members, u], members_seen: team.members }),
     });
     setSaving(false);
     if (!res.ok) {
@@ -162,7 +165,19 @@ export function InboxTeamsCard() {
     const res =
       draft.id === null
         ? await api('/api/inbox/teams', { method: 'POST', ...jsonBody(body) })
-        : await api(`/api/inbox/teams/${draft.id}`, { method: 'PATCH', ...jsonBody(body) });
+        : await api(`/api/inbox/teams/${draft.id}`, {
+            method: 'PATCH',
+            ...jsonBody(
+              draft.was
+                ? {
+                    ...changedOnly<object>(draft.was, { name: body.name, icon: body.icon, color: body.color }),
+                    members: body.members,
+                    members_seen: draft.was.members,
+                    grant_access: body.grant_access,
+                  }
+                : body,
+            ),
+          });
     setSaving(false);
     if (!res.ok) {
       const data = await res.json().catch(() => null);
@@ -313,7 +328,7 @@ export function InboxTeamsCard() {
                   <button
                     type="button"
                     aria-label={`Edit ${t.name}`}
-                    onClick={() => setDraft({ id: t.id, name: t.name, members: [...t.members], grant: [], icon: t.icon, color: t.color })}
+                    onClick={() => setDraft({ was: t, id: t.id, name: t.name, members: [...t.members], grant: [], icon: t.icon, color: t.color })}
                     className="p-1.5 rounded-full text-zinc-400 hover:text-white hover:bg-white/[0.07]"
                   >
                     <Pencil className="w-3.5 h-3.5" />
@@ -499,7 +514,7 @@ export function InboxTeamsCard() {
         teams.length < 20 && (
           <button
             type="button"
-            onClick={() => setDraft({ id: null, name: '', members: [], grant: [], icon: null, color: null })}
+            onClick={() => setDraft({ was: null, id: null, name: '', members: [], grant: [], icon: null, color: null })}
             className="inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 text-sm text-zinc-200 px-4 py-2 rounded-full border border-white/[0.1] hover:bg-white/[0.06]"
           >
             <Plus className="w-4 h-4" /> New team

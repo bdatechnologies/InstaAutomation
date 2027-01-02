@@ -27,6 +27,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { jsonBody, tryApi as api } from '../api';
+import { readWork, useKeepOnLeave, workKey, writeWork } from '../keptWork';
 import { imageTooBig, smallPhoto } from '../smallPhoto';
 import { ConfirmDialog } from './ConfirmDialog';
 import { EmptyState } from './EmptyState';
@@ -477,19 +478,38 @@ function LookCard({ look, emojis, onChange }: { look: Look; emojis: string[]; on
 /* ---------------------------------------------------------------------------------------------
    Editor */
 
-function UpdateEditor({ initial, look, onClose, onSaved }: { initial: Post | null; look: Look; onClose: () => void; onSaved: () => void }) {
+/** Changes that weren't saved when the page was left: they are there on coming back. */
+interface KeptUpdate {
+  id: number | null;
+  title: string;
+  summary: string;
+  image: string;
+  tag: string;
+  tagColor: string;
+  buttonLabel: string;
+  buttonUrl: string;
+  date: string;
+  html: string;
+  before: unknown;
+}
+
+function UpdateEditor({ initial, look, storeKey, onClose, onSaved }: { initial: Post | null; look: Look; storeKey: string; onClose: () => void; onSaved: () => void }) {
+  const [kept] = useState(() => {
+    const found = readWork<KeptUpdate>(storeKey);
+    return found && found.id === (initial?.id ?? null) ? found : null;
+  });
   const [id, setId] = useState<number | null>(initial?.id ?? null);
   const [published, setPublished] = useState(initial?.published ?? false);
-  const [title, setTitle] = useState(initial?.title ?? '');
-  const [summary, setSummary] = useState(initial?.summary ?? '');
-  const [image, setImage] = useState(initial?.image_url ?? '');
-  const [tag, setTag] = useState(initial?.tag ?? '');
-  const [tagColor, setTagColor] = useState(initial?.tag_color || '#2563eb');
-  const [buttonLabel, setButtonLabel] = useState(initial?.button_label ?? '');
-  const [buttonUrl, setButtonUrl] = useState(initial?.button_url ?? '');
-  const [date, setDate] = useState(toLocalInput(initial?.published_at_ms ?? null));
+  const [title, setTitle] = useState(kept?.title ?? initial?.title ?? '');
+  const [summary, setSummary] = useState(kept?.summary ?? initial?.summary ?? '');
+  const [image, setImage] = useState(kept?.image ?? initial?.image_url ?? '');
+  const [tag, setTag] = useState(kept?.tag ?? initial?.tag ?? '');
+  const [tagColor, setTagColor] = useState(kept?.tagColor || initial?.tag_color || '#2563eb');
+  const [buttonLabel, setButtonLabel] = useState(kept?.buttonLabel ?? initial?.button_label ?? '');
+  const [buttonUrl, setButtonUrl] = useState(kept?.buttonUrl ?? initial?.button_url ?? '');
+  const [date, setDate] = useState(kept?.date ?? toLocalInput(initial?.published_at_ms ?? null));
   const [text, setText] = useState('');
-  const [dirty, setDirty] = useState(false);
+  const [dirty, setDirty] = useState(kept !== null);
   const [busy, setBusy] = useState<'draft' | 'publish' | null>(null);
   const [uploading, setUploading] = useState<'cover' | 'text' | null>(null);
   const [notice, setNotice] = useState('');
@@ -516,7 +536,7 @@ function UpdateEditor({ initial, look, onClose, onSaved }: { initial: Post | nul
       Callout,
       VideoEmbed,
     ],
-    content: initial?.body_html ?? '',
+    content: kept?.html ?? initial?.body_html ?? '',
     editorProps: { attributes: { class: 'help-prose focus:outline-none min-h-[220px] pb-6', 'aria-label': 'Text' } },
     onCreate: ({ editor: e }) => setText(plainText(e)),
     onUpdate: ({ editor: e }) => {
@@ -565,30 +585,42 @@ function UpdateEditor({ initial, look, onClose, onSaved }: { initial: Post | nul
     button_url: buttonUrl,
     published_at_ms: at,
   });
+  const fieldsNow = useRef(fields);
+  fieldsNow.current = fields;
   /** As opened, or last saved. Only what was changed here is saved, so two people working on one
    *  update don't undo each other's part. */
-  const before = useRef<ReturnType<typeof fields> | null>(null);
+  const before = useRef<ReturnType<typeof fields> | null>((kept?.before as ReturnType<typeof fields> | undefined) ?? null);
   if (before.current === null && editor) before.current = fields(editor.getHTML());
+  const dropped = useRef(false); // "Leave" was chosen
+  const whileSaving = useKeepOnLeave<KeptUpdate>(storeKey, () =>
+    dropped.current || !dirty || !editor
+      ? null
+      : { id, title, summary, image, tag, tagColor, buttonLabel, buttonUrl, date, html: editor.getHTML(), before: before.current },
+  );
 
   const sending = useRef(false); // fast double clicks arrive before the button turns off
   const save = async (publish: boolean) => {
     if (sending.current) return;
     sending.current = true;
     try {
-      await send(publish);
+      await whileSaving(() => send(publish));
     } finally {
       sending.current = false;
     }
   };
-  const send = async (publish: boolean) => {
+  const send = async (publish: boolean): Promise<boolean> => {
     if (!title.trim()) {
       setError('Give the update a title first.');
-      return;
+      return false;
     }
     setBusy(publish ? 'publish' : 'draft');
     setError(null);
     const now = fields(editor?.getHTML() ?? '');
-    const body = { ...(id === null ? now : changedOnly(before.current ?? now, now)), published: publish };
+    const body = {
+      ...(id === null ? now : changedOnly(before.current ?? now, now)),
+      // Only when it is changed here: Save must not show an update again that a teammate just hid.
+      ...((id === null || publish !== published) && { published: publish }),
+    };
     const res = await api(id === null ? '/api/updates' : `/api/updates/${id}`, {
       method: id === null ? 'POST' : 'PATCH',
       ...jsonBody(body),
@@ -596,19 +628,23 @@ function UpdateEditor({ initial, look, onClose, onSaved }: { initial: Post | nul
     setBusy(null);
     if (!res.ok) {
       setError(await errorText(res));
-      return;
+      return false;
     }
     const saved: Post = await res.json();
     const day = toLocalInput(saved.published_at_ms);
     before.current = { ...now, button_url: saved.button_url, published_at_ms: day ? new Date(day).getTime() : null };
     setId(saved.id);
     setPublished(saved.published);
-    setDate(toLocalInput(saved.published_at_ms));
-    setButtonUrl(saved.button_url);
-    setDirty(false);
+    // Words typed while it was being saved stay, and are still to save.
+    const typed = fieldsNow.current(editor && !editor.isDestroyed ? editor.getHTML() : now.body_html);
+    if (typed.published_at_ms === now.published_at_ms) setDate(day);
+    if (typed.button_url === now.button_url) setButtonUrl(saved.button_url);
+    const more = JSON.stringify(typed) !== JSON.stringify(now);
+    setDirty(more);
     setNotice(saved.status === 'live' ? 'Published' : saved.status === 'scheduled' ? 'Scheduled' : 'Draft saved');
     setTimeout(() => setNotice(''), 2500);
     onSaved();
+    return id === null || !more;
   };
 
   const typed = text.replace(/\s+/g, ' ').trim();
@@ -651,6 +687,11 @@ function UpdateEditor({ initial, look, onClose, onSaved }: { initial: Post | nul
           </button>
         </div>
       </div>
+      {kept && dirty && (
+        <p role="status" className="text-xs text-amber-300">
+          Your unsaved changes are still here. Save to keep them.
+        </p>
+      )}
       {error && <ErrorLine text={error} onClose={() => setError(null)} />}
 
       <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] 2xl:grid-cols-[minmax(0,1fr)_420px] gap-4 items-start">
@@ -827,7 +868,10 @@ function UpdateEditor({ initial, look, onClose, onSaved }: { initial: Post | nul
         title="Leave without saving?"
         message="Your last changes to this update will be lost."
         confirmLabel="Leave"
-        onConfirm={onClose}
+        onConfirm={() => {
+          dropped.current = true;
+          onClose();
+        }}
         onCancel={() => setLeaving(false)}
       />
     </div>
@@ -909,6 +953,7 @@ export function UpdatesPage({
   const [menuFor, setMenuFor] = useState<Post | null>(null);
   const saving = useRef(0);
 
+  const storeKey = workKey('update', projectId);
   const load = useCallback(async () => {
     const res = await api('/api/updates');
     if (!res.ok) {
@@ -920,7 +965,21 @@ export function UpdatesPage({
     setLook(data.settings);
     setEmojis(data.emojis);
     setPosts(data.updates);
-  }, []);
+    const kept = readWork<KeptUpdate>(storeKey);
+    if (!kept) return;
+    if (kept.id === null) {
+      setEditing((cur) => cur ?? 'new');
+      return;
+    }
+    const one = await api(`/api/updates/${kept.id}`);
+    if (one.ok) {
+      const post: Post = await one.json();
+      setEditing((cur) => cur ?? post);
+    } else if (one.status === 404) {
+      writeWork(storeKey, null);
+      setError('The update you were changing has been deleted, so your changes are gone.');
+    } else setError(await errorText(one));
+  }, [storeKey]);
 
   useEffect(() => {
     setEditing(null);
@@ -1004,6 +1063,7 @@ export function UpdatesPage({
           key={editing === 'new' ? 'new' : editing.id}
           initial={editing === 'new' ? null : editing}
           look={look}
+          storeKey={storeKey}
           onClose={() => setEditing(null)}
           onSaved={() => void load()}
         />

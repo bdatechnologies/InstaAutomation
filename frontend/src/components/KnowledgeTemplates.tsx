@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Download, Loader2, Sparkles, X } from 'lucide-react';
 import { tryApi as api, jsonBody, problemText } from '../api';
+import { readWork, useKeepOnLeave, workKey } from '../keptWork';
 import {
   KNOWLEDGE_TEMPLATES,
   buildKnowledgePrompt,
@@ -13,20 +14,33 @@ const card = 'bg-[#1c1c1f] border border-[#262629] rounded-xl p-4 space-y-3';
 const field =
   'w-full bg-[#141416] border border-[#262629] rounded-lg px-3 py-2 text-base md:text-sm text-white placeholder-zinc-600';
 
+export interface KeptAnswers {
+  template: string;
+  answers: Record<number, string>;
+  open: boolean;
+}
+
 export function KnowledgeTemplates({
+  projectId,
   projectName,
   existingQuestions,
   onClose,
   onAdded,
   onOpenBulkPaste,
 }: {
+  projectId: number;
   projectName: string;
   existingQuestions: string[];
   onClose: () => void;
   onAdded: () => Promise<void>;
   onOpenBulkPaste: () => void;
 }) {
-  const [template, setTemplate] = useState<KnowledgeTemplate | null>(null);
+  // Answers typed but not added yet are there on coming back, or on opening the templates again.
+  const [kept] = useState(() => readWork<KeptAnswers>(workKey('template', projectId)));
+  const [stillHere, setStillHere] = useState(kept !== null);
+  const [template, setTemplate] = useState<KnowledgeTemplate | null>(
+    () => KNOWLEDGE_TEMPLATES.find((t) => t.id === kept?.template) ?? null,
+  );
   const [aiMode, setAiMode] = useState(false);
   const [aiChecklist, setAiChecklist] = useState<KnowledgeTemplate | null>(null);
   const [promptCopied, setPromptCopied] = useState(false);
@@ -41,7 +55,13 @@ export function KnowledgeTemplates({
       window.prompt('Copy this prompt:', aiPrompt);
     }
   };
-  const [answers, setAnswers] = useState<Record<number, string>>({});
+  const [answers, setAnswers] = useState<Record<number, string>>(kept?.answers ?? {});
+  const closing = useRef(false); // put away with the X: kept, but it doesn't open by itself
+  const whileSaving = useKeepOnLeave<KeptAnswers>(workKey('template', projectId), () =>
+    template && Object.values(answers).some((a) => a.trim())
+      ? { template: template.id, answers, open: !closing.current }
+      : null,
+  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [added, setAdded] = useState<number | null>(null);
@@ -57,6 +77,7 @@ export function KnowledgeTemplates({
   const pick = (t: KnowledgeTemplate) => {
     setTemplate(t);
     setAnswers({});
+    setStillHere(false);
     setError(null);
     setAdded(null);
   };
@@ -72,8 +93,8 @@ export function KnowledgeTemplates({
     URL.revokeObjectURL(url);
   };
 
-  const addFilled = async () => {
-    if (!template || !filled.length) return;
+  const addFilled = async (): Promise<boolean> => {
+    if (!template || !filled.length) return false;
     setSaving(true);
     setError(null);
     const items = template.questions
@@ -84,11 +105,13 @@ export function KnowledgeTemplates({
     setSaving(false);
     if (!res.ok) {
       setError(await problemText(res));
-      return;
+      return false;
     }
     setAdded((await res.json()).created);
     setAnswers({});
-    await onAdded();
+    setStillHere(false);
+    void onAdded();
+    return true;
   };
 
   return (
@@ -120,11 +143,21 @@ export function KnowledgeTemplates({
                 : `Pick the closest kind of business. You get the questions customers usually ask, ready for ${projectName}’s answers.`}
           </p>
         </div>
-        <button onClick={onClose} aria-label="Close templates" className="p-1.5 rounded-md text-zinc-400 hover:text-white hover:bg-[#262629] shrink-0">
+        <button
+          onClick={() => {
+            closing.current = true;
+            onClose();
+          }}
+          aria-label="Close templates" className="p-1.5 rounded-md text-zinc-400 hover:text-white hover:bg-[#262629] shrink-0">
           <X className="w-4 h-4" />
         </button>
       </div>
 
+      {stillHere && template && (
+        <p role="status" className="text-xs text-amber-300">
+          Your answers are still here. Add them when you’re ready.
+        </p>
+      )}
       {added !== null && (
         <div className="text-xs text-emerald-300 bg-emerald-950/40 border border-emerald-900/50 p-2.5 rounded-lg">
           Added {added} Q&amp;A{added === 1 ? '' : 's'}. Try them in “Test the bot”.
@@ -240,7 +273,7 @@ export function KnowledgeTemplates({
           </ol>
           <div className="flex flex-wrap items-center gap-2 pt-1 sticky bottom-0 bg-[#1c1c1f] py-2">
             <button
-              onClick={addFilled}
+              onClick={() => void whileSaving(addFilled)}
               disabled={!filled.length || saving}
               className="inline-flex items-center gap-2 bg-white hover:bg-zinc-200 text-[#0a0a0a] font-semibold text-sm px-4 py-2 rounded-lg disabled:opacity-40"
             >

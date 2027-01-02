@@ -249,7 +249,7 @@ export function TeammateCard({
 }: {
   name: string;
   avatarUrl?: string | null;
-  role: 'admin' | 'manager' | 'agent';
+  role: 'owner' | 'admin' | 'manager' | 'agent';
   you?: boolean;
   status: CardStatus;
   /** Left out for people with nothing to count, like someone who hasn't joined yet. */
@@ -284,7 +284,7 @@ export function TeammateCard({
                 <span aria-hidden> · </span>
               </>
             )}
-            {role === 'admin' ? 'Admin' : role === 'manager' ? 'Project manager' : 'Agent'}
+            {role === 'owner' ? 'Super admin' : role === 'admin' ? 'Admin' : role === 'manager' ? 'Project manager' : 'Agent'}
           </div>
         </div>
         {actions.length > 0 && <CardMenu name={name} actions={actions} />}

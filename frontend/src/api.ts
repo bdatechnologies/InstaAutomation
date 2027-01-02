@@ -137,6 +137,8 @@ export interface ProjectDetail extends ProjectSummary {
     proactive_enabled?: boolean;
     proactive_message?: string;
     proactive_delay_seconds?: number;
+    photo_limit?: number;
+    photo_day_limit?: number;
     proactive_rules?: ProactiveRule[];
     away_text?: string;
     csat_prompt?: string;

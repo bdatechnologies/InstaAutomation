@@ -81,18 +81,27 @@ const count = (v: number) => String(v);
 export function TicketReportCard({ projectId }: { projectId: number }) {
   const [days, setDays] = useState<(typeof PERIODS)[number]>(7);
   const [report, setReport] = useState<TicketReport | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [tries, setTries] = useState(0);
 
   useEffect(() => {
     let live = true;
+    setFailed(false);
     api(`/api/tickets/report?days=${days}`)
       .then((r) => (r.ok ? r.json() : null))
-      .then((data) => live && setReport(data))
-      .catch(() => live && setReport(null));
+      .catch(() => null)
+      .then((data) => {
+        if (!live) return;
+        setReport(data);
+        setFailed(!data);
+      });
     return () => {
       live = false;
     };
-  }, [days, projectId]);
+  }, [days, projectId, tries]);
 
+  // The numbers of the other period stay until the new ones are here, under their own name.
+  const span = report?.days ?? days;
   const prev = report?.previous;
   const categories = Object.entries(report?.by_category ?? {});
   const maxCategory = Math.max(1, ...categories.map(([, n]) => n));
@@ -103,7 +112,7 @@ export function TicketReportCard({ projectId }: { projectId: number }) {
     <section className="space-y-3">
       <div className="flex items-center justify-between gap-3">
         <span className="text-xs text-zinc-500">
-          Last {days} days, compared with the {days} days before
+          Last {span} days, compared with the {span} days before
         </span>
         <div className="relative shrink-0 flex items-center rounded-full bg-white/[0.05] border border-white/[0.07] p-0.5 text-[11px]">
           <SlidingPill activeKey={days} className="bg-white/[0.14] shadow-sm" />
@@ -122,11 +131,18 @@ export function TicketReportCard({ projectId }: { projectId: number }) {
         </div>
       </div>
 
-      {!report ? (
+      {failed ? (
+        <div role="alert" className={`${card} text-xs text-zinc-400`}>
+          Couldn’t load the ticket numbers.{' '}
+          <button type="button" onClick={() => setTries((n) => n + 1)} className="text-sky-300 hover:text-sky-200">
+            Try again
+          </button>
+        </div>
+      ) : !report ? (
         <BonePage tiles={0} title={false} label="Loading" />
       ) : empty ? (
         <div className={`${card} text-xs text-zinc-400`}>
-          No tickets in the last {days} days. Reports appear here once customers raise tickets.
+          No tickets in the last {span} days. Reports appear here once customers raise tickets.
         </div>
       ) : (
         <>

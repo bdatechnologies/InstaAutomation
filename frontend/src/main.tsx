@@ -5,6 +5,7 @@ import 'lenis/dist/lenis.css';
 import './index.css';
 import Gate from './Gate.tsx';
 import SetPasswordPage from './components/SetPasswordPage.tsx';
+import { guardFileDrops } from './fileDrop';
 import { letWindowsLeave } from './springs';
 import { resolveTheme, savedTheme } from './theme';
 
@@ -20,6 +21,7 @@ window.addEventListener('beforeinstallprompt', (e) => {
   window.haInstallPrompt = e as unknown as { prompt: () => Promise<void> };
 });
 letWindowsLeave();
+guardFileDrops();
 // Its own file, fetched only when monitoring is set up, so it never delays the app.
 if (import.meta.env.VITE_OO_RUM_TOKEN) void import('./monitoring').catch(() => undefined);
 

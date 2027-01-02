@@ -14,9 +14,12 @@ Who the visitor is can come from two places:
 import hashlib
 import hmac
 import html
+import logging
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlsplit
@@ -34,8 +37,9 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.datastructures import UploadFile as StarletteUpload
 
 from app.core.client_ip import client_ip
 from app.core.config import get_settings
@@ -44,7 +48,9 @@ from app.core.realtime import relay_channel
 from app.core.redis import get_redis, inbox_lead_channel, publish_inbox_event
 from app.core.security import (
     WidgetVisitor,
+    create_person_mark,
     create_widget_token,
+    verify_person_mark,
     verify_widget_token,
     widget_identity_hash,
 )
@@ -57,6 +63,7 @@ from app.models.setting import AppSetting
 from app.models.team import ProjectMember, TeamUser
 from app.models.ticket import Ticket
 from app.services import banners as banner_svc
+from app.services import bot_limits
 from app.services import tickets as ticket_svc
 from app.services import updates as updates_svc
 from app.services.bot import ticket_flow
@@ -76,6 +83,7 @@ from app.services.chat_settings import clean_home_links as _clean_home_links_for
 from app.services.chat_settings import clean_proactive_rules as _clean_proactive_rules_for_widget
 from app.services.chatbot_rules import apply_chatbot_rules
 from app.services.conversations import (
+    BLOCKED,
     CLOSED,
     add_contact,
     apply_status,
@@ -83,13 +91,29 @@ from app.services.conversations import (
     lock_lead,
     publish_status,
     reopen_on_message,
-    schedule_media_cleanup,
 )
 from app.services.email import email_configured
 from app.services.media.attachments import AttachmentError, store_attachment
-from app.services.media.cleanup import asset_of
+from app.services.media.cleanup import asset_of, schedule_media_cleanup
 from app.services.media.small_photo import cover_photo, small_photo
+from app.services.photo_limits import (
+    FilesRefused,
+    check_ask,
+    file_was_sent,
+    files_on,
+    fingerprint,
+    give_back,
+    is_blocked,
+    person_of,
+    photo_state,
+    remember_file,
+    seen_before,
+    take_ask,
+    take_photo,
+    video_door_is_open,
+)
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["widget"])
 
 WIDGET_JS = Path(__file__).resolve().parents[2] / "widget" / "widget.js"
@@ -99,12 +123,13 @@ WIDGET_DOODLES = Path(__file__).resolve().parents[2] / "widget" / "doodles.svg"
 _HEX6 = re.compile(r"^[0-9a-f]{6}$")
 _FONT_FILE = re.compile(r"^[a-z0-9-]+\.(woff2|css)$")
 MAX_MESSAGE_CHARS = 1000
-# Visitors can send photos and documents (no video), smaller than the team's limit.
+# Visitors can send photos; a PDF or video only when a teammate asks for it.
 VISITOR_UPLOAD_BYTES = 10 * 1024 * 1024
+VISITOR_VIDEO_BYTES = 50 * 1024 * 1024
 VISITOR_UPLOAD_FOLDER = "instaflow/visitors"
 VISITOR_TYPING_PER_MINUTE = 30
-VISITOR_UPLOADS_PER_MINUTE = 5
-IP_UPLOADS_PER_MINUTE = 10
+VISITOR_UPLOADS_PER_MINUTE = 10
+IP_UPLOADS_PER_MINUTE = 30
 HISTORY_LIMIT = 50
 VISITOR_MESSAGES_PER_MINUTE = 15
 IP_MESSAGES_PER_MINUTE = 60
@@ -135,15 +160,17 @@ class SessionIn(BaseModel):
     user: UserIn | None = None
     contact: ContactIn | None = None
     new_conversation: bool = False
+    person: str | None = Field(default=None, max_length=512)  # from an earlier session
 
 
 class AttachmentIn(BaseModel):
-    """A photo or document the visitor uploaded with /api/widget/upload."""
+    """A photo, or a file the team asked for, uploaded with /api/widget/upload."""
 
     url: str = Field(max_length=1000)
-    type: str = Field(pattern="^(image|file)$")
+    type: str = Field(pattern="^(image|file|video)$")
     name: str | None = Field(default=None, max_length=200)
-    size: int | None = Field(default=None, ge=0, le=VISITOR_UPLOAD_BYTES)
+    size: int | None = Field(default=None, ge=0, le=VISITOR_VIDEO_BYTES)
+    ask: str | None = Field(default=None, max_length=32)  # the team's request it answers
 
 
 class MessageIn(BaseModel):
@@ -157,7 +184,18 @@ class MessageIn(BaseModel):
     client_id: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
 
 
-MESSAGE_DEDUPE_SECONDS = 600
+MESSAGE_DEDUPE_SECONDS = 86_400  # "Retry" can be pressed long after the first try
+
+
+DEFAULT_GREETING = "Hi! How can we help you today?"
+PREVIEW_CAN_BE_EMPTY = (
+    "color", "greeting", "avatar", "launcher_label", "launcher_logo", "header_color",
+    "header_color_2", "input_placeholder", "bot_name", "privacy_url", "privacy_text",
+    "proactive_message", "proactive_rules", "away_text", "csat_prompt", "home_headline",
+    "home_subtitle", "home_headline_color", "home_subtitle_color", "starter_prompts",
+    "home_links", "response_time_text", "visitor_bubble_color", "bot_bubble_color",
+    "powered_by_text", "powered_by_url",
+)
 
 
 def _sent_key(visitor_id: str, client_id: str) -> str:
@@ -216,7 +254,7 @@ class TicketsIn(BaseModel):
 
 # Message attachments the visitor's widget understands (citations, buttons, ticket markers,
 # and images a teammate sends from the Inbox).
-VISITOR_ATTACHMENTS = ("source", "actions", "ticket", "image", "video", "file", "article")
+VISITOR_ATTACHMENTS = ("source", "actions", "ticket", "image", "video", "file", "article", "ask_file")
 
 
 def _can_end_chat(project: Project) -> bool:
@@ -236,6 +274,19 @@ def _clean_name(name: str | None) -> str | None:
 def _resolve_visitor(
     project: Project, body: SessionIn, current: WidgetVisitor | None
 ) -> WidgetVisitor:
+    """Who is chatting, and as which person: a new chat, or typing another name, doesn't make
+    them someone new. A signed-in customer is the same person on every device."""
+    visitor = _who(project, body, current)
+    if visitor.verified and visitor.email:
+        digest = hashlib.sha256(f"{project.id}:{visitor.email}".encode()).hexdigest()[:24]
+        person = f"u{digest}"
+    else:
+        known = verify_person_mark(body.person, project.id) if body.person else None
+        person = known or (person_of(current) if current is not None else visitor.visitor_id)
+    return replace(visitor, person=person)
+
+
+def _who(project: Project, body: SessionIn, current: WidgetVisitor | None) -> WidgetVisitor:
     """Work out who is chatting from what the website and the visitor sent."""
     anonymous_id = uuid.uuid4().hex if body.new_conversation else (current.visitor_id if current else uuid.uuid4().hex)
     user = body.user
@@ -459,6 +510,7 @@ def _clean_hex(raw: Any, default: str = "") -> str:
 
 @router.get("/widget/test", include_in_schema=False)
 async def widget_test_page(
+    request: Request,
     key: str = "",
     title: str = "",
     color: str = "",
@@ -675,6 +727,11 @@ async def widget_test_page(
     clean_pb_url = powered_by_url.strip()[:300]
     if clean_pb_url and (clean_pb_url.startswith("https://") or clean_pb_url.startswith("http://") or clean_pb_url.startswith("/")):
         attrs.append(f"data-powered-by-url='{html.escape(clean_pb_url, quote=True)}'")
+    # Emptied in the editor: the preview shows the default, not the text saved before.
+    for field in PREVIEW_CAN_BE_EMPTY:
+        if field in request.query_params and not request.query_params[field].strip():
+            shown = DEFAULT_GREETING if field == "greeting" else ""
+            attrs.append(f"data-{field.replace('_', '-')}='{shown}'")
     if embedded:
         if open:
             attrs.append("data-open='1'")
@@ -801,7 +858,7 @@ async def widget_config(
     )
     suggested = await _suggested_articles(db, project) if help_articles else None
     live_banners = [] if not banner_svc.enabled_for(project) else [
-        banner_svc.for_widget(b)
+        banner_svc.for_widget(b, now_ms)
         for b in (
             await db.scalars(
                 select(WebsiteBanner)
@@ -819,7 +876,7 @@ async def widget_config(
         "help_articles": help_articles,
         "title": str(ws.get("title") or project.name),
         "color": str(ws.get("color") or "#111827"),
-        "greeting": str(ws.get("greeting") or "Hi! How can we help you today?"),
+        "greeting": str(ws.get("greeting") or DEFAULT_GREETING),
         "avatar_url": _face_url(ws.get("avatar_url")),
         "team_avatars": team_avatars[:3],
         "reply_time": await ticket_svc.reply_time(db, project.id, now_ms),
@@ -968,6 +1025,7 @@ async def widget_session(
                 visitor.email or prev_lead.email,
                 visitor.verified or prev_lead.identity_verified,
                 visitor.profile_pic_url or prev_lead.profile_pic_url,
+                visitor.person,
             )
     subscriber_id = _subscriber_id(visitor.visitor_id)
 
@@ -1048,6 +1106,7 @@ async def widget_session(
     return {
         "token": token_out,
         "visitor_id": visitor.visitor_id,
+        "person": create_person_mark(project.id, person_of(visitor)),
         "name": visitor.name,
         "needs_contact": _asks_for_contact(project) and not visitor.email,
         "conversation_status": lead.conversation_status if lead is not None else "open",
@@ -1071,6 +1130,7 @@ async def widget_session(
             lead is not None and lead.needs_human and lead.conversation_status != "closed"
         ),
         "known_phone": bool(lead is not None and ticket_svc.lead_phone(lead)),
+        "photos": _visitor_photos(await photo_state(project, lead, person_of(visitor))),
         "ticket": ticket_svc.public_view(ticket) if ticket is not None else None,
         "last_ticket": (
             await _last_ticket_view(db, project.id, subscriber_id) if lead is not None else None
@@ -1080,16 +1140,26 @@ async def widget_session(
                 "role": m.role,
                 "text": m.text,
                 "created_at_ms": m.created_at_ms,
-                "sources": [
-                    a
-                    for a in (m.attachments or [])
-                    if isinstance(a, dict) and a.get("type") in VISITOR_ATTACHMENTS
-                ],
+                "sources": _visitor_files(m.attachments),
                 **({"agent": authors[m.author]} if m.author and m.author in authors else {}),
             }
             for m in reversed(messages)
         ],
+        "seen_at_ms": _seen_until(lead) if lead is not None else 0,
     }
+
+
+def _visitor_files(items: list[Any] | None) -> list[dict[str, Any]]:
+    return [
+        a for a in items or [] if isinstance(a, dict) and a.get("type") in VISITOR_ATTACHMENTS
+    ]
+
+
+def _seen_until(lead: Lead) -> int:
+    """Replies after this are unread: the last look at the chat, or their own last message.
+    The bot's answer has the same time as the question, so it still counts as after it."""
+    seen = (lead.metadata_json or {}).get("visitor_seen_at_ms")
+    return max(int(seen or 0), int(lead.last_inbound_at or 0) - 1, 0)
 
 
 async def _ticket_left(
@@ -1157,7 +1227,11 @@ async def widget_action(
     _check_origin(project, _request_origin(request))
     await _rate_limit("visitor", visitor.visitor_id, VISITOR_MESSAGES_PER_MINUTE)
     lead = await _visitor_lead(db, project, visitor)
-    await ticket_flow.handle_action(db, project, lead, body.action, int(time.time() * 1000))
+    now_ms = int(time.time() * 1000)
+    if await bot_limits.take(project, lead, midway=True):
+        await ticket_flow.handle_action(db, project, lead, body.action, now_ms)
+    else:
+        await bot_limits.reached(db, project, lead, now_ms)
     return {"status": "ok"}
 
 
@@ -1392,6 +1466,74 @@ async def widget_tickets(
     }
 
 
+@router.post("/api/widget/unread")
+async def widget_unread(
+    body: TicketsIn, request: Request, db: AsyncSession = Depends(get_db)
+) -> dict[str, Any]:
+    """The unread replies in the visitor's other chats, for the red count and the cards."""
+    if not body.tokens:
+        return {"chats": []}
+    project, _ = await _visitor(db, body.tokens[0])
+    _check_origin(project, _request_origin(request))
+    await _rate_limit("presence-ip", client_ip(request), IP_MESSAGES_PER_MINUTE)
+    token_by_sub: dict[str, str] = {}
+    for token in body.tokens:
+        visitor = verify_widget_token(token)
+        if visitor is not None and visitor.project_id == project.id:
+            token_by_sub.setdefault(_subscriber_id(visitor.visitor_id), token)
+    leads = (
+        await db.scalars(
+            select(Lead).where(
+                Lead.project_id == project.id, Lead.subscriber_id.in_(token_by_sub)
+            )
+        )
+    ).all()
+    if not leads:
+        return {"chats": []}
+    rows = (
+        await db.scalars(
+            select(Message)
+            .where(
+                Message.project_id == project.id,
+                Message.role.in_(("bot", "agent")),
+                or_(
+                    *(
+                        and_(
+                            Message.subscriber_id == lead.subscriber_id,
+                            Message.created_at_ms > _seen_until(lead),
+                        )
+                        for lead in leads
+                    )
+                ),
+            )
+            .order_by(Message.id.desc())
+            .limit(HISTORY_LIMIT)
+        )
+    ).all()
+    authors = await _author_cards(db, {m.author for m in rows if m.role == "agent" and m.author})
+    replies: dict[str, list[dict[str, Any]]] = {}
+    for m in reversed(rows):
+        replies.setdefault(m.subscriber_id, []).append(
+            {
+                "role": m.role,
+                "text": m.text,
+                "created_at_ms": m.created_at_ms,
+                "sources": _visitor_files(m.attachments),
+                "agent": authors.get(m.author) if m.role == "agent" and m.author else None,
+            }
+        )
+    return {
+        "chats": [
+            {
+                "token": token_by_sub[lead.subscriber_id],
+                "seen_at_ms": _seen_until(lead),
+                "replies": replies.get(lead.subscriber_id, []),
+            }
+            for lead in leads
+        ]
+    }
+
+
 async def _visitor(db: AsyncSession, token: str) -> tuple[Project, WidgetVisitor]:
     visitor = verify_widget_token(token)
     project = (
@@ -1419,7 +1561,7 @@ async def delete_widget_session(
 @router.post("/api/widget/messages")
 async def widget_message(
     body: MessageIn, request: Request, db: AsyncSession = Depends(get_db)
-) -> dict[str, str]:
+) -> dict[str, Any]:
     project, visitor = await _visitor(db, body.token)
     _check_origin(project, _request_origin(request))
     if _asks_for_contact(project) and not visitor.email:
@@ -1427,17 +1569,29 @@ async def widget_message(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Please share your name and email first.",
         )
-    if body.client_id and await get_redis().exists(_sent_key(visitor.visitor_id, body.client_id)):
-        return {"status": "sent"}  # a retry of a message that already arrived
+    if body.client_id:
+        arrived = await get_redis().get(_sent_key(visitor.visitor_id, body.client_id))
+        if arrived:  # a retry of a message that already arrived
+            return {"status": "sent", "at_ms": int(arrived)}
     await _rate_limit("visitor", visitor.visitor_id, VISITOR_MESSAGES_PER_MINUTE)
     await _rate_limit("ip", client_ip(request), IP_MESSAGES_PER_MINUTE)
 
     text = body.text.strip()
     attachment = _visitor_attachment(body.attachment)
+    await _check_attachment(db, project, visitor, attachment)
     if not text and attachment is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty message")
     now_ms = int(time.time() * 1000)
     subscriber_id = _subscriber_id(visitor.visitor_id)
+    if attachment is not None:
+        known = await file_was_sent(
+            project.id, attachment["url"], subscriber_id, person_of(visitor), attachment.get("ask")
+        )
+        if known is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="Please add this file again."
+            )
+        attachment["size"] = known["size"]
     lead = await db.scalar(
         select(Lead).where(Lead.project_id == project.id, Lead.subscriber_id == subscriber_id)
     )
@@ -1451,11 +1605,15 @@ async def widget_message(
                 first_name=f"Website visitor {visitor.visitor_id[-4:]}",
             ),
         )
+        if await is_blocked(project.id, person_of(visitor)):
+            lead.status = BLOCKED  # someone the team blocked, in another chat
     _apply_identity(lead, visitor)
     lead.last_inbound_at = now_ms
     reopened = reopen_on_message(lead, now_ms)
     ticket_changed = await ticket_svc.on_customer_message(db, project.id, subscriber_id, now_ms)
     await lock_lead(db, lead)
+    if attachment is not None and attachment.get("ask"):
+        await _check_attachment(db, project, visitor, attachment)  # two at the same time: one
     meta = dict(lead.metadata_json or {})
     ip = client_ip(request)
     ua = request.headers.get("user-agent")
@@ -1463,6 +1621,7 @@ async def widget_message(
         meta["ip"] = ip
     if ua:
         meta["user_agent"] = ua[:256]
+    meta["person"] = person_of(visitor)
     if body.page and body.page.startswith(("http://", "https://")):
         meta["page_url"] = body.page
         pages = [p for p in (meta.get("visited_pages") or []) if p != body.page]
@@ -1496,7 +1655,9 @@ async def widget_message(
     await db.commit()
     if body.client_id:
         await get_redis().set(
-            _sent_key(visitor.visitor_id, body.client_id), "1", ex=MESSAGE_DEDUPE_SECONDS
+            _sent_key(visitor.visitor_id, body.client_id),
+            str(now_ms),
+            ex=MESSAGE_DEDUPE_SECONDS,
         )
     await publish_inbox_event(
         project.id,
@@ -1507,6 +1668,7 @@ async def widget_message(
             "text": text,
             "created_at_ms": now_ms,
             "attachments": [attachment] if attachment else [],
+            "client_id": body.client_id,
         },
     )
     if reopened:
@@ -1515,23 +1677,64 @@ async def widget_message(
         await ticket_svc.publish(ticket_changed)
 
     skip_ai = False
-    if is_first_message:
+    if is_first_message and lead.status != BLOCKED:
         r_first = await apply_chatbot_rules(
             db, project, lead, trigger="first_message", text=text, now_ms=now_ms
         )
         # A welcome rule must not swallow "raise a ticket" (the chat menu sends it in a new chat).
         skip_ai = bool(r_first.get("skip_ai")) and not asks_for_ticket(text)
-    if text:
+    if text and lead.status != BLOCKED:
         r_kw = await apply_chatbot_rules(
             db, project, lead, trigger="message_contains", text=text, now_ms=now_ms
         )
         skip_ai = skip_ai or bool(r_kw.get("skip_ai"))
 
-    pool = getattr(request.app.state, "arq", None)
-    if pool is not None and lead.status == "active" and text and not skip_ai:
-        await pool.enqueue_job("widget_bot_reply", project.id, subscriber_id, text, now_ms)
+    asked = True
+    if lead.status == "active" and text and not skip_ai:
+        pool = getattr(request.app.state, "arq", None)
+        try:
+            if pool is None:
+                raise ConnectionError("no connection to the worker")
+            await pool.enqueue_job("widget_bot_reply", project.id, subscriber_id, text, now_ms)
+        except Exception:  # noqa: BLE001 - the bot can't be asked, so a person has to answer
+            from app.services.bot.respond import person_owes_reply
+
+            logger.exception("Couldn't ask the bot (project %s)", project.id)
+            await person_owes_reply(db, project, lead)
+            asked = False
     # With the bot paused in this chat nobody is typing an answer yet: it shows no dots.
-    return {"status": "sent"} if lead.status == "active" else {"status": "sent", "bot": "off"}
+    # The same when it answered this person as often as it may for now.
+    quiet = not asked or lead.status != "active" or await bot_limits.state(project, lead) is not None
+    return {"status": "sent", "at_ms": now_ms, **({"bot": "off"} if quiet else {})}
+
+
+def _visitor_photos(state: dict[str, Any]) -> dict[str, Any]:
+    return {"left": state["left"] if state["on"] else 0, "limit": state["limit"]}
+
+
+async def _check_attachment(
+    db: AsyncSession, project: Project, visitor: WidgetVisitor, attachment: dict[str, Any] | None
+) -> None:
+    """Photos any time; a PDF or video only as the answer to a teammate's request."""
+    if attachment is None:
+        return
+    if not files_on(project) or await is_blocked(project.id, person_of(visitor)):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=FILES_OFF)
+    if attachment.get("ask"):
+        try:
+            kind = await check_ask(
+                db, project.id, _subscriber_id(visitor.visitor_id), attachment["ask"],
+                int(time.time() * 1000),
+            )
+        except FilesRefused as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        if attachment["type"] == ASK_TYPES[kind]:
+            return
+    elif attachment["type"] == "image":
+        return
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid attachment")
 
 
 def _visitor_attachment(item: AttachmentIn | None) -> dict[str, Any] | None:
@@ -1541,7 +1744,11 @@ def _visitor_attachment(item: AttachmentIn | None) -> dict[str, Any] | None:
     asset = asset_of(item.url)
     if asset is None or not asset[1].startswith(VISITOR_UPLOAD_FOLDER + "/"):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid attachment")
-    out: dict[str, Any] = {"type": item.type, "url": item.url}
+    # What it is comes from where it is stored, not from what the browser says.
+    kind = {"image": "image", "video": "video"}.get(asset[0], "file")
+    out: dict[str, Any] = {"type": kind, "url": item.url}
+    if item.ask:
+        out["ask"] = item.ask
     if item.name:
         out["name"] = item.name
     if item.size:
@@ -1563,14 +1770,78 @@ async def widget_typing(
     return {"status": "ok"}
 
 
+FILES_OFF = "Photos and files can’t be sent in this chat."
+ASK_TYPES = {"photo": "image", "pdf": "file", "video": "video"}
+
+
+_PICTURE = (b"\xff\xd8\xff", b"\x89PNG", b"GIF8", b"BM", b"II*\x00", b"MM\x00*")
+_PHONE_PICTURE = {
+    b"heic", b"heix", b"heim", b"heis", b"heif", b"hevc", b"hevx", b"mif1", b"miaf", b"msf1",
+    b"avif", b"avis",
+}
+
+
+def _is_picture(content: bytes) -> bool:
+    """By what is in the file: the browser can call anything a photo."""
+    if content[4:8] == b"ftyp":
+        return content[8:12] in _PHONE_PICTURE
+    return content.startswith(_PICTURE) or (content[:4] == b"RIFF" and content[8:12] == b"WEBP")
+
+
+def _wrong_file(kind: str, content_type: str, name: str, content: bytes) -> str | None:
+    """Why this can't be sent, in words the visitor can use."""
+    size = len(content)
+    if kind == "video":
+        if not content_type.startswith("video/"):
+            return "Please choose a video."
+        return "This video is bigger than 50 MB. Please send a shorter one." if (
+            size > VISITOR_VIDEO_BYTES
+        ) else None
+    if kind == "pdf":
+        if not name.lower().endswith(".pdf") or b"%PDF-" not in content[:1024]:
+            return "Please choose a PDF."
+    elif not content_type.startswith("image/") or content_type == "image/svg+xml":
+        return "Only photos can be sent here."
+    if size > VISITOR_UPLOAD_BYTES:
+        return "This file is bigger than 10 MB. You can upload any file under 10 MB."
+    if kind == "photo" and not _is_picture(content):
+        return "This isn’t a photo we can open. Please try another."
+    return None
+
+
 @router.post("/api/widget/upload")
 async def widget_upload(
     request: Request,
     token: str = Form(...),
+    ask: str | None = Form(default=None, max_length=32),
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """A visitor uploads a photo or document to send in their chat."""
+    """A visitor uploads a photo, or the PDF a teammate asked for."""
+    return await _take_in(request, db, token, ask, file)
+
+
+@router.post("/api/widget/upload/video/{ask}")
+async def widget_upload_video(
+    ask: str, request: Request, db: AsyncSession = Depends(get_db)
+) -> dict[str, Any]:
+    """A visitor uploads the video a teammate asked for. Nothing is read before the request is
+    known to be open, so nobody else can keep the server busy with big files."""
+    await _rate_limit("upload-ip", client_ip(request), IP_UPLOADS_PER_MINUTE)
+    if not await video_door_is_open(ask):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="This request isn’t open any more."
+        )
+    async with request.form(max_files=1, max_fields=5) as form:
+        token, file = form.get("token"), form.get("file")
+        if not isinstance(token, str) or not isinstance(file, StarletteUpload):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No video")
+        return await _take_in(request, db, token, ask, file)
+
+
+async def _take_in(
+    request: Request, db: AsyncSession, token: str, ask: str | None, file: StarletteUpload
+) -> dict[str, Any]:
     project, visitor = await _visitor(db, token)
     _check_origin(project, _request_origin(request))
     if _asks_for_contact(project) and not visitor.email:
@@ -1578,27 +1849,88 @@ async def widget_upload(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Please share your name and email first.",
         )
-    await _rate_limit("upload", visitor.visitor_id, VISITOR_UPLOADS_PER_MINUTE)
-    await _rate_limit("upload-ip", client_ip(request), IP_UPLOADS_PER_MINUTE)
-    content = await file.read(VISITOR_UPLOAD_BYTES + 1)
+    person = person_of(visitor)
+    if not files_on(project) or await is_blocked(project.id, person):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=FILES_OFF)
+    ip = client_ip(request)
+    await _rate_limit("upload", f"{project.id}:{person}", VISITOR_UPLOADS_PER_MINUTE)
+    await _rate_limit("upload-ip", ip, IP_UPLOADS_PER_MINUTE)
+    subscriber_id = _subscriber_id(visitor.visitor_id)
+    lead = await db.scalar(
+        select(Lead).where(Lead.project_id == project.id, Lead.subscriber_id == subscriber_id)
+    )
+    if lead is not None and lead.status == BLOCKED:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=FILES_OFF)
+
+    taken: list[str] = []
     try:
-        stored = await store_attachment(
-            content,
-            file.filename,
-            file.content_type,
-            folder=VISITOR_UPLOAD_FOLDER,
-            max_bytes=VISITOR_UPLOAD_BYTES,
-            allow_video=False,
+        kind = (
+            await check_ask(db, project.id, subscriber_id, ask, int(time.time() * 1000))
+            if ask
+            else "photo"
         )
-    except AttachmentError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except RuntimeError as exc:
+        most = VISITOR_VIDEO_BYTES if kind == "video" else VISITOR_UPLOAD_BYTES
+        content = await file.read(most + 1)
+        wrong = _wrong_file(kind, file.content_type or "", file.filename or "", content)
+        if wrong:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=wrong)
+        mark = fingerprint(content)
+        stored, counts_again = await seen_before(db, project.id, person, mark, ask)
+        if ask:
+            await take_ask(project.id, ask)
+        elif stored is None or counts_again:
+            taken = await take_photo(project, lead, person, ip)
+    except FilesRefused as exc:
+        if exc.full and lead is not None and not lead.needs_human:
+            await _wants_a_person(db, project, lead)
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Uploads aren't available right now. Please try again later.",
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
-    stored["type"] = stored.pop("media_type")
-    return stored
+    if stored is not None:
+        await remember_file(project.id, person, mark, stored, ask)
+    else:
+        await db.commit()  # the upload can take a while: others need the database meanwhile
+        try:
+            stored = await store_attachment(
+                content,
+                file.filename,
+                "application/pdf" if kind == "pdf" else file.content_type,
+                folder=VISITOR_UPLOAD_FOLDER,
+                max_bytes=most,
+                allow_video=kind == "video",
+            )
+        except BaseException as exc:
+            await give_back(taken)
+            if isinstance(exc, AttachmentError):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+                ) from exc
+            if isinstance(exc, RuntimeError):
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Uploads aren't available right now. Please try again later.",
+                ) from exc
+            raise
+        await remember_file(project.id, person, mark, stored, ask)
+        # Uploaded but never sent: gone after a day.
+        await schedule_media_cleanup(
+            getattr(request.app.state, "arq", None), [stored["url"]], later=True
+        )
+    out = {**stored, "type": stored["media_type"]}
+    out.pop("media_type")
+    if ask:
+        out["ask"] = ask
+    out["photos"] = _visitor_photos(await photo_state(project, lead, person))
+    return out
+
+
+async def _wants_a_person(db: AsyncSession, project: Project, lead: Lead) -> None:
+    """All photos used: a teammate should look, so the chat shows as "Needs reply"."""
+    lead.needs_human = True
+    await db.commit()
+    await publish_inbox_event(
+        project.id, lead.subscriber_id, "lead.updated", {"needs_human": True}
+    )
 
 
 def handoff_frame(data: dict[str, Any]) -> dict[str, Any] | None:
@@ -1619,6 +1951,26 @@ def handoff_frame(data: dict[str, Any]) -> dict[str, Any] | None:
     return {"type": "handoff", "human_handoff": bool(agent), "agent": agent}
 
 
+OTHER_CHATS_LIVE = 4  # the visitor's latest other chats whose replies also reach the page
+
+
+def _reply_frame(data: dict[str, Any]) -> dict[str, Any]:
+    raw_agent = data.get("agent") if data.get("role") == "agent" else None
+    return {
+        "role": data["role"],
+        "text": data.get("text", ""),
+        "created_at_ms": data.get("created_at_ms"),
+        "agent": {
+            "name": raw_agent.get("name"),
+            "initials": raw_agent.get("initials"),
+            "avatar_url": _face_url(raw_agent.get("avatar_url")),
+        }
+        if isinstance(raw_agent, dict)
+        else None,
+        "sources": _visitor_files(data.get("sources")),
+    }
+
+
 @router.websocket("/ws/widget")
 async def widget_socket(websocket: WebSocket) -> None:
     """Live replies (bot and human) for one visitor's conversation."""
@@ -1635,7 +1987,8 @@ async def widget_socket(websocket: WebSocket) -> None:
     await websocket.accept()
 
     async def forward(event: dict[str, Any]) -> None:
-        # Only replies reach the visitor; never internal fields or other conversations.
+        # Only what is named here reaches the visitor, field by field; anything else (notes,
+        # tags, whatever the Inbox adds later) or from other conversations never does.
         data = event.get("data") or {}
         if event.get("type") == "conversation.status":
             await websocket.send_json({"type": "status", "status": data.get("status")})
@@ -1681,6 +2034,14 @@ async def widget_socket(websocket: WebSocket) -> None:
             if frame is not None:
                 await websocket.send_json(frame)
             return
+        if event.get("type") == "files.deleted":
+            await websocket.send_json(
+                {"type": "files_deleted", "at_ms": data.get("at_ms"), "files": data.get("files")}
+            )
+            return
+        if event.get("type") == "photos.changed":
+            await websocket.send_json({"type": "photos", **_visitor_photos(data)})
+            return
         if event.get("type") == "agent.seen":
             await websocket.send_json({"type": "seen", "at_ms": data.get("at_ms")})
             return
@@ -1694,30 +2055,47 @@ async def widget_socket(websocket: WebSocket) -> None:
             )
             return
         if event.get("type") == "message.created" and data.get("role") in ("bot", "agent"):
-            raw_agent = data.get("agent") if data.get("role") == "agent" else None
-            clean_agent = (
-                {
-                    "name": raw_agent.get("name"),
-                    "initials": raw_agent.get("initials"),
-                    "avatar_url": _face_url(raw_agent.get("avatar_url")),
-                }
-                if isinstance(raw_agent, dict)
-                else None
-            )
+            await websocket.send_json(_reply_frame(data))
+        # What they wrote in another tab. The id lets the tab that sent it skip its own. A page
+        # opened before this existed doesn't ask for it ("tabs"): it would show everything twice.
+        if (
+            websocket.query_params.get("tabs")
+            and event.get("type") == "message.created"
+            and data.get("role") == "lead"
+            and data.get("client_id")
+        ):
             await websocket.send_json(
                 {
-                    "role": data["role"],
+                    "role": "lead",
                     "text": data.get("text", ""),
                     "created_at_ms": data.get("created_at_ms"),
-                    "agent": clean_agent,
-                    "sources": [
-                        s
-                        for s in (data.get("sources") or [])
-                        if isinstance(s, dict) and s.get("type") in VISITOR_ATTACHMENTS
-                    ],
+                    "sources": _visitor_files(data.get("attachments")),
+                    "client_id": data["client_id"],
                 }
             )
 
+    def forward_from(other: WidgetVisitor) -> Callable[[dict[str, Any]], Awaitable[None]]:
+        async def forward_reply(event: dict[str, Any]) -> None:
+            data = event.get("data") or {}
+            if event.get("type") == "message.created" and data.get("role") in ("bot", "agent"):
+                frame = {**_reply_frame(data), "type": "other", "chat": other.visitor_id}
+                await websocket.send_json(frame)
+
+        return forward_reply
+
+    also = []
+    for token in websocket.query_params.getlist("also")[:OTHER_CHATS_LIVE]:
+        other = verify_widget_token(token)
+        if (
+            other is not None
+            and other.project_id == project.id
+            and other.visitor_id != visitor.visitor_id
+        ):
+            channel = inbox_lead_channel(project.id, _subscriber_id(other.visitor_id))
+            also.append((channel, forward_from(other)))
     await relay_channel(
-        websocket, inbox_lead_channel(project.id, _subscriber_id(visitor.visitor_id)), forward
+        websocket,
+        inbox_lead_channel(project.id, _subscriber_id(visitor.visitor_id)),
+        forward,
+        also,
     )

@@ -1,6 +1,7 @@
 import { Fragment, startTransition, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type MouseEvent as ReactMouseEvent } from 'react';
 import Lenis from 'lenis';
 import { stopSending } from './outbox';
+import { forgetWork, setWorkOwner } from './keptWork';
 import { zoomBackToRow, zoomIntoChat, zoomIntoFlow, zoomLanded } from './zoomTransition';
 import { forgetReload, keptValue, useKeptState } from './reloadMemory';
 import { BoneApp } from './components/Skeleton';
@@ -25,24 +26,15 @@ import {
 } from './inboxNotify';
 import {
   Check,
-  LayoutDashboard,
   Workflow,
   MessageCircle,
-  Users,
-  Settings as SettingsIcon,
   LogOut,
   KeyRound,
   Mail,
   ShieldCheck,
-  FolderKanban,
-  BookOpen,
-  LifeBuoy,
-  Ticket as TicketIcon,
-  UserCog,
   Sun,
   Moon,
   Monitor,
-  BarChart3,
   Bell,
   Camera,
   Megaphone,
@@ -73,6 +65,7 @@ import { AutomationsTabs, ChatbotAutomationsPage, type AutomationsSection } from
 import { LiveInbox, type InboxFilter, type OpenedContact } from './components/LiveInbox';
 import { QuickSearch, type QuickPage } from './components/QuickSearch';
 import OverlayScrollbar from './components/OverlayScrollbar';
+import { menuFor } from './roleMenu';
 import { RailPill } from './components/RailPill';
 import { SlidingPill } from './components/SlidingPill';
 import { smallPhoto, wrongPicture } from './smallPhoto';
@@ -144,7 +137,7 @@ function parsePath(): {
   const settingsSection: SettingsSection =
     tab === 'settings' && idStr === 'chat-editor'
       ? 'chat-editor'
-      : tab === 'settings' && idStr === 'channels'
+      : tab === 'settings' && (idStr === 'channels' || idStr === 'limits') // the limits are on its cards
         ? 'channels'
         : tab === 'settings' && idStr === 'updates'
         ? 'updates'
@@ -235,6 +228,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
 
   const isAdmin = account.role !== 'agent';
   const username = account.username;
+  useState(() => setWorkOwner(username)); // before any page is drawn
   const mainAdmin = account.main_admin === true;
   const [avatarUrl, setAvatarUrl] = useState<string | null>(account.avatar_url || null);
   const avatarSmall = smallPhoto(avatarUrl) ?? null;
@@ -344,6 +338,11 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     folder?: string;
     at: number;
   } | null>(null);
+  // "Storage is almost full" was clicked in the bell: Reports opens at its card, until it is left.
+  const [storageAsked, setStorageAsked] = useState(0);
+  useEffect(() => {
+    if (tab !== 'reports') setStorageAsked(0);
+  }, [tab]);
   const openWork: OpenWork = (list, person) => {
     const next = list === 'tickets' ? 'tickets' : 'inbox';
     setSelectedContactId(null);
@@ -568,6 +567,12 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
 
   const openFromBell = useCallback(
     (pid: number, subId: string, kind: string) => {
+      // One storage for every project: stay in this one.
+      if (kind === 'storage') {
+        setStorageAsked(Date.now());
+        setTab('reports');
+        return;
+      }
       if (pid !== projectId) selectProject(pid);
       // Work someone handed you: your list of chats or tickets, not one chat.
       if (kind === 'handover_chats' || kind === 'handover_tickets') {
@@ -628,7 +633,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
 
   // The open page's numbers and lists follow what happens, without a refresh.
   const openPage = useRef('');
-  openPage.current = [projectId, tab, contactSearch].join();
+  openPage.current = [projectId, tab, contactsUrl].join();
   const quietly = (path: string, use: (data: unknown) => void) => {
     const asked = openPage.current;
     void api(path)
@@ -807,6 +812,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
       return;
     }
     stopSending();
+    forgetWork();
     void stopWebPushHere();
     onSignedOut();
   };
@@ -856,29 +862,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
     );
   }
 
-  const navItems =
-    role === 'agent'
-      ? [
-        { id: 'inbox', label: 'Live Inbox', icon: MessageCircle },
-        { id: 'tickets', label: 'Tickets', icon: TicketIcon },
-        { id: 'team', label: 'Team', icon: UserCog },
-        ...(canAgentChatEditor
-          ? [{ id: 'settings', label: 'Chat Editor', icon: MessageSquare }]
-          : []),
-      ]
-      : [
-        { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-        { id: 'flows', label: 'Automations', icon: Workflow },
-        { id: 'inbox', label: 'Live Inbox', icon: MessageCircle },
-        { id: 'tickets', label: 'Tickets', icon: TicketIcon },
-        { id: 'reports', label: 'Reports', icon: BarChart3 },
-        { id: 'contacts', label: 'Contacts', icon: Users },
-        { id: 'knowledge', label: 'Knowledge', icon: BookOpen },
-        { id: 'help-center', label: 'Help Center', icon: LifeBuoy },
-        { id: 'projects', label: 'Projects', icon: FolderKanban },
-        { id: 'team', label: 'Team', icon: UserCog },
-        { id: 'settings', label: 'Settings', icon: SettingsIcon },
-      ];
+  const navItems = menuFor(role, canAgentChatEditor);
 
   // Phones show up to 5 tabs: the everyday pages, then "More" for the rest.
   const PHONE_PINNED = ['inbox', 'tickets', 'contacts', 'dashboard'];
@@ -1880,6 +1864,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
         />
       ) : (role === 'admin' || canAgentChatEditor) && tab === 'settings' && (role === 'agent' || settingsSection === 'chat-editor') ? (
         <ProjectSettings
+          key={projectId ?? 0}
           projectId={projectId}
           role={role}
           section={role === 'agent' ? 'chat-editor' : settingsSection}
@@ -2019,7 +2004,7 @@ export default function App({ account, onSignedOut, onAccount }: AppProps) {
               />
             )}
 
-            {role === 'admin' && tab === 'reports' && <ReportsPage projectId={projectId} />}
+            {role === 'admin' && tab === 'reports' && <ReportsPage projectId={projectId} storageAsked={storageAsked} />}
 
 
             {role === 'admin' && tab === 'projects' && (

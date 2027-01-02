@@ -104,6 +104,11 @@ class Project(Base):
         JSONVariant, default=dict, nullable=False
     )
 
+    # The project's own limits (see app.services.bot_limits). Missing: the usual one.
+    limits: Mapped[dict[str, Any]] = mapped_column(
+        JSONVariant, default=dict, server_default="{}", nullable=False
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(UTC),

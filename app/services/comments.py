@@ -155,7 +155,18 @@ async def _handle_comment(
             schedule_delay=schedule_delay,
         )
         if started and matched.public_replies:
-            await send_public_reply(token, c.comment_id, random.choice(matched.public_replies))
+            try:
+                await send_public_reply(token, c.comment_id, random.choice(matched.public_replies))
+            except MetaAPIError as exc:  # the DM went out: never try the whole thing again
+                db.add(
+                    ErrorLog(
+                        project_id=project.id,
+                        kind="comment_reply",
+                        ref=c.comment_id,
+                        detail=str(exc),
+                        created_at_ms=now_ms,
+                    )
+                )
         status = "sent" if started else "repeat"
         _record(status, matched.id)
         await db.commit()

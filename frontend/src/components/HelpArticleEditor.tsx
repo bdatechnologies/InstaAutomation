@@ -1308,8 +1308,8 @@ export function HelpArticleEditor({
               <p className="text-sm font-semibold text-white">Version history</p>
               <button type="button" onClick={() => { setHistoryOpen(false); setPreview(null); }} className="p-1.5 rounded-full text-zinc-400 hover:text-white hover:bg-white/[0.07]"><X size={16} /></button>
             </div>
-            <div className="flex-1 min-h-0 flex">
-              <div className="w-[230px] shrink-0 border-r border-white/[0.06] overflow-y-auto no-scrollbar relative p-2 space-y-1">
+            <div className="flex-1 min-h-0 flex max-md:flex-col">
+              <div className="md:w-[230px] max-md:max-h-[35%] shrink-0 max-md:border-b md:border-r border-white/[0.06] overflow-y-auto no-scrollbar relative p-2 space-y-1">
                 <OverlayScrollbar topInset={0} />
                 {versions === null ? (
                   <p className="p-3 text-xs text-zinc-500">Loading…</p>
@@ -1329,7 +1329,7 @@ export function HelpArticleEditor({
                   ))
                 )}
               </div>
-              <div className="flex-1 min-w-0 overflow-y-auto no-scrollbar relative p-6">
+              <div className="flex-1 min-w-0 min-h-0 overflow-y-auto no-scrollbar relative p-4 md:p-6">
                 {preview ? (
                   <>
                     <div className="flex items-center justify-between mb-4">

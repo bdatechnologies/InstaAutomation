@@ -6,7 +6,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from sqlalchemy import inspect, select
+from sqlalchemy import delete, inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +18,7 @@ from app.models.link import TrackedLink
 from app.models.message import Message
 from app.models.project import Project
 from app.models.setting import ErrorLog
+from app.services import bot_limits
 from app.services.alerts import record_send_failure
 from app.services.flow import steps, talk
 from app.services.flow.graph import web_link, whole
@@ -26,6 +27,7 @@ from app.services.meta.client import (
     MetaAPIError,
     MetaButton,
     MetaQuickReply,
+    note_dm,
     send_dm,
     send_private_reply,
 )
@@ -123,6 +125,7 @@ async def start_flow_for_lead(
     *,
     comment_id: str | None = None,
     schedule_delay: ScheduleDelayFn | None = None,
+    to_message: bool = False,
 ) -> bool:
     """Enter a lead into a flow and execute from trigger. False if it didn't start."""
     answered = await begin_flow(
@@ -133,6 +136,7 @@ async def start_flow_for_lead(
         ig_user_id,
         comment_id=comment_id,
         schedule_delay=schedule_delay,
+        to_message=to_message,
     )
     return answered is not None
 
@@ -161,6 +165,7 @@ async def begin_flow(
     comment_id: str | None = None,
     schedule_delay: ScheduleDelayFn | None = None,
     started_at_ms: int | None = None,
+    to_message: bool = False,
 ) -> bool | None:
     """Start a flow for this person. None: it didn't start (they already went through it).
     Otherwise whether it answered them, so the bot knows to stay quiet."""
@@ -230,6 +235,7 @@ async def begin_flow(
         ig_user_id=ig_user_id,
         comment_id=comment_id,
         schedule_delay=schedule_delay,
+        to_message=to_message,
     )
 
 
@@ -322,6 +328,7 @@ KNOWLEDGE_LOG = {
     "suggested": ("Not sure: offered close questions", "wait"),
     "missing": ("Not found in Knowledge", "ok"),
     "failed": ("The answer couldn't be delivered", "error"),
+    "quiet": ("Stopped: a teammate took over", "stop"),
 }
 
 
@@ -340,6 +347,29 @@ def _log_sent(trail: Trail, node: dict[str, Any], asking: bool, waiting: bool) -
         trail.add(node, "Sent")
 
 
+async def _at_limit(
+    db: AsyncSession,
+    project: Project,
+    lead: Lead,
+    trail: Trail,
+    node: dict[str, Any],
+    now_ms: int,
+    nothing_done: bool,
+) -> bool:
+    trail.add(node, "Stopped: the bot answered this person as often as it may in an hour", "stop")
+    if nothing_done:
+        # Most automations run once per person: this one hasn't, so later they still get it.
+        await db.execute(
+            delete(FlowStart).where(
+                FlowStart.flow_id == trail.flow_id,
+                FlowStart.subscriber_id == lead.subscriber_id,
+            )
+        )
+        await db.commit()
+    await bot_limits.reached(db, project, lead, now_ms)
+    return True  # dealt with: the bot must not try as well
+
+
 async def execute_from_node(
     db: AsyncSession,
     flow: Flow,
@@ -351,10 +381,12 @@ async def execute_from_node(
     comment_id: str | None = None,
     schedule_delay: ScheduleDelayFn | None = None,
     in_worker: bool = False,
+    to_message: bool = False,
 ) -> bool:
     """Traverse and execute nodes sequentially until a delay, terminal node, or button wait.
 
     `in_worker`: this runs as the worker's own job, where the knowledge model is available.
+    `to_message`: started by something they wrote, so it counts as one of the bot's answers.
     Returns True if the person got an answer: a message, or being handed to a teammate."""
     project = await db.get(Project, lead.project_id)
     if project is None:
@@ -404,25 +436,29 @@ async def execute_from_node(
             ):
                 trail.add(node, _quiet_reason(lead), "stop")
                 break
+            if to_message and not await bot_limits.take(project, lead):
+                answered = await _at_limit(db, project, lead, trail, node, now_ms, hops == 1)
+                break
+            to_message = False  # counted once, however many messages it sends
             if lead.channel == "whatsapp":
                 from app.services import whatsapp as wa
 
-                blocked = await wa.followup_block(db, project, lead, now_ms)
+                blocked = (
+                    "automatic WhatsApp replies are paused"
+                    if wa.paused(project)
+                    else await wa.followup_block(db, project, lead, now_ms)
+                )
                 if blocked:
                     trail.add(node, f"Stopped: {blocked}", "stop")
-                    break
-            if lead.channel == "email":
-                from app.services.email_inbox import bot_reply_allowed
-
-                if not await bot_reply_allowed(project.id, lead.email or lead.subscriber_id):
-                    trail.add(node, "Stopped: too many automatic emails to this person", "stop")
-                    await talk.needs_person(db, lead)  # they still expect an answer
                     break
             sent, waiting = await _send_chat_message(
                 db, project, lead, flow, current_id, data, now_ms
             )
             if not sent:
-                trail.add(node, "The message couldn't be delivered", "error")
+                if lead.channel == "email" and await bot_limits.state(project, lead):
+                    trail.add(node, "Stopped: too many automatic emails", "stop")
+                else:
+                    trail.add(node, "The message couldn't be delivered", "error")
                 break
             answered = True
             _log_sent(trail, node, asking, waiting)
@@ -439,16 +475,30 @@ async def execute_from_node(
             if not token or not ig_user_id:
                 trail.add(node, "Stopped: Instagram isn't connected", "stop")
                 break
+            # As on the other channels. Someone who comments the keyword does ask for the DM.
+            if lead.status == "blocked" or (
+                used_comment_id is None
+                and (
+                    lead.status != "active"
+                    or (not handed_over and steps.teammate_is_chatting(lead, now_ms))
+                )
+            ):
+                trail.add(node, _quiet_reason(lead), "stop")
+                break
             # Enforce 24h window unless replying to a comment (7-day comment private reply rule)
             if used_comment_id is None and not is_within_24h_window(lead, now_ms):
                 trail.add(node, CLOSED_WINDOW, "stop")
                 break
+            if to_message and not await bot_limits.take(project, lead):
+                answered = await _at_limit(db, project, lead, trail, node, now_ms, hops == 1)
+                break
+            to_message = False
 
             # Hourly cap on automated sends. A comment's private reply already took its slot
             # in handle_comment; every other message (DM, story, welcome, follow-ups) takes one
             # here. When the hour is full, retry this same node shortly instead of dropping it.
             if used_comment_id is None and not await acquire_dm_rate_slot(
-                lead.project_id, get_settings().HOURLY_DM_LIMIT
+                lead.project_id, bot_limits.limit(project, "instagram_hour")
             ):
                 if schedule_delay is None:
                     trail.add(node, "Stopped: the hourly Instagram limit is reached", "stop")
@@ -507,13 +557,25 @@ async def execute_from_node(
 
             mid: str | None = None
             if used_comment_id is not None:
-                mid = await send_private_reply(
-                    token,
-                    ig_user_id,
-                    used_comment_id,
-                    text,
-                    buttons=meta_buttons or None,
-                )
+                await note_dm(ig_user_id, lead.subscriber_id, text)
+                try:
+                    mid = await send_private_reply(
+                        token,
+                        ig_user_id,
+                        used_comment_id,
+                        text,
+                        buttons=meta_buttons or None,
+                    )
+                except MetaAPIError:
+                    # They got nothing, so they haven't been through this automation: the next
+                    # try, or their next comment, must not count as a second time.
+                    await db.execute(
+                        delete(FlowStart).where(
+                            FlowStart.flow_id == flow.id,
+                            FlowStart.subscriber_id == lead.subscriber_id,
+                        )
+                    )
+                    raise
                 used_comment_id = None  # Private reply can only be used once per comment
             else:
                 try:
@@ -548,7 +610,23 @@ async def execute_from_node(
                             created_at_ms=now_ms,
                         )
                     )
-                    await db.commit()
+                    got_some = await db.scalar(
+                        select(FlowSend.id)
+                        .where(
+                            FlowSend.flow_id == flow.id,
+                            FlowSend.subscriber_id == lead.subscriber_id,
+                            FlowSend.status == "sent",
+                        )
+                        .limit(1)
+                    )
+                    if got_some is None:  # they got nothing: it may start again for them
+                        await db.execute(
+                            delete(FlowStart).where(
+                                FlowStart.flow_id == flow.id,
+                                FlowStart.subscriber_id == lead.subscriber_id,
+                            )
+                        )
+                    await talk.needs_person(db, lead)
                     await record_send_failure(str(exc))
                     break
 
@@ -614,6 +692,10 @@ async def execute_from_node(
                 quiet = lead.status != "active" or steps.teammate_is_chatting(lead, now_ms)
                 trail.add(node, _quiet_reason(lead) if quiet else CLOSED_WINDOW, "stop")
                 break
+            if to_message and not await bot_limits.take(project, lead):
+                answered = await _at_limit(db, project, lead, trail, node, now_ms, hops == 1)
+                break
+            to_message = False
             if not in_worker:
                 # Only the worker has the knowledge model: it carries on from this same step.
                 run = FlowRun(
@@ -642,6 +724,9 @@ async def execute_from_node(
             if outcome == "failed":
                 await talk.needs_person(db, lead)
                 break
+            if outcome == "quiet":
+                answered = True  # by the teammate who took over meanwhile
+                break
             answered = True
             if outcome == "suggested":
                 break  # waiting for them to pick a question
@@ -653,6 +738,9 @@ async def execute_from_node(
             if next_id is None:
                 trail.add(None, "Finished")
             else:
+                if to_message and not await bot_limits.take(project, lead):
+                    answered = await _at_limit(db, project, lead, trail, node, now_ms, hops == 1)
+                    break
                 trail.add(node, f"Waiting {steps.duration(delay_seconds)}", "wait")
                 run = FlowRun(
                     flow_id=flow.id,

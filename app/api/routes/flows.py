@@ -26,6 +26,7 @@ from app.services.flow.dryrun import DryRun
 from app.services.flow.graph import clean_graph, endless
 from app.services.flow.history import runs
 from app.services.flow.templates import BY_ID, TEMPLATES, unfilled
+from app.services.media.cleanup import files_in, schedule_media_cleanup
 from app.services.notifications import project_usernames
 from app.services.tickets import CATEGORIES, ticket_settings
 
@@ -481,6 +482,7 @@ async def flow_history(
 )
 async def delete_flow(
     flow_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> None:
@@ -490,5 +492,7 @@ async def delete_flow(
     )
     if flow is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Flow not found")
+    media = files_in(flow.draft_graph, flow.published_graph)
     await db.delete(flow)
     await db.commit()
+    await schedule_media_cleanup(getattr(request.app.state, "arq", None), media)

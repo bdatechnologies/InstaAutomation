@@ -15,6 +15,10 @@ logger = logging.getLogger(__name__)
 DOCUMENT_TYPES = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "txt", "zip"}
 
 
+# The free Cloudinary plan takes no bigger documents (frontend/src/outbox.ts says the same).
+MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
+
+
 class AttachmentError(ValueError):
     """A file that can't be sent; the message is shown to the person."""
 
@@ -39,11 +43,13 @@ async def store_attachment(
     files with their own name and extension: free accounts block viewing PDFs uploaded as
     images.
     """
-    if len(content) > max_bytes:
-        raise AttachmentError(f"File is bigger than {max_bytes // (1024 * 1024)} MB.")
     name = (filename or "file").replace("\\", "/").rsplit("/", 1)[-1][:200]
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
     kind = content_type or ""
+    if not kind.startswith(("image/", "video/", "audio/")):
+        max_bytes = min(max_bytes, MAX_DOCUMENT_BYTES)
+    if len(content) > max_bytes:
+        raise AttachmentError(f"This file is bigger than {max_bytes // (1024 * 1024)} MB.")
     public_id: str | None = None
     if kind.startswith("image/"):
         res_type, media_type = "image", "image"

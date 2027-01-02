@@ -1,13 +1,20 @@
 """Bells and phone pop-ups reach only people who can open that project and that chat."""
 
+import pytest
 from httpx import AsyncClient
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.inbox_team import InboxTeam
 from app.models.lead import Lead
+from app.models.notification import Notification
 from app.models.project import Project
 from app.models.push import PushSubscription
+from app.models.ticket import Ticket
+from app.services.bot.ticket_flow import reopen_by_customer
 from app.services.notifications import add_notifications, project_usernames
 from app.services.push import project_recipients
+from app.services.tickets import create_ticket, display_id, now_ms, on_customer_message, set_status
 from tests.test_chat_access import PW, _admin, _login, _setup
 
 ALL = ["admin", "boss", "maya", "nina", "off", "ravi", "tara"]
@@ -135,3 +142,134 @@ async def test_bell_can_show_one_project(api_client: AsyncClient, db_session: As
     # Asking for a project that isn't yours shows nothing.
     await _login(api_client, "nina")
     assert await bell(f"?project_id={project.id}&current={project.id}") == (0, 0, 0)
+
+
+async def _bells(db: AsyncSession, sid: str) -> dict[str, str]:
+    """Who has a ticket alert for this chat, and what it says."""
+    rows = await db.scalars(
+        select(Notification).where(Notification.kind == "ticket", Notification.subscriber_id == sid)
+    )
+    return {n.username: n.title for n in rows}
+
+
+async def _new_ticket(db: AsyncSession, project: Project, actor: str = "customer") -> str:
+    lead = Lead(project_id=project.id, subscriber_id="web:new", channel="web", first_name="Asha")
+    db.add(lead)
+    await db.commit()
+    return await _ticket_for(db, project, lead, actor)
+
+
+async def _ticket_for(db: AsyncSession, project: Project, lead: Lead, actor: str) -> str:
+    ticket = await create_ticket(
+        db, project, lead, subject="Can't log in", source="customer", actor=actor, at_ms=now_ms()
+    )
+    return f"New ticket #{display_id(ticket)}"
+
+
+async def test_new_ticket_without_team_or_person_rings_for_admins_and_managers(
+    api_client: AsyncClient, db_session: AsyncSession
+) -> None:
+    project, _, _ = await _people(api_client, db_session)
+    title = await _new_ticket(db_session, project)
+    assert await _bells(db_session, "web:new") == {"admin": title, "boss": title, "maya": title}
+
+
+async def test_new_ticket_made_by_an_admin_does_not_ring_for_them(
+    api_client: AsyncClient, db_session: AsyncSession
+) -> None:
+    project, _, _ = await _people(api_client, db_session)
+    title = await _new_ticket(db_session, project, "agent:boss")
+    assert await _bells(db_session, "web:new") == {"admin": title, "maya": title}
+
+
+async def test_new_ticket_in_a_persons_chat_rings_for_that_person(
+    api_client: AsyncClient, db_session: AsyncSession
+) -> None:
+    project, _, _ = await _people(api_client, db_session)
+    lead = Lead(
+        project_id=project.id, subscriber_id="web:new", channel="web",
+        metadata_json={"assigned_to": "ravi"},
+    )
+    db_session.add(lead)
+    await db_session.commit()
+    title = await _ticket_for(db_session, project, lead, "customer")
+    assert await _bells(db_session, "web:new") == {"ravi": title + " in your chat"}
+
+
+async def test_new_ticket_rings_for_admins_when_nobody_else_can_get_it(
+    api_client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The person was switched off, or the team has nobody in it: it must not go unseen."""
+    project, _, _ = await _people(api_client, db_session)
+    empty = InboxTeam(project_id=project.id, name="Empty", members=[], created_at_ms=1)
+    db_session.add(empty)
+    await db_session.commit()
+    for sid, meta in (("web:off", {"assigned_to": "off"}), ("web:empty", {"team_id": empty.id})):
+        lead = Lead(project_id=project.id, subscriber_id=sid, channel="web", metadata_json=meta)
+        db_session.add(lead)
+        await db_session.commit()
+        await _ticket_for(db_session, project, lead, "customer")
+        assert set(await _bells(db_session, sid)) == {"admin", "boss", "maya"}, sid
+
+
+async def test_new_ticket_rings_once_for_the_team_and_the_chats_person(
+    api_client: AsyncClient, db_session: AsyncSession
+) -> None:
+    project, _, _ = await _people(api_client, db_session)
+    team = InboxTeam(project_id=project.id, name="Care", members=["tara", "ravi"], created_at_ms=1)
+    db_session.add(team)
+    await db_session.commit()
+    for sid, person, expected in (
+        ("web:in", "ravi", {"tara", "ravi"}), ("web:out", "maya", {"tara", "ravi", "maya"}),
+    ):
+        lead = Lead(project_id=project.id, subscriber_id=sid, channel="web",
+                    metadata_json={"team_id": team.id, "assigned_to": person})
+        db_session.add(lead)
+        await db_session.commit()
+        await _ticket_for(db_session, project, lead, "customer")
+        names = (await db_session.scalars(
+            select(Notification.username).where(Notification.subscriber_id == sid)
+        )).all()
+        assert sorted(names) == sorted(expected), sid
+
+
+@pytest.mark.parametrize("how", ["button", "message"])
+async def test_a_ticket_the_customer_reopens_rings_for_the_same_people(
+    api_client: AsyncClient, db_session: AsyncSession, how: str
+) -> None:
+    project, _, _ = await _people(api_client, db_session)
+    team = InboxTeam(project_id=project.id, name="Care", members=["tara"], created_at_ms=1)
+    db_session.add(team)
+    await db_session.commit()
+    for sid, meta, expected in (
+        ("web:free", {}, {"admin": "", "boss": "", "maya": ""}),
+        ("web:ravis", {"assigned_to": "ravi"}, {"ravi": " in your chat"}),
+        ("web:care", {"team_id": team.id}, {"tara": " for Care"}),
+    ):
+        lead = Lead(project_id=project.id, subscriber_id=sid, channel="web", metadata_json=meta)
+        db_session.add(lead)
+        await db_session.commit()
+        await _ticket_for(db_session, project, lead, "customer")
+        ticket = (
+            await db_session.scalars(select(Ticket).where(Ticket.subscriber_id == sid))
+        ).one()
+        await set_status(db_session, ticket, "resolved", "agent:boss", now_ms())
+        await db_session.execute(delete(Notification))
+        await db_session.commit()
+        if how == "button":
+            await reopen_by_customer(db_session, project, lead, display_id(ticket), now_ms())
+        else:
+            await on_customer_message(db_session, project.id, sid, now_ms())
+            await db_session.commit()
+        assert ticket.status == "open"
+        title = f"Ticket #{display_id(ticket)} reopened"
+        assert await _bells(db_session, sid) == {w: title + t for w, t in expected.items()}
+        # Writing again, or tapping twice, changes nothing more.
+        await on_customer_message(db_session, project.id, sid, now_ms())
+        await db_session.commit()
+        rows = await db_session.scalars(
+            select(Notification).where(
+                Notification.kind == "ticket", Notification.subscriber_id == sid
+            )
+        )
+        assert len(rows.all()) == len(expected)

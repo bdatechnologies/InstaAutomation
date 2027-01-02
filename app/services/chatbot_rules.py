@@ -15,7 +15,8 @@ from app.models.chatbot_rule_stat import ChatbotRuleStat
 from app.models.inbox_team import InboxTeam
 from app.models.lead import Lead, LeadTag
 from app.models.project import Project
-from app.services.bot.respond import BOT_PAUSE_MS, deliver_bot_message
+from app.services import bot_limits
+from app.services.bot.respond import BOT_PAUSE_MS, deliver_bot_message, person_owes_reply
 from app.services.conversations import keep_notes, lock_lead
 from app.services.notifications import add_notifications, contact_name
 
@@ -176,13 +177,16 @@ async def apply_chatbot_rules(
 ) -> dict[str, Any]:
     """Run the visual automations, then the simple rules, for a message or ticket. When an
     automation answered, the rules still tag and assign but don't send a second reply."""
+    from app.services import whatsapp
     from app.services.flow.chat import run_chat_flows
 
-    answered = await run_chat_flows(
+    # "Pause automatic replies" on WhatsApp: rules still tag and assign, nothing is sent.
+    paused = lead.channel == "whatsapp" and whatsapp.paused(project)
+    answered = not paused and await run_chat_flows(
         db, project, lead, trigger=trigger, text=text, now_ms=now_ms, new_topic=new_topic
     )
     result = await _apply_rules(
-        db, project, lead, trigger=trigger, text=text, now_ms=now_ms, answered=answered
+        db, project, lead, trigger=trigger, text=text, now_ms=now_ms, answered=answered or paused
     )
     return {**result, "skip_ai": result["skip_ai"] or answered}
 
@@ -221,6 +225,7 @@ async def _apply_rules(
     added_tags: list[str] = []
     new_notes: list[dict[str, Any]] = []
     reply_texts: list[str] = []
+    answering: list[str] = []
 
     for rule in rules:
         if not rule.get("enabled"):
@@ -266,11 +271,21 @@ async def _apply_rules(
             meta_changed = True
         if rule["auto_reply"] and not human_handling and not answered:
             reply_texts.append(rule["auto_reply"])
+            if not rule["internal_note"]:
+                answering.append(rule["id"])
             skip_ai = True
 
     if not matched_ids:
         await db.commit()  # release the lock
         return {"matched": [], "skip_ai": False}
+
+    # A message counts as one of the bot's answers; a ticket they raised doesn't.
+    at_limit = bool(
+        reply_texts and trigger != "ticket_raised" and not await bot_limits.take(project, lead)
+    )
+    if at_limit:
+        reply_texts = []
+        fired = [r for r in fired if r not in answering]  # said later, when it may again
 
     moved = None
     if meta_changed:
@@ -315,8 +330,11 @@ async def _apply_rules(
             )
             await db.commit()
 
+    if at_limit:
+        await bot_limits.reached(db, project, lead, now_ms)
     for reply in reply_texts:
-        await deliver_bot_message(db, project, lead, reply, now_ms)
+        if not await deliver_bot_message(db, project, lead, reply, now_ms):
+            await person_owes_reply(db, project, lead)  # it didn't go out: they still wait
 
     event_payload: dict[str, Any] = {
         "needs_human": lead.needs_human,

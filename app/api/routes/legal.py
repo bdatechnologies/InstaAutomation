@@ -21,7 +21,8 @@ from app.core.database import get_db
 from app.models.lead import Lead
 from app.models.project import Project
 from app.services.audit import record
-from app.services.conversations import delete_conversation, schedule_media_cleanup
+from app.services.conversations import delete_conversation
+from app.services.media.cleanup import schedule_media_cleanup
 
 router = APIRouter(tags=["legal"])
 

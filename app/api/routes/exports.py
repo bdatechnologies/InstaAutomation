@@ -23,11 +23,11 @@ from app.services.audit import audited
 from app.services.chat_access import lead_visible
 from app.services.chat_rounds import period_start_ms
 from app.services.contact_list import Channel, Moment, matching
+from app.services.conversations import whole_chat
 
 router = APIRouter(prefix="/api/exports", tags=["exports"])
 
 TAG_SPLIT = "\x1f"  # tags may have commas
-MAX_TRANSCRIPT_MESSAGES = 5_000
 WHO = {"lead": "Customer", "bot": "Bot", "agent": "Team"}
 CHANNEL = {"web": "Chatbot", "instagram": "Instagram", "email": "Email", "whatsapp": "WhatsApp", "telegram": "Telegram"}
 
@@ -265,6 +265,13 @@ async def export_chats(
     return _csv_file(out.getvalue(), f"{_slug(project)}-chats-last-{days}-days.csv")
 
 
+def _file_url(attachment: Any) -> str | None:
+    """The link of a file: Instagram's keep it one level deeper."""
+    if not isinstance(attachment, dict):
+        return None
+    return attachment.get("url") or (attachment.get("payload") or {}).get("url")
+
+
 @router.get(
     "/transcript/{subscriber_id}.txt",
     dependencies=[Depends(audited("Downloaded transcript"))],
@@ -281,15 +288,18 @@ async def export_transcript(
     )
     if lead is None or not lead_visible(project, lead):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat not found")
-    msgs = (
-        await db.scalars(
-            select(Message)
-            .where(Message.project_id == project.id, Message.subscriber_id == subscriber_id)
-            .order_by(Message.id)
-            .limit(MAX_TRANSCRIPT_MESSAGES)
-        )
-    ).all()
+    chats = whole_chat(lead)
     customer = _name(lead)
+    # In a chat that others were merged into, each message keeps the name it was written under.
+    names = {
+        p.subscriber_id: _name(p)
+        for p in await db.execute(
+            select(Lead.subscriber_id, Lead.first_name, Lead.username).where(
+                Lead.project_id == project.id, Lead.subscriber_id.in_(chats)
+            )
+        )
+        if p.first_name or p.username
+    }
     sign = "+" if tz_offset_min >= 0 else "-"
     tz = f"UTC{sign}{abs(tz_offset_min) // 60:02d}:{abs(tz_offset_min) % 60:02d}"
     lines = [
@@ -298,15 +308,36 @@ async def export_transcript(
         f"Exported {_local(int(time.time() * 1000), tz_offset_min)} ({tz})",
         "",
     ]
-    for m in msgs:
-        who = customer if m.role == "lead" else (m.author or WHO.get(m.role, m.role))
-        if m.role == "bot":
-            who = "Bot"
-        body = m.text or ""
-        for a in m.attachments or []:
-            if isinstance(a, dict) and a.get("url"):
-                body += f"{chr(10) if body else ''}[{a.get('type') or 'file'}] {a['url']}"
-        lines.append(f"[{_local(m.created_at_ms, tz_offset_min)}] {who}: {body}")
+
+    def write(msgs: Any) -> None:
+        for m in msgs:
+            if m.role == "lead":
+                who = names.get(m.subscriber_id, customer)
+            else:
+                who = "Bot" if m.role == "bot" else (m.author or WHO.get(m.role, m.role))
+            body = m.text or ""
+            for a in m.attachments or []:
+                url = _file_url(a)
+                if url:
+                    body += f"{chr(10) if body else ''}[{a.get('type') or 'file'}] {url}"
+            lines.append(f"[{_local(m.created_at_ms, tz_offset_min)}] {who}: {body}")
+
+    # A bit at a time, like the other downloads: a chat can go on for years.
+    found = await db.stream(
+        select(
+            Message.subscriber_id,
+            Message.role,
+            Message.author,
+            Message.text,
+            Message.attachments,
+            Message.created_at_ms,
+        )
+        .where(Message.project_id == project.id, Message.subscriber_id.in_(chats))
+        .order_by(Message.created_at_ms, Message.id)
+        .execution_options(yield_per=1000)
+    )
+    async for msgs in found.partitions():
+        await asyncio.to_thread(write, msgs)
     safe = _ascii_slug(customer) or "visitor"
     filename = f"chat-{safe}.txt"
     return Response(

@@ -54,6 +54,7 @@ from app.models.project import Project
 from app.models.setting import AppSetting
 from app.models.team import ProjectMember, TeamUser
 from app.models.ticket import Ticket
+from app.services import bot_limits, photo_limits
 from app.services import custom_fields as cf
 from app.services import tickets as ticket_svc
 from app.services.audit import audited
@@ -63,10 +64,12 @@ from app.services.chat_access import (
     lead_visible,
     team_only_scopes,
     ticket_visible,
+    tickets_seen,
     visible_clause,
 )
 from app.services.chat_routing import waiting_since_many
 from app.services.chat_summary import rewrite_reply, summarize_chat
+from app.services.contact_list import phone_digits, phone_matches
 from app.services.conversations import (
     BLOCKED,
     MAX_NOTES,
@@ -74,18 +77,19 @@ from app.services.conversations import (
     STATUSES,
     apply_status,
     delete_conversation,
+    delete_files,
     give_tag,
     keep_notes,
     lock_lead,
     publish_status,
     reopen_on_message,
-    schedule_media_cleanup,
     written_notes,
 )
 from app.services.email import email_configured
 from app.services.flow.engine import WINDOW_24H_MS, is_within_24h_window
 from app.services.geo import locate_ip
 from app.services.handover import chat_owner
+from app.services.media.cleanup import schedule_media_cleanup
 from app.services.meta.client import MetaAPIError, send_dm
 from app.services.notifications import add_notifications, contact_name, project_usernames
 from app.services.push import send_mention_push
@@ -132,6 +136,8 @@ class ManualReplyRequest(BaseModel):
     bcc: list[str] | None = Field(default=None, max_length=20)
     # A published Help Center article, sent as a card the visitor can open in the chat.
     article_id: int | None = None
+    # Website chats: ask the visitor for a photo, PDF or video. They get a card to add it with.
+    ask_file: Literal["photo", "pdf", "video"] | None = None
     # The Inbox's own id for this reply: trying again with the same one never sends it twice.
     client_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]{8,64}$")
     # Quote / Reply to a specific message (by DB id or provider mid).
@@ -262,6 +268,9 @@ def _normalize_attachments(
     return normalized
 
 
+ASKED_FOR = {"photo": "Asked for a photo", "pdf": "Asked for a PDF", "video": "Asked for a video"}
+
+
 def _preview(message: Any) -> str:
     """The thread list's last-message line: the text, or what was attached."""
     if (message.text or "").strip():
@@ -269,6 +278,8 @@ def _preview(message: Any) -> str:
     for item in message.attachments or []:
         if isinstance(item, dict) and item.get("type") == "article":
             return f"📖 {item.get('title') or 'Article'}"
+        if isinstance(item, dict) and item.get("type") == "ask_file":
+            return ASKED_FOR.get(str(item.get("kind")), "Asked for a file")
         if isinstance(item, dict) and item.get("type") == "image":
             return "📷 Photo"
         if isinstance(item, dict) and item.get("type") in ("file", "video"):
@@ -844,8 +855,10 @@ async def search_conversations(
                     # Only what can be shown as a match. The rest of it (pages visited, the browser)
                     # would use up the 200 with people nobody was looking for.
                     Lead.metadata_json["phone"].as_string().ilike(pattern, escape="\\"),
+                    *phone_matches(query),
                     cast(Lead.metadata_json["notes"], String).ilike(pattern, escape="\\"),
                 ),
+                *visible_clause(project),
             )
             .order_by(desc(Lead.last_inbound_at).nulls_last())
             .limit(200)
@@ -853,12 +866,16 @@ async def search_conversations(
     ).all()
     leads: dict[str, Lead] = {lead.subscriber_id: lead for lead in contacts}
 
+    # Only their own chats count, or other teams' newer messages would use up the 300.
+    seen = visible_clause(project)
+    own_chats = select(Lead.subscriber_id).where(Lead.project_id == project.id, *seen)
     messages = (
         await db.scalars(
             select(Message)
             .where(
                 Message.project_id == project.id,
                 Message.text.ilike(pattern, escape="\\"),
+                *([Message.subscriber_id.in_(own_chats)] if seen else []),
             )
             .order_by(desc(Message.id))
             .limit(300)
@@ -867,7 +884,7 @@ async def search_conversations(
     for m in messages:
         keep(m.subscriber_id, "message", _snippet(m.text, query), m.created_at_ms)
 
-    low = query.lower()
+    low, dialed = query.lower(), phone_digits(query)
     for lead in contacts:
         meta = lead.metadata_json or {}
         for note in meta.get("notes") or []:
@@ -885,7 +902,8 @@ async def search_conversations(
             ("Email", lead.email),
             ("Phone", meta.get("phone")),
         ):
-            if value and low in str(value).lower():
+            same_phone = label == "Phone" and dialed and dialed in re.sub(r"[^0-9]", "", str(value))
+            if value and (low in str(value).lower() or same_phone):
                 keep(lead.subscriber_id, "contact", f"{label}: {value}", lead.last_inbound_at)
                 break
 
@@ -1071,6 +1089,7 @@ async def get_thread(
             "conversation_rating": meta.get("conversation_rating"),
             "pinned_messages": _active_pins(meta, now_ms),
             "starred_messages": _active_stars(meta),
+            "deletes_files": viewer_manages(project),
             "fields": cf.shown_values(
                 meta.get("fields"), cf.definitions(project.custom_fields, "chat")
             ),
@@ -1082,8 +1101,17 @@ async def get_thread(
                 {"subscriber_id": s, "name": n}
                 for s, n in (await _chat_names(db, project.id, merged_from)).items()
             ],
-            "linked_tickets": await _linked_tickets(db, project.id, subscriber_id),
+            "linked_tickets": await _linked_tickets(db, project, subscriber_id),
             "activity": activity,
+            "bot_limit": await bot_limits.state(project, lead),
+            "storage": await photo_limits.chat_storage(
+                db, project.id, [subscriber_id, *merged_from]
+            ),
+            "photos": await photo_limits.photo_state(
+                project, lead, photo_limits.person_of_chat(lead)
+            )
+            if lead.channel == "web"
+            else None,
         },
         "has_more": has_more,
         "scheduled": await thread_scheduled(db, project.id, subscriber_id)
@@ -1380,9 +1408,9 @@ async def _chat_names(db: AsyncSession, project_id: int, subs: list[str]) -> dic
 
 
 async def _linked_tickets(
-    db: AsyncSession, project_id: int, subscriber_id: str
+    db: AsyncSession, project: Project, subscriber_id: str
 ) -> list[dict[str, Any]]:
-    """Tickets from other chats that this chat is linked to."""
+    """Tickets from other chats that this chat is linked to (the ones this teammate may see)."""
     rows = (
         await db.execute(
             select(Ticket, TicketLink.created_at_ms)
@@ -1390,7 +1418,11 @@ async def _linked_tickets(
                 TicketLink,
                 (TicketLink.ticket_id == Ticket.id) & (TicketLink.project_id == Ticket.project_id),
             )
-            .where(TicketLink.project_id == project_id, TicketLink.subscriber_id == subscriber_id)
+            .where(
+                TicketLink.project_id == project.id,
+                TicketLink.subscriber_id == subscriber_id,
+                *tickets_seen(project),
+            )
             .order_by(TicketLink.created_at_ms)
         )
     ).all()
@@ -1519,7 +1551,7 @@ async def link_ticket(
         ))
         await db.commit()
     await publish_inbox_event(project.id, subscriber_id, "lead.updated", {"ticket_link": ticket.id})
-    return await _linked_tickets(db, project.id, subscriber_id)
+    return await _linked_tickets(db, project, subscriber_id)
 
 
 @router.delete("/api/inbox/threads/{subscriber_id}/ticket-links/{ticket_id}")
@@ -1539,7 +1571,7 @@ async def unlink_ticket(
     )
     await db.commit()
     await publish_inbox_event(project.id, subscriber_id, "lead.updated", {"ticket_link": ticket_id})
-    return await _linked_tickets(db, project.id, subscriber_id)
+    return await _linked_tickets(db, project, subscriber_id)
 
 
 def _agent_initials(name: str) -> str:
@@ -1668,7 +1700,19 @@ async def send_manual_reply(
     now_ms = int(time.time() * 1000)
     mid: str | None = None
     text = body.text.strip()
-    if not text and not body.attachment_url and body.article_id is None:
+    if body.ask_file is not None:
+        if lead.channel != "web":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Only website visitors can be asked this way. Write it as a message.",
+            )
+        if not photo_limits.files_on(project):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Files from visitors are turned off in the chatbot settings.",
+            )
+    asked = [photo_limits.new_ask(body.ask_file)] if body.ask_file else []
+    if not text and not body.attachment_url and body.article_id is None and not asked:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Message is empty")
     if len(text) > MAX_REPLY_CHARS:
         raise HTTPException(
@@ -1847,7 +1891,7 @@ async def send_manual_reply(
         role="agent",
         text=text,
         mid=mid,
-        attachments=[a for a in (attachment, article_card) if a],
+        attachments=[*(a for a in (attachment, article_card) if a), *asked],
         reply_to_mid=reply_to_mid,
         author=str(user.get("sub") or "")[:64] or None,
         created_at_ms=now_ms,
@@ -1894,9 +1938,12 @@ async def send_manual_reply(
             "reply_to": reply_to_info,
             "agent": agent_profile,
             # The visitor's widget shows the attachment live (it reads "sources").
-            "sources": [a for a in (attachment, article_card) if a],
+            "sources": [*(a for a in (attachment, article_card) if a), *asked],
         },
     )
+    await photo_limits.on_team_reply(project, lead)
+    if body.ask_file == "video":
+        await photo_limits.open_video_door(asked[0]["ask"])
     if reopened:
         await publish_status(lead)
     # If the visitor doesn't read it within a few minutes, they get it by email.
@@ -2054,21 +2101,11 @@ async def bulk_update_threads(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="Assignee is required"
             )
-        if assignee != get_settings().ADMIN_USERNAME:
-            member_id = await db.scalar(
-                select(TeamUser.id)
-                .join(ProjectMember, ProjectMember.user_id == TeamUser.id)
-                .where(
-                    TeamUser.username == assignee,
-                    TeamUser.is_active.is_(True),
-                    ProjectMember.project_id == project.id,
-                )
+        if assignee not in await project_usernames(db, project.id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unknown or unassigned teammate",
             )
-            if member_id is None:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Unknown or unassigned teammate",
-                )
         assigned_agent = await _agent_profile_by_username(db, assignee)
 
     leads = list(
@@ -2220,8 +2257,20 @@ async def resume_bot(
     meta["bot_took_over_from"] = meta.get("assigned_to") or ""
     lead.metadata_json = meta
     await db.commit()
+    await bot_limits.let_it_answer(project, lead)
     await publish_inbox_event(project.id, subscriber_id, "bot.resumed", {})
     return {"status": "resumed"}
+
+
+@router.post("/api/inbox/threads/{subscriber_id}/bot-limit/reset")
+async def reset_bot_limit(
+    subscriber_id: str,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_inbox_project),
+) -> dict[str, str]:
+    """The bot reached its hourly limit with this person: let it go on."""
+    await bot_limits.let_it_answer(project, await _get_lead(db, project, subscriber_id))
+    return {"status": "ok"}
 
 
 @router.post("/api/inbox/threads/{subscriber_id}/block")
@@ -2237,8 +2286,49 @@ async def block_contact(
     if body.blocked:
         lead.needs_human = False
     await db.commit()
+    await photo_limits.set_blocked(project.id, lead, body.blocked)
     await publish_status(lead)
+    if not body.blocked and lead.channel == "web":
+        # Their other chats, which started blocked because they were.
+        others = await db.scalars(
+            select(Lead).where(
+                Lead.project_id == project.id,
+                Lead.channel == "web",
+                Lead.status == BLOCKED,
+                Lead.metadata_json["person"].as_string() == photo_limits.person_of_chat(lead),
+            )
+        )
+        freed = list(others.all())
+        for other in freed:
+            other.status = "active"
+        await db.commit()
+        for other in freed:
+            await publish_status(other)
     return {"status": lead.status}
+
+
+class PhotoLimitRequest(BaseModel):
+    limit: int = Field(strict=True, ge=0, le=photo_limits.CHAT_PHOTOS_MOST)
+
+
+@router.post("/api/inbox/threads/{subscriber_id}/photos")
+async def set_photo_limit(
+    subscriber_id: str,
+    body: PhotoLimitRequest,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_inbox_project),
+) -> dict[str, Any]:
+    """How many photos this visitor may send in this chat, until it is changed again."""
+    lead = await _get_lead(db, project, subscriber_id)
+    if lead.channel != "web":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Only website chats have a photo limit."
+        )
+    await lock_lead(db, lead)
+    photo_limits.set_chat_limit(project, lead, body.limit)
+    await db.commit()
+    await photo_limits.publish_photos(project, lead)
+    return await photo_limits.photo_state(project, lead, photo_limits.person_of_chat(lead))
 
 
 @router.delete(
@@ -2261,13 +2351,46 @@ async def delete_thread(
             "Close or block it instead.",
         )
     await _get_lead(db, project, subscriber_id)
-    await db.execute(
-        delete(Notification).where(
-            Notification.project_id == project.id, Notification.subscriber_id == subscriber_id
+    media = await delete_conversation(db, project.id, subscriber_id, with_merged=True)
+    await schedule_media_cleanup(getattr(request.app.state, "arq", None), media)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.delete(
+    "/api/inbox/threads/{subscriber_id}/messages/{message_id}/files",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_message_files(
+    subscriber_id: str,
+    message_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_inbox_project),
+    user: dict[str, Any] = Depends(get_current_user),
+) -> Response:
+    """Permanently delete the photos and files of a message. Like deleting a chat, it can't be
+    undone: admins and the project's manager can delete any, others only what they sent."""
+    lead = await _get_lead(db, project, subscriber_id)
+    await lock_lead(db, lead)
+    merged_from = list((lead.metadata_json or {}).get("merged_from") or [])
+    message = await db.scalar(
+        select(Message).where(
+            Message.id == message_id,
+            Message.project_id == project.id,
+            Message.subscriber_id.in_([subscriber_id, *merged_from]),
         )
     )
-    tell_after_commit(db, "bell.read")
-    media = await delete_conversation(db, project.id, subscriber_id)
+    if message is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Already deleted.")
+    mine = message.role == "agent" and message.author == user.get("sub")
+    if not mine and not viewer_manages(project):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only an admin or this project's manager can delete files others sent.",
+        )
+    media = await delete_files(db, lead, message)
+    if media is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Already deleted.")
     await schedule_media_cleanup(getattr(request.app.state, "arq", None), media)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -2291,6 +2414,7 @@ async def add_tag(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found"
             ) from exc
+        await publish_inbox_event(project.id, subscriber_id, "chat.tags", {})
     return {"status": "ok"}
 
 
@@ -2304,14 +2428,18 @@ async def remove_tag(
 ) -> dict[str, str]:
     """Remove a tag from a contact."""
     await _get_lead(db, project, subscriber_id)
-    await db.execute(
-        delete(LeadTag).where(
+    gone = await db.scalar(
+        delete(LeadTag)
+        .where(
             LeadTag.project_id == project.id,
             LeadTag.subscriber_id == subscriber_id,
             LeadTag.tag == tag,
         )
+        .returning(LeadTag.tag)
     )
     await db.commit()
+    if gone is not None:
+        await publish_inbox_event(project.id, subscriber_id, "chat.tags", {})
     return {"status": "ok"}
 
 
@@ -2356,21 +2484,11 @@ async def update_lead_details(
                     meta, None, actor, str(user.get("sub") or ""), int(time.time() * 1000)
                 )
         else:
-            if assignee != get_settings().ADMIN_USERNAME:
-                member_id = await db.scalar(
-                    select(TeamUser.id)
-                    .join(ProjectMember, ProjectMember.user_id == TeamUser.id)
-                    .where(
-                        TeamUser.username == assignee,
-                        TeamUser.is_active.is_(True),
-                        ProjectMember.project_id == project.id,
-                    )
+            if assignee not in await project_usernames(db, project.id):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Unknown or unassigned teammate",
                 )
-                if member_id is None:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail="Unknown or unassigned teammate",
-                    )
             if previous != assignee:
                 await _notify_assigned(db, project, lead, assignee, user)
                 actor = await _name_for_team(db, user)
@@ -2503,6 +2621,10 @@ async def add_note(
             send_mention_push(project.id, subscriber_id, mentions, author, text)
         )
         task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+    else:
+        await publish_inbox_event(
+            project.id, subscriber_id, "note.updated", {"note_id": note["id"]}
+        )
     return note
 
 
@@ -2605,6 +2727,7 @@ async def delete_note(
     meta["notes"] = notes
     lead.metadata_json = meta
     await db.commit()
+    await publish_inbox_event(project.id, subscriber_id, "note.updated", {"note_id": note_id})
     return {"status": "ok"}
 
 
@@ -2687,6 +2810,7 @@ async def pin_message(
     meta["pinned_messages"] = pins
     lead.metadata_json = meta
     await db.commit()
+    await publish_inbox_event(project.id, subscriber_id, "chat.pins", {"pinned_messages": pins})
     return {"pinned_messages": pins}
 
 
@@ -2706,6 +2830,7 @@ async def unpin_message(
     meta["pinned_messages"] = pins
     lead.metadata_json = meta
     await db.commit()
+    await publish_inbox_event(project.id, subscriber_id, "chat.pins", {"pinned_messages": pins})
     return {"pinned_messages": pins}
 
 
@@ -2722,6 +2847,7 @@ async def unpin_all_messages(
     meta["pinned_messages"] = []
     lead.metadata_json = meta
     await db.commit()
+    await publish_inbox_event(project.id, subscriber_id, "chat.pins", {"pinned_messages": []})
     return {"pinned_messages": []}
 
 
@@ -2784,6 +2910,7 @@ async def star_message(
     meta["starred_messages"] = stars
     lead.metadata_json = meta
     await db.commit()
+    await publish_inbox_event(project.id, subscriber_id, "chat.stars", {"starred_messages": stars})
     return {"starred_messages": stars}
 
 
@@ -2802,6 +2929,7 @@ async def unstar_message(
     meta["starred_messages"] = stars
     lead.metadata_json = meta
     await db.commit()
+    await publish_inbox_event(project.id, subscriber_id, "chat.stars", {"starred_messages": stars})
     return {"starred_messages": stars}
 
 
@@ -3015,7 +3143,11 @@ async def notify_agent_typing(
 
 async def _hidden_from(project_id: int, event: dict[str, Any]) -> frozenset[str]:
     """The team-only teammates who don't get this live update: the chat is outside their teams."""
+    if event.get("type") == "agent.away":
+        return frozenset()  # about a teammate, not about a chat
     sid = event.get("subscriber_id")
+    data = event.get("data") or {}
+    ticket = data if event.get("type") == "ticket.updated" else {}
     async with AsyncSessionLocal() as db:
         scopes = await team_only_scopes(db, project_id)
         if not scopes:
@@ -3027,7 +3159,26 @@ async def _hidden_from(project_id: int, event: dict[str, Any]) -> frozenset[str]
             if isinstance(sid, str)
             else None
         )
-        return frozenset(name for name, scope in scopes.items() if not scope.allows(lead))
+        return frozenset(
+            name
+            for name, scope in scopes.items()
+            if not scope.allows(lead)
+            # The same rule as `ticket_visible`.
+            and ticket.get("assignee") != name
+            and ticket.get("team_id") not in scope.team_ids
+        )
+
+
+def _moved_away(event: dict[str, Any]) -> str | None:
+    """What someone who may not see the chat is told when it is given to a team or a person: only
+    that it changed. If it was theirs until now, it leaves their list."""
+    if event.get("type") != "lead.updated":
+        return None
+    if not {"team_id", "assigned_to"} & set(event.get("data") or {}):
+        return None
+    return json.dumps(
+        {"type": "lead.updated", "subscriber_id": event.get("subscriber_id"), "data": {}}
+    )
 
 
 async def _ws_access(session: str, pid: int) -> int | None:
@@ -3071,11 +3222,15 @@ async def inbox_websocket(websocket: WebSocket) -> None:
 
     await websocket.accept()
 
-    agent_name = str(payload.get("sub") or "") if payload.get("role") == "agent" else None
+    # Not by the role in the cookie: an admin may be a team-only teammate since they signed in.
+    username = str(payload.get("sub") or "")
 
     async def forward(event: LiveEvent) -> None:
         # Asked once per update, not once per open tab: with 80 tabs, updates came seconds late.
-        if agent_name and agent_name in await event.once(lambda: _hidden_from(pid, event)):
+        if username in await event.once(lambda: _hidden_from(pid, event)):
+            told = _moved_away(event)
+            if told:
+                await websocket.send_text(told)
             return
         await websocket.send_text(event.raw)
 

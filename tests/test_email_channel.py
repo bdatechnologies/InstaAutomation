@@ -14,8 +14,9 @@ from app.models.flow import Flow
 from app.models.lead import Lead
 from app.models.message import Message
 from app.models.project import Project
+from app.services import bot_limits, email_inbox
 from app.services import email_channel as mail
-from app.services import email_inbox
+from app.services.bot.engine import BotReply
 from app.services.bot.respond import deliver_bot_message
 from tests.test_chat_flows import _graph, _msg
 
@@ -301,12 +302,17 @@ async def test_bot_email_replies_are_capped(
     db_session: AsyncSession, fake_redis: fakeredis.aioredis.FakeRedis
 ) -> None:
     p = await _project(db_session, bot=True)
-    with patch("app.services.bot.respond.run_bot", new=AsyncMock()) as run_bot:
+    reply = BotReply("answer", "It is on its way.", 1.0, "qa")
+    with (
+        patch("app.services.bot.respond.answer", new=AsyncMock(return_value=reply)) as asked,
+        patch.object(mail, "send", new=AsyncMock()) as send,
+    ):
         for i in range(8):
             parsed = mail.parse_email(_raw(subject=f"Question {i}", msg_id=f"<q{i}@x>"))
             assert parsed is not None
             await email_inbox.import_email(db_session, p, parsed, bot_on=True)
-    assert run_bot.await_count == email_inbox.BOT_REPLIES_PER_SENDER_PER_HOUR
+    most = bot_limits.LIMITS["email_person_hour"].default
+    assert (send.await_count, asked.await_count) == (most, most)  # nor is an answer looked up
     # Every email still reaches the team.
     count = len((await db_session.scalars(select(Message).where(Message.role == "lead"))).all())
     assert count == 8
@@ -526,9 +532,10 @@ async def test_a_new_topic_is_not_the_answer_to_an_automation(
         again = {"id": "t", "type": "trigger", "data": {"channels": ["email"], "repeat": True}}
         flow.published_graph = {**graph, "nodes": [again, *graph["nodes"][1:]]}
         await db_session.commit()
-        with patch("app.services.email_inbox.bot_reply_allowed", new=AsyncMock(return_value=False)):
+        p.limits = {"email_person_hour": 2}
+        with patch("app.services.flow.engine.TOO_SOON_MS", 0):
             await _receive(subject="Again", body="refund please", msg_id="<d@x>")
-        assert (len(sent), lead.needs_human) == (2, True)
+        assert (len(sent), lead.needs_human, bot.await_count) == (2, True, 1)
 
 
 def test_powered_by_is_apart_from_the_message_in_a_preview() -> None:

@@ -56,7 +56,9 @@ async def receive_webhook(
 
     now_ms = int(time.time() * 1000)
     arq_pool = getattr(request.app.state, "arq", None)
-    if arq_pool is not None:
-        await arq_pool.enqueue_job("process_webhook_payload", payload, now_ms)
+    if arq_pool is None:
+        # Not "ok": Meta then sends it again later, instead of it being lost.
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
+    await arq_pool.enqueue_job("process_webhook_payload", payload, now_ms)
 
     return {"status": "ok"}

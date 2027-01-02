@@ -126,7 +126,8 @@ function Panel({
   onChat: (subscriberId: string) => void;
 }) {
   const [text, setText] = useState('');
-  const [hits, setHits] = useState<{ q: string; list: Hit[] }>({ q: '', list: [] });
+  const [hits, setHits] = useState<{ q: string; list: Hit[]; failed?: boolean }>({ q: '', list: [] });
+  const [tries, setTries] = useState(0);
   const [at, setAt] = useState(0);
   const [height, setHeight] = useState<number | undefined>();
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -142,10 +143,14 @@ function Panel({
     let stale = false;
     const timer = window.setTimeout(() => {
       void api(`/api/inbox/search?q=${encodeURIComponent(q)}`)
-        .then((r) => (r.ok ? r.json() : []))
-        .catch(() => [])
-        .then((list: Hit[]) => {
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null)
+        .then((list: Hit[] | null) => {
           if (stale) return;
+          if (!list) {
+            setHits({ q, list: [], failed: true });
+            return;
+          }
           // Someone's name first, then what was said.
           const named = (h: Hit) => Number(startsAWord(`${h.first_name ?? ''} ${h.username ?? ''}`, q));
           setHits({ q, list: [...list].sort((a, b) => named(b) - named(a)).slice(0, 8) });
@@ -155,7 +160,12 @@ function Panel({
       stale = true;
       window.clearTimeout(timer);
     };
-  }, [q]);
+  }, [q, tries]);
+  const failed = q.length >= 2 && !waiting && !!hits.failed;
+  const retry = () => {
+    setHits({ q: '', list: [] });
+    setTries((n) => n + 1);
+  };
 
   const foundPages = useMemo(
     () => (q ? pages.filter((p) => startsAWord(p.label, q) || (p.group && startsAWord(p.group, q))) : pages),
@@ -190,6 +200,7 @@ function Panel({
     else if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
       // Still looking for this word: don't open what belonged to the last one.
       if (total && !(waiting && active >= foundPages.length)) pick(active);
+      else if (failed) retry();
     } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       if (total) setAt((active + (e.key === 'ArrowDown' ? 1 : total - 1)) % total);
     } else if (e.key !== 'Tab') return;
@@ -270,7 +281,14 @@ function Panel({
                 </span>
               </div>
             ))}
-            {total === 0 && (
+            {failed ? (
+              <div role="status" className="py-5 text-center text-[13px] text-zinc-400">
+                Couldn’t search the customers.{' '}
+                <button type="button" onClick={retry} className="text-sky-300 hover:text-sky-200">
+                  Try again
+                </button>
+              </div>
+            ) : total === 0 && (
               <div className="py-9 text-center text-[13px] text-zinc-500">
                 {waiting ? 'Searching…' : `Nothing matches “${text.trim()}”`}
               </div>

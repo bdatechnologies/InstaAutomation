@@ -17,8 +17,8 @@ from app.models.lead import Lead
 from app.models.message import Message
 from app.models.project import Project
 from app.models.team import TeamUser
+from app.services import bot_limits, email_channel, email_inbox, email_tracking, reply_email
 from app.services import email as email_svc
-from app.services import email_channel, email_inbox, email_tracking, reply_email
 from app.services.bot.respond import deliver_bot_message
 from app.workers import tasks
 from tests.test_chat_flows import NOW, _graph, _msg, _say, _setup
@@ -438,7 +438,7 @@ async def test_the_answer_to_an_email_reply_goes_back_by_email(
     assert len(asked) == 1 and len(sent) == 3
     for n in range(8):
         await _email_in(db_session, p, "asha@example.com", ref, f"Loop {n}", bot_on=True)
-    assert len(sent) == 2 + email_inbox.BOT_REPLIES_PER_SENDER_PER_HOUR
+    assert len(sent) == 2 + bot_limits.LIMITS["email_person_hour"].default
 
 
 async def test_send_email_returns_the_ids_a_reply_can_use(monkeypatch: pytest.MonkeyPatch) -> None:

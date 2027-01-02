@@ -41,6 +41,8 @@ class TeamIn(BaseModel):
 class TeamPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=40)
     members: list[str] | None = Field(default=None, max_length=100)
+    # Who was in the team when the screen opened it: only what was changed there is saved.
+    members_seen: list[str] | None = Field(default=None, max_length=100)
     icon: str | None = Field(default=None, pattern=ICON_PATTERN)
     color: str | None = Field(default=None, pattern=COLOR_PATTERN)
     grant_access: list[str] = Field(default_factory=list, max_length=100)
@@ -269,7 +271,13 @@ async def update_team(
         team.name = name
     if body.members is not None:
         await _grant_access(db, project, user, body.grant_access, body.members)
-        team.members = await _clean_members(db, project, body.members)
+        members = body.members
+        if body.members_seen is not None:
+            now = team.members or []  # a teammate may have changed it meanwhile
+            members = [m for m in members if m in now or m not in body.members_seen] + [
+                m for m in now if m not in body.members_seen
+            ]
+        team.members = await _clean_members(db, project, members)
     if "icon" in body.model_fields_set:
         team.icon = body.icon
     if "color" in body.model_fields_set:

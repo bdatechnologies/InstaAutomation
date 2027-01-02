@@ -15,6 +15,7 @@ import {
   Workflow,
 } from 'lucide-react';
 import { PageShapes } from './Skeleton';
+import { readWork, useKeepOnLeave, workKey } from '../keptWork';
 import {
   api,
   jsonBody,
@@ -241,6 +242,33 @@ function newRule(): ChatbotRule {
   };
 }
 
+interface KeptRules {
+  rules: ChatbotRule[];
+  before: ChatbotRule[];
+}
+
+function rulesOf(project: ProjectDetail): ChatbotRule[] {
+  const list = project.widget_settings?.chatbot_rules;
+  return Array.isArray(list) ? list : [];
+}
+
+function hasAction(r: ChatbotRule): boolean {
+  return Boolean(
+    r.add_tag?.trim() ||
+      r.assign_to?.trim() ||
+      r.assign_team ||
+      r.auto_reply?.trim() ||
+      r.internal_note?.trim() ||
+      r.hand_off,
+  );
+}
+
+/** Why a rule can't be saved yet: the server leaves out one that could never do anything. */
+function missingIn(r: ChatbotRule): string {
+  if (r.trigger === 'message_contains' && !r.keywords.trim()) return 'Add a keyword, so this rule knows when to run.';
+  return hasAction(r) ? '' : 'Choose what this rule does: add a tag, assign it, reply, leave a note or hand off.';
+}
+
 export function ChatbotAutomationsPage({
   projectId,
   section,
@@ -278,7 +306,18 @@ export function ChatbotAutomationsPage({
         .catch(() => undefined),
     { gap: 10_000 },
   );
-  const [rules, setRules] = useState<ChatbotRule[]>([]);
+  // Rules that weren't saved when the page was left are there on coming back.
+  const storeKey = workKey('chatbot-rules', projectId);
+  const [kept] = useState(() => readWork<KeptRules>(storeKey));
+  const [rules, setRules] = useState<ChatbotRule[]>(kept?.rules ?? []);
+  /** The rules as this page got them, or last saved them. */
+  const [savedRules, setSavedRules] = useState<ChatbotRule[]>(kept?.before ?? []);
+  const rulesDirty = JSON.stringify(rules) !== JSON.stringify(savedRules);
+  const whileSaving = useKeepOnLeave<KeptRules>(storeKey, () => (rulesDirty ? { rules, before: savedRules } : null));
+  const rulesNow = useRef(rules);
+  rulesNow.current = rules;
+  const [checked, setChecked] = useState(false); // Save was pressed: say what is missing
+  const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<'rules' | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -307,8 +346,10 @@ export function ChatbotAutomationsPage({
         if (cancelled) return;
         if (proj) {
           setProject(proj);
-          const ws = proj.widget_settings || {};
-          setRules(Array.isArray(ws.chatbot_rules) ? ws.chatbot_rules : []);
+          if (!kept) {
+            setRules(rulesOf(proj));
+            setSavedRules(rulesOf(proj));
+          }
         } else {
           setError('Could not load chatbot automation settings.');
         }
@@ -320,42 +361,41 @@ export function ChatbotAutomationsPage({
     return () => {
       cancelled = true;
     };
-  }, [projectId]);
+  }, [projectId, kept]);
 
-  const saveSettings = async (kind: 'rules') => {
-    if (!project) return;
+  const saveSettings = async (kind: 'rules'): Promise<boolean> => {
+    setChecked(true);
+    if (!project || saving || rules.some(missingIn)) return false;
     setError(null);
+    setSaving(true);
     // Only the rules, and what they were: a teammate's changes elsewhere stay as they are.
     const res = await tryApi(`/api/projects/${projectId}`, {
       method: 'PATCH',
       ...jsonBody({ widget_settings: { chatbot_rules: rules, chatbot_rules_seen: savedRules } }),
     });
+    setSaving(false);
     if (!res.ok) {
       setError(await problemText(res));
-      return;
+      return false;
     }
     const updated: ProjectDetail = await res.json();
     setProject(updated);
-    const ws = updated.widget_settings || {};
-    setRules(Array.isArray(ws.chatbot_rules) ? ws.chatbot_rules : []);
+    const stored = rulesOf(updated);
+    setSavedRules(stored);
+    setRules((cur) => {
+      // What was changed here while it was being saved stays, as a change to save next.
+      const sent = new Set(rules);
+      const sentIds = new Set(rules.map((r) => r.id));
+      return [
+        ...cur.flatMap((r) => (sent.has(r) ? stored.filter((s) => s.id === r.id) : [r])),
+        ...stored.filter((s) => !sentIds.has(s.id)), // a teammate's new ones
+      ];
+    });
+    setChecked(false);
     setSaved(kind);
     setTimeout(() => setSaved((cur) => (cur === kind ? null : cur)), 2500);
+    return rulesNow.current === rules;
   };
-
-  const savedRules = Array.isArray(project?.widget_settings?.chatbot_rules)
-    ? project.widget_settings.chatbot_rules
-    : [];
-  const rulesDirty = JSON.stringify(rules) !== JSON.stringify(savedRules);
-
-  const hasAction = (r: ChatbotRule) =>
-    Boolean(
-      r.add_tag?.trim() ||
-        r.assign_to?.trim() ||
-        r.assign_team ||
-        r.auto_reply?.trim() ||
-        r.internal_note?.trim() ||
-        r.hand_off,
-    );
 
   const matchedPreview = rules.filter((r) => {
     if (!r.enabled || !hasAction(r) || r.trigger !== testTrigger) return false;
@@ -657,6 +697,11 @@ export function ChatbotAutomationsPage({
                     label="Hand off to human"
                   />
                 </div>
+                {checked && missingIn(rule) && (
+                  <p role="alert" className="text-xs text-rose-300">
+                    {missingIn(rule)}
+                  </p>
+                )}
               </div>
             ))}
           </div>
@@ -664,14 +709,17 @@ export function ChatbotAutomationsPage({
         <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-white/[0.06]">
           <button
             data-tour="save"
-            disabled={!rulesDirty}
-            onClick={() => saveSettings('rules')}
+            disabled={!rulesDirty || saving}
+            onClick={() => void whileSaving(() => saveSettings('rules'))}
             className={primaryBtn}
           >
-            Save rules
+            {saving ? 'Saving…' : 'Save rules'}
           </button>
-          {rulesDirty && <span className="text-xs text-amber-300">Unsaved changes: rules only work after saving.</span>}
-          {saved === 'rules' && (
+          {checked && rules.some(missingIn) && (
+            <span className="text-xs text-rose-300">Not saved: a rule above isn’t finished.</span>
+          )}
+          {rulesDirty && !(checked && rules.some(missingIn)) && <span className="text-xs text-amber-300">Unsaved changes: rules only work after saving.</span>}
+          {saved === 'rules' && !rulesDirty && (
             <span className="inline-flex items-center gap-1 text-xs text-emerald-400">
               <Check className="w-3.5 h-3.5" /> Saved
             </span>

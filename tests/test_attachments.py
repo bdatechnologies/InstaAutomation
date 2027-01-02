@@ -86,3 +86,30 @@ async def test_reply_with_a_document(api_client: AsyncClient, db_session: AsyncS
 
     empty = await api_client.post("/api/inbox/threads/web:1/reply", json={"text": "  "})
     assert empty.status_code == 400
+
+
+async def test_documents_up_to_10_mb_and_videos_up_to_15(
+    api_client: AsyncClient, db_session: AsyncSession
+) -> None:
+    project = Project(name="Shop")
+    db_session.add(project)
+    await db_session.commit()
+    await _login(api_client, project)
+    mb = 1024 * 1024
+    fake = AsyncMock(return_value="https://res.cloudinary.com/x/raw/upload/a.pdf")
+
+    async def send(size: int, name: str, kind: str) -> tuple[int, Any]:
+        res = await api_client.post(
+            "/api/media/upload", files={"file": (name, b"a" * size, kind)}
+        )
+        return res.status_code, res.json().get("detail")
+
+    with patch("app.services.media.attachments.upload_bytes_to_cloudinary", new=fake):
+        assert (await send(10 * mb, "a.pdf", "application/pdf"))[0] == 200
+        assert (await send(15 * mb, "a.mp4", "video/mp4"))[0] == 200
+        assert fake.await_count == 2
+        too_big = await send(10 * mb + 1, "a.pdf", "application/pdf")
+        assert too_big == (400, "This file is bigger than 10 MB.")
+        too_big = await send(15 * mb + 1, "a.mp4", "video/mp4")
+        assert too_big == (400, "This file is bigger than 15 MB.")
+        assert fake.await_count == 2  # never sent on to be refused there

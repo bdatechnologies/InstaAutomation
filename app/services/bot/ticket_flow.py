@@ -303,6 +303,7 @@ async def raise_ticket(
         raised_reply(ticket),
         at_ms,
         sources=[{"type": "ticket", "number": svc.display_id(ticket)}],
+        limited=False,
     )
     await apply_chatbot_rules(
         db, project, lead, trigger="ticket_raised", text=subject or "", now_ms=at_ms
@@ -361,7 +362,9 @@ async def _tell_customer(
         )
         await db.commit()
         return
-    await deliver_bot_message(db, project, lead, text, at_ms, sources=sources or [])
+    await deliver_bot_message(
+        db, project, lead, text, at_ms, sources=sources or [], limited=False
+    )
 
 
 async def notify_status(
@@ -504,11 +507,11 @@ async def reopen_by_customer(
             "This ticket can't be reopened any more. "
             "Start a new conversation and tell us what's wrong."
         )
-    svc.mark_reopened(db, ticket, "customer", at_ms)
+    await svc.mark_reopened(db, ticket, "customer", at_ms)
     await svc.set_status(db, ticket, svc.OPEN, "customer", at_ms)
     if record:
         await _customer_says(db, project, lead, "Reopen ticket", at_ms)
-    await deliver_bot_message(db, project, lead, reopened_reply(ticket), at_ms)
+    await deliver_bot_message(db, project, lead, reopened_reply(ticket), at_ms, limited=False)
     return ticket
 
 
@@ -617,6 +620,11 @@ _CANCEL_WORDS = {"cancel", "stop"}
 
 def _form(lead: Lead) -> dict[str, Any]:
     return dict((lead.metadata_json or {}).get(FORM_KEY) or {})
+
+
+def form_open(lead: Lead) -> bool:
+    """The bot is asking them for ticket details."""
+    return bool(_form(lead))
 
 
 async def _save_form(db: AsyncSession, lead: Lead, form: dict[str, Any] | None) -> None:

@@ -2,9 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { BookOpen, EyeOff, Loader2, MoreHorizontal, Pencil, Search, Sparkles, X } from 'lucide-react';
 import { useAi } from '../aiSwitches';
 import { tryApi as api, jsonBody, problemText } from '../api';
+import { readWork, useKeepOnLeave, workKey } from '../keptWork';
 import { useLiveReload } from '../live';
 import { MobileBottomSheet, SheetGroup, SheetRow } from './MobileBottomSheet';
 import { ListBlocks, useNearEnd } from './ListBlocks';
+import { ConfirmDialog } from './ConfirmDialog';
 import OverlayScrollbar from './OverlayScrollbar';
 import { HoverTips } from './HoverTips';
 import { SearchHints } from './SearchHints';
@@ -94,12 +96,21 @@ function uniqueAlts(question: string, candidates: string[]): string[] {
   return out;
 }
 
+/** An answer typed but not saved, with its question: that may be far down the list by now. */
+interface KeptAnswer {
+  draft: Draft;
+  group: MissGroup;
+}
+const draftText = (d: Draft | null) => d && JSON.stringify([d.question.trim(), d.alts.trim(), d.answer.trim()]);
+
 export function UnansweredQuestions({
+  projectId,
   learned,
   onAdded,
   onReady,
   onOpenHelpArticle,
 }: {
+  projectId: number;
   /** How many Q&As the bot has learned: a new one may answer some of these. null: not known yet. */
   learned: number | null;
   onAdded: () => Promise<void>;
@@ -114,7 +125,18 @@ export function UnansweredQuestions({
   const [counts, setCounts] = useState<{ total: number; found: number } | null>(null);
   const [want, setWant] = useState(PAGE);
   const [articleKey, setArticleKey] = useState<string | null>(null);
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const storeKey = workKey('unanswered', projectId);
+  const [kept] = useState(() => readWork<KeptAnswer>(storeKey));
+  const [stillHere, setStillHere] = useState(kept !== null);
+  const [draft, setDraft] = useState<Draft | null>(kept?.draft ?? null);
+  /** The question being answered: at the top of the list if a new list doesn't have it. */
+  const answered = useRef<MissGroup | null>(kept?.group ?? null);
+  const opened = useRef<string | null>(null); // the form as it was opened
+  const whileSaving = useKeepOnLeave<KeptAnswer>(storeKey, () =>
+    draft && draft.status !== 'loading' && answered.current && draftText(draft) !== opened.current
+      ? { draft, group: answered.current }
+      : null,
+  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
@@ -150,6 +172,8 @@ export function UnansweredQuestions({
   }, [draftKey, draft?.status]);
 
   const asked = useRef(0);
+  const drafting = useRef(false);
+  drafting.current = draft !== null;
   const load = useCallback(async () => {
     const mine = ++asked.current;
     const res = await api(`/api/knowledge/misses/groups?limit=${want}&q=${encodeURIComponent(words)}`);
@@ -159,7 +183,9 @@ export function UnansweredQuestions({
     }
     const next: MissGroup[] = await res.json();
     if (mine !== asked.current) return; // a newer search or a change overtook it
-    setGroups(next);
+    // Back to a half-written answer: its question comes first.
+    const mineFirst = drafting.current ? answered.current : null;
+    setGroups(mineFirst ? [next.find((g) => g.key === mineFirst.key) ?? mineFirst, ...next.filter((g) => g.key !== mineFirst.key)] : next);
     setCounts({
       total: Number(res.headers.get('X-Total-Count') ?? next.length),
       found: Number(res.headers.get('X-Found-Count') ?? next.length),
@@ -167,7 +193,7 @@ export function UnansweredQuestions({
     onReady();
   }, [want, words, onReady]);
 
-  const answering = draft !== null;
+  const answering = draft !== null && counts !== null; // the first list always loads
   const loadedWords = useRef(words);
   const knownLearned = useRef(learned);
   useEffect(() => {
@@ -197,6 +223,14 @@ export function UnansweredQuestions({
     setCounts((c) => c && { total: Math.max(0, c.total - 1), found: Math.max(0, c.found - 1) });
   };
 
+  const [askDiscard, setAskDiscard] = useState<(() => void) | null>(null);
+  /** Opens a question, asking first if the answer to another one is half written. */
+  const answer = (g: MissGroup, suggest: boolean) => {
+    const open = () => void startDraft(g, suggest);
+    if (draft && draft.status !== 'loading' && draftText(draft) !== opened.current) setAskDiscard(() => open);
+    else open();
+  };
+
   const startDraft = async (g: MissGroup, suggest: boolean) => {
     setError(null);
     const base: Draft = {
@@ -206,6 +240,9 @@ export function UnansweredQuestions({
       answer: '',
       status: suggest ? 'loading' : 'manual',
     };
+    answered.current = g;
+    opened.current = draftText(base);
+    setStillHere(false);
     setDraft(base);
     if (!suggest) return;
     const res = await api('/api/knowledge/suggest', { method: 'POST', ...jsonBody({ question: g.question }) });
@@ -267,9 +304,8 @@ export function UnansweredQuestions({
     }
   };
 
-  const saveDraft = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!draft || saving) return;
+  const saveDraft = async (): Promise<boolean> => {
+    if (!draft) return false;
     setSaving(true);
     setError(null);
     const res = await api('/api/knowledge/qa', {
@@ -283,12 +319,15 @@ export function UnansweredQuestions({
     setSaving(false);
     if (!res.ok) {
       setError(await problemText(res));
-      return;
+      return false;
     }
     const group = groups.find((g) => g.key === draft.key);
     setDraft(null);
-    if (group) await groupAction(group, 'dismiss');
-    await onAdded();
+    void (async () => {
+      if (group) await groupAction(group, 'dismiss');
+      await onAdded();
+    })();
+    return true;
   };
 
   return (
@@ -314,6 +353,17 @@ export function UnansweredQuestions({
       {error && (
         <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 p-2.5 rounded-lg">{error}</div>
       )}
+      <ConfirmDialog
+        open={askDiscard !== null}
+        title="Leave this answer?"
+        message="The answer you're writing isn't saved. Its text will be lost."
+        confirmLabel="Leave it"
+        onConfirm={() => {
+          askDiscard?.();
+          setAskDiscard(null);
+        }}
+        onCancel={() => setAskDiscard(null)}
+      />
       <div
         ref={listRef}
         data-tall={draft ? '' : undefined}
@@ -347,7 +397,7 @@ export function UnansweredQuestions({
                 {/* The rest shows when the row is pointed at; on a phone it is behind the dots. */}
                 <span className="max-md:hidden flex items-center opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity duration-150">
                   {ai.writing && (
-                    <button type="button" onClick={() => void startDraft(g, false)} data-tip="Write answer" aria-label="Write answer" className={iconBtn}>
+                    <button type="button" onClick={() => answer(g, false)} data-tip="Write answer" aria-label="Write answer" className={iconBtn}>
                       <Pencil className="w-4 h-4" />
                     </button>
                   )}
@@ -384,7 +434,7 @@ export function UnansweredQuestions({
                 </span>
                 <button
                   type="button"
-                  onClick={() => void startDraft(g, ai.writing)}
+                  onClick={() => answer(g, ai.writing)}
                   disabled={articleKey === g.key}
                   data-tip={ai.writing ? 'Draft an answer from your knowledge' : 'Write answer'}
                   aria-label={ai.writing ? 'Suggest answer' : 'Write answer'}
@@ -412,14 +462,20 @@ export function UnansweredQuestions({
             </div>
 
             {draft?.key === g.key && (
-              <form onSubmit={saveDraft} className="space-y-2 border border-white/[0.06] rounded-xl p-3 bg-[#18181b]">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!saving) void whileSaving(saveDraft);
+                }}
+                className="space-y-2 border border-white/[0.06] rounded-xl p-3 bg-[#18181b]">
                 {draft.status === 'loading' ? (
                   <div className="flex items-center gap-2 text-xs text-zinc-400 py-2">
                     <Loader2 className="w-4 h-4 animate-spin" /> Drafting an answer from your knowledge…
                   </div>
                 ) : (
                   <>
-                    {NOTES[draft.status] && <p className="text-[11px] text-amber-300">{NOTES[draft.status]}</p>}
+                    {stillHere && <p role="status" className="text-[11px] text-amber-300">Your answer is still here. Press Add as Q&amp;A to keep it.</p>}
+                    {!stillHere && NOTES[draft.status] && <p className="text-[11px] text-amber-300">{NOTES[draft.status]}</p>}
                     {draft.status === 'ready' && (
                       <p className="text-[11px] text-violet-300">Drafted from your knowledge. Check it before adding.</p>
                     )}
@@ -480,9 +536,9 @@ export function UnansweredQuestions({
           <div className="px-2 pt-1 pb-2 space-y-3">
             <SheetGroup>
               {ai.writing && (
-                <SheetRow icon={<Sparkles className="w-[18px] h-[18px] text-violet-300" />} label="Suggest answer" onClick={() => fromMenu(() => void startDraft(menuGroup, true))} />
+                <SheetRow icon={<Sparkles className="w-[18px] h-[18px] text-violet-300" />} label="Suggest answer" onClick={() => fromMenu(() => answer(menuGroup, true))} />
               )}
-              <SheetRow icon={<Pencil className="w-[18px] h-[18px] text-zinc-400" />} label="Write answer" onClick={() => fromMenu(() => void startDraft(menuGroup, false))} />
+              <SheetRow icon={<Pencil className="w-[18px] h-[18px] text-zinc-400" />} label="Write answer" onClick={() => fromMenu(() => answer(menuGroup, false))} />
               {onOpenHelpArticle && (
                 <SheetRow icon={<BookOpen className="w-[18px] h-[18px] text-zinc-400" />} label="Start a help article" disabled={articleKey !== null} onClick={() => fromMenu(() => void startArticle(menuGroup))} />
               )}

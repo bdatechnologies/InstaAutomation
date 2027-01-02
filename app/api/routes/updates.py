@@ -24,6 +24,7 @@ from app.models.update import ProjectUpdate, UpdateReaction
 from app.services import updates as svc
 from app.services.audit import audited
 from app.services.help_center import clean_html
+from app.services.media.cleanup import files_in, schedule_media_cleanup
 from app.services.project_lock import lock_project
 
 router = APIRouter(tags=["updates"])
@@ -233,12 +234,17 @@ async def one_update(
 async def change_update(
     post_id: int,
     body: UpdateIn,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     project: Project = Depends(get_project),
 ) -> dict[str, Any]:
     post = await _post(db, project, post_id, to_change=True)
+    before = files_in(post.body_html, post.image_url)
     _apply(post, body)
+    now_in_it = files_in(post.body_html, post.image_url)
     await db.commit()
+    taken_out = [url for url in before if url not in now_in_it]
+    await schedule_media_cleanup(getattr(request.app.state, "arq", None), taken_out, later=True)
     counts = await svc.reaction_counts(db, [post.id])
     return _out(post, counts.get(post.id, {}), _now())
 
@@ -248,12 +254,17 @@ async def change_update(
     dependencies=[Depends(audited("Deleted an update"))],
 )
 async def delete_update(
-    post_id: int, db: AsyncSession = Depends(get_db), project: Project = Depends(get_project)
+    post_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(get_project),
 ) -> None:
     post = await _post(db, project, post_id, to_change=True)
+    media = files_in(post.body_html, post.image_url)
     await db.execute(delete(UpdateReaction).where(UpdateReaction.update_id == post.id))
     await db.delete(post)
     await db.commit()
+    await schedule_media_cleanup(getattr(request.app.state, "arq", None), media)
 
 
 # --- Called by the chatbot on the client's website ---------------------------------------------

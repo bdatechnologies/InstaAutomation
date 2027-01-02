@@ -188,7 +188,7 @@ export function HelpSiteSettings({ onClose, onSaved }: { onClose: () => void; on
     const res = await api('/api/help/settings', {
       method: 'PUT',
       ...jsonBody({
-        slug,
+        ...(slug !== (s.slug ?? '') && { slug }), // so an old screen doesn't bring the old address back
         settings: values,
         seen: opened.current,
       }),

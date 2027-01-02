@@ -25,9 +25,10 @@ from app.models.team import TeamUser
 from app.services import email_tracking
 from app.services import tickets as ticket_svc
 from app.services.bot.citations import strip_citations
+from app.services.bot_limits import take_email
 from app.services.conversations import lock_lead
 from app.services.email import domain_accepts_mail, email_configured, send_email
-from app.services.email_inbox import SENT_IDS_KEY, bot_reply_allowed, mailbox_connected
+from app.services.email_inbox import SENT_IDS_KEY, mailbox_connected
 from app.services.media.small_photo import small_photo
 
 logger = logging.getLogger(__name__)
@@ -121,6 +122,10 @@ def _line(m: Message) -> str:
     for f in files:
         if isinstance(f, dict) and f.get("type") == "article":
             return f"[Article] {f.get('title') or ''}".strip()
+    for f in files:
+        if isinstance(f, dict) and f.get("type") == "ask_file":
+            what = {"pdf": "a PDF", "video": "a video"}.get(str(f.get("kind")), "a photo")
+            return f"Please open the chat on our website and send us {what}."
     if any(isinstance(f, dict) and f.get("type") == "image" for f in files):
         return "[Photo]"
     return "[File]" if files else ""
@@ -344,9 +349,12 @@ async def email_missed_replies(
         if not await domain_accepts_mail(lead.email):
             return False
         automatic = all(m.role == "bot" for m in unread)
-        if answering and not await bot_reply_allowed(project.id, lead.email.lower()):
+        if answering and not await take_email(project, lead.email):
             lead.needs_human = True  # too many automatic emails: a person should answer
             await db.commit()
+            await publish_inbox_event(
+                project.id, lead.subscriber_id, "lead.updated", {"needs_human": True}
+            )
             return False
         if automatic and not answering and not await _follow_up_allowed(project, lead.email):
             return False

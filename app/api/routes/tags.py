@@ -90,7 +90,7 @@ async def list_tags(
         note(set(reply.add_tags or []), "reply", reply.title)
     for view in await _in_project(db, project.id, InboxView):
         # A teammate's own view: that it is there matters, its name is theirs.
-        theirs = not view.shared and view.owner != user.get("username")
+        theirs = not view.shared and view.owner != user.get("sub")
         note(set((view.filters or {}).get("tags") or []), "view", "" if theirs else view.name)
 
     order = sorted(counts, key=lambda t: (-counts[t], t.lower(), t))

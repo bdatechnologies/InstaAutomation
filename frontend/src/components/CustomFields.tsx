@@ -52,15 +52,23 @@ export function FieldInput({
   onSave: (value: FieldValue | null) => Promise<string | null>;
   compact?: boolean;
 }) {
-  const [text, setText] = useState(value === undefined || value === null ? '' : String(value));
+  const saved = value === undefined || value === null ? '' : String(value);
+  const [text, setText] = useState(saved);
+  /** The box is being typed in, and what it showed before that. */
+  const typing = useRef(false);
+  const shown = useRef(saved);
+  const cancelled = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [justSaved, setJustSaved] = useState(false);
   const savedTimer = useRef<number | null>(null);
 
   useEffect(() => {
-    setText(value === undefined || value === null ? '' : String(value));
-  }, [value]);
+    // A teammate's answer coming in doesn't wipe what is being typed here.
+    const before = shown.current;
+    shown.current = saved;
+    setText((now) => (typing.current && now !== before ? now : saved));
+  }, [saved]);
 
   const save = async (next: FieldValue | null) => {
     setBusy(true);
@@ -77,8 +85,12 @@ export function FieldInput({
   };
 
   const commitText = () => {
-    const current = value === undefined || value === null ? '' : String(value);
-    if (text.trim() === current.trim()) return;
+    typing.current = false;
+    if (cancelled.current) {
+      cancelled.current = false;
+      return;
+    }
+    if (text.trim() === saved.trim()) return;
     void save(text.trim() === '' ? null : text.trim());
   };
 
@@ -115,11 +127,17 @@ export function FieldInput({
       <input
         value={text}
         onChange={(e) => setText(e.target.value)}
+        onFocus={() => {
+          typing.current = true;
+        }}
         onBlur={commitText}
         onKeyDown={(e) => {
           if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
           if (e.key === 'Escape') {
-            setText(value === undefined || value === null ? '' : String(value));
+            // Only leaves the box, without saving: the ticket or chat stays open.
+            e.stopPropagation();
+            cancelled.current = true;
+            setText(saved);
             (e.target as HTMLInputElement).blur();
           }
         }}

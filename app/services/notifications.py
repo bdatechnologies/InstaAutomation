@@ -4,7 +4,7 @@ import logging
 import os
 import time
 
-from sqlalchemy import select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -12,7 +12,7 @@ from app.core.database import AsyncSessionLocal
 from app.models.lead import Lead
 from app.models.notification import Notification
 from app.models.team import ProjectMember, TeamUser
-from app.services.chat_access import who_can_see
+from app.services.chat_access import SCOPE_MANAGER, who_can_see
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,25 @@ def contact_name(lead: Lead | None) -> str:
     )
 
 
+DAY_MS = 24 * 60 * 60 * 1000
+KEEP_READ_DAYS = 60
+KEEP_UNREAD_DAYS = 180
+
+
+async def prune(db: AsyncSession, now_ms: int) -> None:
+    """Old alerts leave the bell: read ones after two months, unread ones after six."""
+    old = Notification.created_at_ms
+    await db.execute(
+        delete(Notification).where(
+            or_(
+                and_(Notification.is_read.is_(True), old < now_ms - KEEP_READ_DAYS * DAY_MS),
+                old < now_ms - KEEP_UNREAD_DAYS * DAY_MS,
+            )
+        )
+    )
+    await db.commit()
+
+
 async def project_usernames(db: AsyncSession, project_id: int) -> list[str]:
     """Everyone who can open this project's Inbox: the main admin, extra admins, members."""
     members = (
@@ -53,6 +72,22 @@ async def project_usernames(db: AsyncSession, project_id: int) -> list[str]:
         )
     ).all()
     return list(dict.fromkeys([get_settings().ADMIN_USERNAME, *admins, *members]))
+
+
+async def project_leads(db: AsyncSession, project_id: int) -> list[str]:
+    """Who runs this project: the main admin, extra admins and its managers."""
+    rows = await db.scalars(
+        select(TeamUser.username)
+        .outerjoin(
+            ProjectMember,
+            (ProjectMember.user_id == TeamUser.id) & (ProjectMember.project_id == project_id),
+        )
+        .where(
+            TeamUser.is_active.is_(True),
+            or_(TeamUser.is_admin.is_(True), ProjectMember.scope == SCOPE_MANAGER),
+        )
+    )
+    return list(dict.fromkeys([get_settings().ADMIN_USERNAME, *rows]))
 
 
 async def add_notifications(

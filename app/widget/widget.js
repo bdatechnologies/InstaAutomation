@@ -32,6 +32,42 @@
   var storageKey = 'instaflow_widget_' + key;
   var threadsKey = 'instaflow_threads_' + key;
 
+  // Does a page rule from HelpAssist fit the page the visitor is on? "/pricing" is that page and
+  // everything under it, "/" the home page, * matches anything. People also type "pricing" or
+  // paste the page's full address (with or without https:// and www.).
+  function pageRule(raw) {
+    var plain = function (t) { try { return decodeURI(t).toLowerCase(); } catch (e) { return t.toLowerCase(); } };
+    var bare = function (h) { return h.replace(/^www\./, ''); };
+    var fitsStars = function (pattern, t) {
+      try {
+        return new RegExp('^' + pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$').test(t);
+      } catch (e) { return false; }
+    };
+    var rule = plain(String(raw || '').trim());
+    if (!rule) return false;
+    var here = window.location;
+    var full = /^[a-z*]+:\/\//.test(rule);
+    var rest = rule.replace(/^[a-z*]+:\/\//, '');
+    var cut = rest.search(/[/?#]/);
+    var host = bare(cut < 0 ? rest : rest.slice(0, cut));
+    var myHost = bare(here.host.toLowerCase());
+    if (full || (host && host === myHost)) {
+      if (host !== myHost && !(host.indexOf('*') !== -1 && fitsStars(host, myHost))) return false;
+      if (cut < 0) return true;  // only the website's name: every page
+      rule = rest.slice(cut);
+    }
+    if (rule.charAt(0) !== '/' && rule.charAt(0) !== '*') rule = '/' + rule;
+    var page = plain(here.pathname || '/');
+    var more = /[?#]/.test(rule);
+    if (rule.indexOf('?') !== -1) page += plain(here.search || '');
+    if (rule.indexOf('#') !== -1) page += plain(here.hash || '');
+    if (rule.indexOf('*') !== -1) return fitsStars(rule, page);
+    if (rule === '/') return page === '/';
+    if (more) return page === rule || page.indexOf(rule + '&') === 0 || page.indexOf(rule + '/') === 0;
+    rule = rule.replace(/\/+$/, '');
+    return page === rule || page.indexOf(rule + '/') === 0;
+  }
+
   function readToken() {
     try { return window.localStorage.getItem(storageKey); } catch (e) { return null; }
   }
@@ -72,7 +108,32 @@
     socket: null,
     retry: 0,
     typingTimer: null,
+    turn: 0,  // one more each time another chat is opened: a late answer for the one before is dropped
   };
+  // Someone else signed in on this browser, and the website didn't call reset() in between: the
+  // chats here are not theirs. Signing in for the first time keeps what the visitor wrote before.
+  var whoKey = 'instaflow_user_' + key;
+  var who = null;
+  try { who = window.localStorage.getItem(whoKey); } catch (e) { /* storage blocked */ }
+  function saveWho(email) {
+    who = email;
+    try {
+      if (email) window.localStorage.setItem(whoKey, email);
+      else window.localStorage.removeItem(whoKey);
+    } catch (e) { /* storage blocked */ }
+  }
+  function isSomeoneElse(user) {
+    if (!user) return false;
+    var before = who;
+    saveWho(String(user.email).trim().toLowerCase());
+    return Boolean(before && before !== who);
+  }
+  if (isSomeoneElse(state.user)) {
+    state.token = null;
+    saveToken(null);
+    saveThreads([]);
+    try { window.localStorage.removeItem('instaflow_person_' + key); } catch (e) { /* storage blocked */ }
+  }
   // Calls made before the widget finished loading are replayed once it has.
   var api = { _queue: [] };
   ['identify', 'reset', 'open', 'close'].forEach(function (name) {
@@ -105,39 +166,21 @@
 
   loadConfig(0)
     .then(function (config) {
-      // The dashboard's live preview passes unsaved values to try before saving.
+      // The dashboard's live preview passes unsaved values to try before saving. Emptied there,
+      // a field shows its default, not what was saved before.
+      var preview = script.getAttribute('data-preview') === '1';
       ['title', 'color', 'greeting', 'theme', 'position', 'launcher-style', 'launcher-label', 'launcher-icon', 'header-style', 'header-color', 'header-color-2', 'header-gradient-type', 'input-placeholder', 'proactive-message', 'home-headline', 'home-subtitle', 'home-headline-color', 'home-subtitle-color', 'home-logo-position', 'header-align', 'header-underline', 'header-underline-home', 'response-time-text', 'chat-wallpaper', 'bubble-style', 'font-family', 'heading-font', 'text-size', 'visitor-bubble-color', 'bot-bubble-color', 'powered-by-text', 'powered-by-url', 'away-text', 'csat-prompt', 'bot-name', 'privacy-url', 'privacy-text', 'home-cover'].forEach(function (name) {
         var value = script.getAttribute('data-' + name);
-        if (value) config[name.replace(/-/g, '_')] = value;
+        if (value || (value === '' && preview)) config[name.replace(/-/g, '_')] = value;
       });
-      var previewPrompts = script.getAttribute('data-starter-prompts');
-      if (previewPrompts) {
+      ['starter-prompts', 'home-links', 'proactive-rules', 'suggested-articles'].forEach(function (name) {
+        var value = script.getAttribute('data-' + name);
+        if (value === '' && preview) value = '[]';
         try {
-          var parsedPrompts = JSON.parse(previewPrompts);
-          if (Array.isArray(parsedPrompts)) config.starter_prompts = parsedPrompts;
+          var list = value && JSON.parse(value);
+          if (Array.isArray(list)) config[name.replace(/-/g, '_')] = name === 'suggested-articles' ? { articles: list, rules: [] } : list;
         } catch (e) {}
-      }
-      var previewLinks = script.getAttribute('data-home-links');
-      if (previewLinks) {
-        try {
-          var parsedLinks = JSON.parse(previewLinks);
-          if (Array.isArray(parsedLinks)) config.home_links = parsedLinks;
-        } catch (e) {}
-      }
-      var previewSuggested = script.getAttribute('data-suggested-articles');
-      if (previewSuggested) {
-        try {
-          var parsedSuggested = JSON.parse(previewSuggested);
-          if (Array.isArray(parsedSuggested)) config.suggested_articles = { articles: parsedSuggested, rules: [] };
-        } catch (e) {}
-      }
-      var previewRules = script.getAttribute('data-proactive-rules');
-      if (previewRules) {
-        try {
-          var parsedRules = JSON.parse(previewRules);
-          if (Array.isArray(parsedRules)) config.proactive_rules = parsedRules;
-        } catch (e) {}
-      }
+      });
       ['side-offset', 'bottom-offset', 'proactive-delay-seconds', 'header-gradient-angle', 'header-gradient-height', 'header-solid-height'].forEach(function (name) {
         var value = script.getAttribute('data-' + name);
         if (value != null && value !== '') config[name.replace(/-/g, '_')] = Number(value);
@@ -149,10 +192,10 @@
       var previewCover = script.getAttribute('data-home-cover-url');
       if (previewCover != null) config.home_cover_url = previewCover;
       var previewAvatar = script.getAttribute('data-avatar');
-      if (previewAvatar) config.avatar_url = previewAvatar;
+      if (previewAvatar || (previewAvatar === '' && preview)) config.avatar_url = previewAvatar;
       var previewLauncherLogo = script.getAttribute('data-launcher-logo');
-      if (previewLauncherLogo) config.launcher_logo_url = previewLauncherLogo;
-      if (script.getAttribute('data-preview') !== '1') {
+      if (previewLauncherLogo || (previewLauncherLogo === '' && preview)) config.launcher_logo_url = previewLauncherLogo;
+      if (!preview) {
         try { showBanners(Array.isArray(config.banners) ? config.banners : []); } catch (e) { /* never block the chat */ }
       }
       render(config);
@@ -169,34 +212,30 @@
   var liftLauncher = null;  // set once the chat button exists
 
   function showBanners(list) {
-    if (!list.length || !window.localStorage) return;
     var now = Date.now();
     var store = function (k, v) { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) {} };
     var read = function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } };
     var sread = function (k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } };
     var swrite = function (k, v) { try { sessionStorage.setItem(k, v); } catch (e) {} };
 
-    // New visitor: this is their first visit to the site (counted per browser session).
-    var firstKey = 'helpassist_first_seen_' + key;
-    var newKey = 'helpassist_new_visit_' + key;
-    if (!read(firstKey)) { store(firstKey, String(now)); swrite(newKey, '1'); }
-    var isNewVisitor = sread(newKey) === '1';
+    // Which visit this is. A visit ends after 30 minutes away, and all its tabs share it. Counted
+    // even while there is no banner, so a later one knows who has been here before.
+    var visitKey = 'helpassist_visit_' + key;
+    var visit = 0;
+    var lastSeen = 0;
+    try { var savedVisit = JSON.parse(read(visitKey) || '{}'); visit = Number(savedVisit.n) || 0; lastSeen = Number(savedVisit.last) || 0; } catch (e) {}
+    if (!visit) {
+      // Counted the older way until now: been here before, unless that was in this very tab.
+      visit = read('helpassist_first_seen_' + key) && sread('helpassist_new_visit_' + key) !== '1' ? 2 : 1;
+    } else if (sread(visitKey) !== String(visit) && now - lastSeen > 1800000) visit += 1;
+    swrite(visitKey, String(visit));
+    var seen = function () { store(visitKey, JSON.stringify({ n: visit, last: Date.now() })); };
+    seen();
+    if (!list.length) return;
+    var isNewVisitor = visit === 1;
     var mobileQuery = window.matchMedia ? window.matchMedia('(max-width: 768px)') : null;
 
-    function matchesPage(rule) {
-      rule = String(rule || '').trim().toLowerCase();
-      if (!rule) return false;
-      var path = (window.location.pathname || '/').toLowerCase();
-      var hay = rule.indexOf('://') !== -1 ? String(window.location.href).toLowerCase() : path;
-      if (rule.indexOf('*') !== -1) {
-        var pattern = rule.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-        try { return new RegExp('^' + pattern + '$').test(hay); } catch (e) { return false; }
-      }
-      if (hay !== path) return hay.indexOf(rule) === 0;
-      var b = rule.length > 1 ? rule.replace(/\/+$/, '') : rule;
-      if (b === '/') return path === '/';
-      return path === b || path.indexOf(b + '/') === 0;
-    }
+    function joinedKey(b) { return 'helpassist_banner_joined_' + key + '_' + b.id; }
     function closedKey(b) { return 'helpassist_banner_closed_' + key + '_' + b.id; }
     function wasClosed(b) {
       if (sread(closedKey(b)) === String(b.version)) return true;  // closed during this visit
@@ -207,18 +246,20 @@
       if (!saved || saved.v !== b.version) return false;  // the team changed it since
       if (b.reshow === 'never') return true;
       if (b.reshow === 'days') return now - Number(saved.at || 0) < Number(b.reshow_days || 7) * 86400000;
-      return false;  // next_visit: the session flag above covers this visit
+      return saved.visit === visit;  // next_visit: closed in another tab of this visit
     }
     function fits(b) {
       if (wasClosed(b)) return false;
+      if (b.ends_in_ms != null && Date.now() - now >= b.ends_in_ms) return false;
+      if (b.action === 'email' && read(joinedKey(b))) return false;  // they're on the list already
       var phone = !!(mobileQuery && mobileQuery.matches);
       if (b.devices === 'mobile' && !phone) return false;
       if (b.devices === 'desktop' && phone) return false;
       if (b.audience === 'new' && !isNewVisitor) return false;
       if (b.audience === 'returning' && isNewVisitor) return false;
       var only = b.pages_only || [];
-      if (only.length && !only.some(matchesPage)) return false;
-      return !(b.pages_hide || []).some(matchesPage);
+      if (only.length && !only.some(pageRule)) return false;
+      return !(b.pages_hide || []).some(pageRule);
     }
     function send(path, body) {
       try {
@@ -247,12 +288,26 @@
 
     var shown = { top: null, bottom: null };  // placement -> { banner, host, timer }
     var pushed = 0;
+    var spaced = document.body;  // the body that was given room; some sites swap it for a new one
+    function sameBody() {
+      if (document.body === spaced) return;
+      spaced = document.body;
+      pushed = padded = 0;
+      moved = [];
+    }
 
+    // Room for the banner inside the page: added to the website's own space there, which is put
+    // back exactly as it was when the banner goes.
+    var own = {};
+    function giveRoom(side, px, had) {
+      var style = spaced.style;
+      if (!had) own[side] = { inline: style[side], base: parseFloat(window.getComputedStyle(spaced)[side]) || 0 };
+      style[side] = px ? own[side].base + px + 'px' : own[side].inline;
+    }
     function setPush(px) {
-      if (px === pushed) return;
-      var body = document.body;
-      var current = parseFloat(window.getComputedStyle(body).paddingTop) || 0;
-      body.style.paddingTop = Math.max(0, current - pushed + px) + 'px';
+      if (document.body === spaced && px === pushed) return;
+      sameBody();
+      if (px || pushed) giveRoom('paddingTop', px, pushed);
       pushed = px;
     }
     function setLift(px) {
@@ -262,10 +317,9 @@
     var padded = 0;
     function setBottomPad(px) {
       // A bottom bar leaves room under the page, so the site's footer can still be reached.
-      if (px === padded) return;
-      var body = document.body;
-      var current = parseFloat(window.getComputedStyle(body).paddingBottom) || 0;
-      body.style.paddingBottom = Math.max(0, current - padded + px) + 'px';
+      if (document.body === spaced && px === padded) return;
+      sameBody();
+      if (px || padded) giveRoom('paddingBottom', px, padded);
       padded = px;
     }
 
@@ -298,34 +352,58 @@
       var y = window.pageYOffset || 0;
       var all = document.body.getElementsByTagName('*');
       for (var i = 0; i < all.length && i < 6000; i++) {
-        var node = all[i];
-        if (node.hasAttribute('data-helpassist-banner') || node.hasAttribute('data-helpassist-chat')) continue;
-        var cs = window.getComputedStyle(node);
-        var position = cs.position;
-        if (position !== 'fixed' && position !== 'sticky' && position !== 'absolute') continue;
-        if (cs.display === 'none' || cs.visibility === 'hidden') continue;
-        var r = node.getBoundingClientRect();
-        if (!r.width || !r.height || r.height > vh * 0.6) continue;  // skip overlays and big backgrounds
-        var base;
-        if (position === 'fixed') {
-          if (r.top < -1 || r.top >= h) continue;
-          base = r.top;
-        } else if (position === 'sticky') {
-          base = parseFloat(cs.top);
-          if (isNaN(base) || base >= h) continue;
-        } else {
-          var parent = node.offsetParent;
-          if (parent && parent !== document.body && parent !== document.documentElement) continue;
-          if (r.top + y >= h) continue;
-          base = parseFloat(cs.top);
-          if (isNaN(base)) continue;
-        }
-        found.push({
-          el: node, base: base, kind: position,
-          inline: node.style.getPropertyValue('top'), priority: node.style.getPropertyPriority('top'),
-        });
+        var thing = topThing(all[i], h, y, vh);
+        if (thing) found.push(thing);
       }
       return found;
+    }
+    function topThing(node, h, y, vh) {
+      if (node.hasAttribute('data-helpassist-banner') || node.hasAttribute('data-helpassist-chat')) return null;
+      var cs = window.getComputedStyle(node);
+      var position = cs.position;
+      if (position !== 'fixed' && position !== 'sticky' && position !== 'absolute') return null;
+      if (cs.display === 'none' || cs.visibility === 'hidden') return null;
+      var r = node.getBoundingClientRect();
+      if (!r.width || !r.height || r.height > vh * 0.6) return null;  // skip overlays and big backgrounds
+      var base;
+      if (position === 'fixed') {
+        if (r.top < -1 || r.top >= h) return null;
+        base = r.top;
+      } else if (position === 'sticky') {
+        base = parseFloat(cs.top);
+        if (isNaN(base) || base >= h) return null;
+      } else {
+        var parent = node.offsetParent;
+        if (parent && parent !== document.body && parent !== document.documentElement) return null;
+        if (r.top + y >= h) return null;
+        base = parseFloat(cs.top);
+        if (isNaN(base)) return null;
+      }
+      return {
+        el: node, base: base, kind: position,
+        inline: node.style.getPropertyValue('top'), priority: node.style.getPropertyPriority('top'),
+      };
+    }
+    // A banner that stays on screen: a menu that only sticks once the visitor scrolls ends up
+    // under it. Only what is behind the banner is looked at, so this costs next to nothing.
+    var peekTimer = null;
+    function peekSoon() {
+      if (peekTimer || !room || roomScrolls || !document.elementsFromPoint) return;
+      peekTimer = setTimeout(function () {
+        peekTimer = null;
+        if (!room || roomScrolls) return;
+        var more = false;
+        [0.1, 0.5, 0.9].forEach(function (part) {
+          document.elementsFromPoint(window.innerWidth * part, room / 2).forEach(function (node) {
+            for (; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
+              if (moved.some(function (m) { return m.el === node; })) return;
+              var thing = topThing(node, room, window.pageYOffset || 0, window.innerHeight || 800);
+              if (thing && thing.kind !== 'absolute') { moved.push(thing); more = true; return; }
+            }
+          });
+        });
+        if (more) placeMoved();
+      }, 100);
     }
     function makeRoom(h, scrolls) {
       putBack();
@@ -335,7 +413,7 @@
       moved = findTopThings(h);
       placeMoved();
     }
-    window.addEventListener('scroll', function () { if (moved.length) placeMoved(); }, { passive: true });
+    window.addEventListener('scroll', function () { if (moved.length) placeMoved(); peekSoon(); }, { passive: true });
 
     function hide(place, remember) {
       var cur = shown[place];
@@ -344,7 +422,7 @@
       if (remember) {
         var b = cur.banner;
         swrite(closedKey(b), String(b.version));
-        if (b.reshow !== 'next_visit') store(closedKey(b), JSON.stringify({ v: b.version, at: Date.now() }));
+        store(closedKey(b), JSON.stringify({ v: b.version, at: Date.now(), visit: visit }));
       }
       if (cur.host && cur.host.parentNode) cur.host.parentNode.removeChild(cur.host);
       shown[place] = null;
@@ -362,7 +440,7 @@
       var root = host.attachShadow ? host.attachShadow({ mode: 'open' }) : host;
       var size = b.text_size === 'small' ? 13 : b.text_size === 'large' ? 16 : 14;
       var bg = b.bg_type === 'gradient'
-        ? 'linear-gradient(' + Number(b.gradient_angle || 90) + 'deg,' + b.bg_color + ',' + b.bg_color_2 + ')'
+        ? 'linear-gradient(' + (b.gradient_angle == null ? 90 : Number(b.gradient_angle)) + 'deg,' + b.bg_color + ',' + b.bg_color_2 + ')'
         : b.bg_color;
       var css = document.createElement('style');
       css.textContent =
@@ -379,12 +457,12 @@
         '@keyframes in{from{opacity:0;transform:translateY(' + (place === 'top' ? '-' : '') + '12px)}to{opacity:1;transform:none}}' +
         '@media (prefers-reduced-motion:reduce){.bar{animation:none}}' +
         '.msg{min-width:0;overflow-wrap:anywhere}' +
-        '.btn{all:unset;box-sizing:border-box;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;' +
+        '.btn{all:unset;box-sizing:border-box;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;max-width:100%;' +
         'padding:6px 14px;border-radius:999px;font-family:inherit;font-weight:600;font-size:' + (size - 1) + 'px;line-height:1.3;' +
         'background:' + b.button_color + ';color:' + b.button_text_color + ';transition:opacity .15s}' +
         '.btn:hover{opacity:.88}.btn:focus-visible{outline:2px solid ' + b.text_color + ';outline-offset:2px}' +
-        'form{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:0}' +
-        'input{all:unset;box-sizing:border-box;min-width:180px;max-width:240px;padding:6px 12px;border-radius:999px;' +
+        'form{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:0;min-width:0;max-width:100%}' +
+        'input{all:unset;box-sizing:border-box;min-width:180px;max-width:240px;text-align:left;padding:6px 12px;border-radius:999px;' +
         'background:rgba(255,255,255,.95);color:#111827;font-family:inherit;font-size:' + (size - 1) + 'px;line-height:1.3}' +
         'input::placeholder{color:#6b7280}' +
         '.err{flex-basis:100%;font-size:' + (size - 2) + 'px;opacity:.9}' +
@@ -392,7 +470,10 @@
         'display:flex;align-items:center;justify-content:center;border-radius:999px;color:' + b.text_color + ';opacity:.75}' +
         '.x:hover{opacity:1;background:rgba(127,127,127,.18)}.x:focus-visible{outline:2px solid ' + b.text_color + '}' +
         '.x svg{width:14px;height:14px}' +
-        '@media (max-width:480px){.bar{gap:8px;font-size:' + Math.max(12, size - 1) + 'px}input{min-width:0;flex:1}}';
+        // Under 16px, an iPhone zooms the whole page in when the box is tapped.
+        '@media (max-width:768px){input{font-size:16px}}' +
+        '@media (max-width:480px){.bar{gap:8px;font-size:' + Math.max(12, size - 1) + 'px}input{min-width:0;flex:1}' +
+        '.btn{white-space:normal;overflow-wrap:anywhere;text-align:center}}';
       root.appendChild(css);
       var wrap = el('div', 'wrap');
       var bar = el('div', 'bar');
@@ -438,15 +519,18 @@
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ banner_id: b.id, email: email, page: String(window.location.href).slice(0, 500) }),
           }).then(function (r) {
-            if (!r.ok) throw new Error(String(r.status));
+            if (!r.ok) throw r.status;
             form.parentNode.replaceChild(el('div', 'msg', b.thanks_text), form);
             msg.style.display = 'none';
             // Thanked visitors aren't asked again.
             store(closedKey(b), JSON.stringify({ v: b.version, at: Date.now() }));
             swrite(closedKey(b), String(b.version));
-          }).catch(function () {
+            store(joinedKey(b), '1');
+          }).catch(function (status) {
             go.disabled = false;
-            err.textContent = 'Something went wrong. Please try again.';
+            err.textContent = status === 404 ? 'Sorry, this has just ended.'
+              : status === 400 ? 'Please enter a valid email.'
+                : status === 429 ? 'Please try again in a minute.' : 'Something went wrong. Please try again.';
             form.appendChild(err);
           });
         });
@@ -467,9 +551,20 @@
       wrap.appendChild(bar);
       root.appendChild(wrap);
       document.body.appendChild(host);
+      // On a page whose body has a margin or its own width and is "position: relative", the
+      // banner would start inside it: reach over to the window's edges.
+      var toEdges = function () {
+        if (!scrolls || window.getComputedStyle(document.body).position === 'static') return;
+        var at = document.body.getBoundingClientRect();
+        host.style.right = 'auto';
+        host.style.left = -(at.left + window.pageXOffset) + 'px';
+        host.style.top = -(at.top + window.pageYOffset) + 'px';
+        host.style.width = document.documentElement.clientWidth + 'px';
+      };
       var measure = function () {
         if (!host.isConnected) return;  // the website removed it; hide() tidies up
-        var h = Math.ceil(host.getBoundingClientRect().height);
+        toEdges();
+        var h = host.getBoundingClientRect().height;
         if (shown[place] && shown[place].host === host) {
           if (place === 'top' && !floating && (scrolls || b.push_page)) {
             setPush(h);
@@ -491,15 +586,18 @@
           if (list[i].placement === place && fits(list[i])) { pick = list[i]; break; }
         }
         var cur = shown[place];
-        if (cur && pick && cur.banner.id === pick.id) return;  // already showing
+        // The website drew its page again and the banner went with it: put it back at once.
+        var lost = Boolean(cur && cur.host && !cur.host.isConnected);
+        if (cur && pick && !lost && cur.banner.id === pick.id) return;  // already showing
         if (cur) hide(place, false);
         if (!pick) return;
-        var entry = { banner: pick, host: null, timer: null };
+        var entry = { banner: pick, host: null, timer: null, measure: null };
         shown[place] = entry;
         entry.timer = setTimeout(function () {
           if (shown[place] !== entry) return;
           var drawn = draw(place, pick);
           entry.host = drawn.host;
+          entry.measure = drawn.measure;
           drawn.measure();
           if (window.ResizeObserver) new ResizeObserver(drawn.measure).observe(drawn.host);
           if (place === 'top') {
@@ -507,11 +605,30 @@
             setTimeout(function () { if (shown.top === entry && room) makeRoom(room, roomScrolls); }, 1500);
           }
           countView(pick);
-        }, Math.max(0, Number(pick.delay_seconds || 0)) * 1000);
+        }, lost ? 0 : Math.max(0, Number(pick.delay_seconds || 0)) * 1000);
       });
     }
 
-    var start = function () { refresh(); };
+    // Single-page websites: the next page's own menu arrives a moment after the address changes.
+    function newPage() {
+      seen();
+      refresh();
+      [80, 800].forEach(function (ms) {
+        setTimeout(function () { refresh(); if (shown.top && shown.top.host && room) makeRoom(room, roomScrolls); }, ms);
+      });
+    }
+    // Banners with an end time go away on pages that are still open. (Browsers can't wait longer
+    // than 24 days; nobody keeps a page open that long.)
+    list.forEach(function (b) {
+      if (b.ends_in_ms != null && b.ends_in_ms < 2000000000) setTimeout(refresh, b.ends_in_ms + 50);
+    });
+    if (window.MutationObserver) {
+      // Some sites replace the whole <body> when the page changes.
+      new MutationObserver(function () { if (document.body && document.body !== spaced) refresh(); })
+        .observe(document.documentElement, { childList: true });
+    }
+
+    var start = function () { spaced = document.body; refresh(); };
     if (document.body) start();
     else document.addEventListener('DOMContentLoaded', start);
     // Single-page websites: check again when the page changes without a reload.
@@ -520,15 +637,19 @@
       if (typeof original !== 'function') return;
       window.history[name] = function () {
         var result = original.apply(this, arguments);
-        setTimeout(refresh, 0);
+        setTimeout(newPage, 0);
         return result;
       };
     });
-    window.addEventListener('popstate', refresh);
+    window.addEventListener('popstate', newPage);
+    window.addEventListener('hashchange', refresh);
     var resizeTimer = null;
     window.addEventListener('resize', function () {
       clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(function () { if (room) makeRoom(room, roomScrolls); }, 200);
+      resizeTimer = setTimeout(function () {
+        if (shown.top && shown.top.measure) shown.top.measure();
+        if (room) makeRoom(room, roomScrolls);
+      }, 200);
     });
     if (mobileQuery) {
       if (mobileQuery.addEventListener) mobileQuery.addEventListener('change', refresh);
@@ -578,7 +699,7 @@
     var headerUnderline = config.header_underline === true || config.header_underline === 'true';
     var headerUnderlineHome = config.header_underline_home === true || config.header_underline_home === 'true';
     var inputPlaceholder = String(config.input_placeholder || 'Ask a question…').slice(0, 80);
-    var showAttachments = config.show_attachments !== false;
+    var showAttachments = config.show_attachments !== false;  // photos; other files only when asked
     var showEmoji = config.show_emoji !== false;
     var showVoice = config.show_voice !== false;
     var soundEnabled = config.sound_enabled !== false;
@@ -643,17 +764,17 @@
     // Doodle themes (the same as the Inbox's, in chatThemes.tsx). Dark mode: visitor bubble, line.
     // Light mode: visitor bubble, wallpaper, line.
     var DOODLES = {
-      'doodle-green': ['#144d37', '#2d2d2d', '#d9fdd3', '#f5f1eb', '#eee6dd'],
-      'doodle-emerald': ['#166f46', '#2d2d2d', '#1daa61', '#f5f1eb', '#eee6dd'],
-      'doodle-purple': ['#433597', '#29294d', '#5e47de', '#ffebf1', '#efe1f9'],
-      'doodle-magenta': ['#713082', '#36213d', '#c15add', '#ffebe6', '#f7e0f0'],
-      'doodle-orange': ['#853b23', '#3b2621', '#e56d53', '#fcf4e5', '#fbebe1'],
-      'doodle-teal': ['#045d56', '#153638', '#028377', '#f5f1eb', '#e1ebe8'],
-      'doodle-blue': ['#044890', '#152e45', '#2d68eb', '#e6effa', '#d2e2fc'],
-      'doodle-ocean': ['#0b4b79', '#133142', '#0b4b79', '#edf3f7', '#dee9f2'],
-      'doodle-olive': ['#3c503a', '#2a362a', '#3c503a', '#f4f5f0', '#e8ede6'],
-      'doodle-red': ['#7d112e', '#3d1e2b', '#731a2f', '#f1ede7', '#ebe5db'],
-      'doodle-slate': ['#4c4c4c', '#2d2d2d', '#333333', '#eaebeb', '#e1e2e2']
+      'doodle-green': ['#144d37', '#2d2d2d', '#d9fdd3', '#f5f1eb', '#d2c8ba'],
+      'doodle-emerald': ['#166f46', '#2d2d2d', '#17803c', '#f5f1eb', '#d2c8ba'],
+      'doodle-purple': ['#433597', '#29294d', '#5e47de', '#ffebf1', '#d2bde0'],
+      'doodle-magenta': ['#713082', '#36213d', '#9b35b8', '#ffebe6', '#ddbdd2'],
+      'doodle-orange': ['#853b23', '#3b2621', '#c2492e', '#fcf4e5', '#dec8b2'],
+      'doodle-teal': ['#045d56', '#153638', '#028377', '#f5f1eb', '#b8d0c9'],
+      'doodle-blue': ['#044890', '#152e45', '#2d68eb', '#e6effa', '#b1c9ea'],
+      'doodle-ocean': ['#0b4b79', '#133142', '#0b4b79', '#edf3f7', '#bbd0df'],
+      'doodle-olive': ['#3c503a', '#2a362a', '#3c503a', '#f4f5f0', '#c5d0c2'],
+      'doodle-red': ['#7d112e', '#3d1e2b', '#731a2f', '#f1ede7', '#cfc2b4'],
+      'doodle-slate': ['#4c4c4c', '#2d2d2d', '#333333', '#eaebeb', '#c4c7c7']
     };
     var doodle = Object.prototype.hasOwnProperty.call(DOODLES, config.chat_wallpaper) ? DOODLES[config.chat_wallpaper] : null;
     var chatWallpaper = doodle || ['none', 'dots', 'grid', 'waves', 'mesh'].indexOf(config.chat_wallpaper) >= 0 ? config.chat_wallpaper : 'none';
@@ -709,6 +830,14 @@
     host.setAttribute('data-scroll-lock-scrollable', '');
     host.setAttribute('data-theme', ['light', 'dark', 'auto'].indexOf(config.theme) >= 0 ? config.theme : 'light');
     document.body.appendChild(host);
+    if (window.MutationObserver) {
+      // Some sites replace the whole <body> when the page changes: the chat moves to the new one.
+      new MutationObserver(function () {
+        if (!document.body || host.isConnected) return;
+        document.body.appendChild(host);
+        scroll();
+      }).observe(document.documentElement, { childList: true });
+    }
     // A bottom banner pushes the chat button up so it isn't covered.
     // The bubble and panel are position:fixed inside, so they read the lift from a CSS variable.
     liftLauncher = function (px) { host.style.setProperty('--ha-lift', (px || 0) + 'px'); };
@@ -757,6 +886,8 @@
     })(color);
     var meBlue = isDarkBrand && isNeutralBrand ? '#007aff' : color;
     var meBlueDark = isDarkBrand && isNeutralBrand ? '#0a84ff' : color;
+    // As text on the dark theme, a deep brand colour (navy, pure blue) needs to be lighter to be read.
+    var meBlueText = isDarkBrand && !isNeutralBrand ? 'color-mix(in srgb,' + color + ' 45%,#fff)' : meBlueDark;
     var hBase = headerColor || color;
     var hEnd = headerColor2 || color;
     var headerBgCss = '';
@@ -815,21 +946,42 @@
       '.bubble.pill{width:auto;max-width:240px;height:48px;padding:0 18px;border-radius:999px;gap:8px;font-size:14px;font-weight:600;white-space:nowrap}',
       '.bubble-logo{width:26px;height:26px;border-radius:50%;object-fit:cover;display:block;flex-shrink:0}',
       '.bubble:hover{transform:scale(1.06)}',
-      // Unread replies: a red count on the button and a preview card above it
+      // Unread replies: a red count on the button and a stack of cards above it
       '.unread-badge{position:fixed;' + pos + ':' + Math.max(0, sidePx - 6) + 'px;bottom:calc(' + (bottomPx + 38) + 'px + var(--ha-lift, 0px));min-width:20px;height:20px;padding:0 6px;border-radius:10px;background:#ff3b30;color:#fff;font-size:11.5px;font-weight:700;line-height:20px;text-align:center;box-shadow:0 0 0 2px var(--bg);pointer-events:none;opacity:0;visibility:hidden;transform:scale(.4);transition:opacity .2s ease,transform .3s cubic-bezier(.34,1.56,.64,1),visibility .2s}',
       '.unread-badge.show{opacity:1;visibility:visible;transform:none}',
       '.np{position:fixed;' + pos + ':' + sidePx + 'px;bottom:calc(' + (bottomPx + 68) + 'px + var(--ha-lift, 0px));width:300px;max-width:calc(100vw - 40px);display:flex;gap:10px;align-items:flex-start;padding:12px 36px 12px 12px;border-radius:18px;background:var(--bg);color:var(--text);border:1px solid var(--line);box-shadow:0 14px 36px var(--shadow);cursor:pointer;text-align:left;opacity:0;visibility:hidden;transform:translateY(10px) scale(.98);transform-origin:bottom ' + pos + ';transition:opacity .22s ease,transform .32s cubic-bezier(.32,.72,0,1),visibility .22s}',
       '.np.show{opacity:1;visibility:visible;transform:none}',
-      '.np .avatar,.np .msg-av{width:32px;height:32px;flex-shrink:0}',
+      '.np .avatar{width:32px;height:32px;flex-shrink:0}',
       '.np-body{min-width:0;flex:1}',
       '.np-name{font-size:12.5px;font-weight:600;color:var(--muted);margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '.np-text{font-size:14px;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}',
       '.np-close{position:absolute;top:6px;right:6px;width:26px;height:26px;border:0;border-radius:50%;background:transparent;color:var(--muted);font-size:18px;line-height:26px;cursor:pointer;padding:0}',
       '.np-close:hover{background:var(--hover);color:var(--text)}',
-      '@media (prefers-reduced-motion:reduce){.np,.unread-badge{transition:none}}',
+      // Every card is 62px high, so its place is known without measuring: --i is 0 for the newest.
+      // The stack only catches the mouse while it is fanned out (cards and the gaps between them).
+      '.nps{position:fixed;' + pos + ':' + sidePx + 'px;bottom:calc(' + (bottomPx + 68) + 'px + var(--ha-lift, 0px));width:300px;max-width:calc(100vw - 40px);direction:ltr;pointer-events:none;opacity:0;visibility:hidden;transform:translateY(10px);transition:opacity .22s ease,transform .4s cubic-bezier(.32,.72,0,1),visibility .22s}',
+      '.nps.show{opacity:1;visibility:visible;transform:none}',
+      '.nps.show.fan,.nps.show .npc{pointer-events:auto}',
+      '.npc{position:absolute;left:0;bottom:0;z-index:calc(4 - var(--i));width:100%;height:62px;display:flex;align-items:center;gap:10px;padding:0 14px 0 12px;border:1px solid var(--them-border);border-radius:18px;background:var(--bg);color:var(--text);box-shadow:0 8px 20px -6px var(--shadow);cursor:pointer;text-align:left;transform-origin:50% 0;transform:translateY(calc(var(--i)*-8px)) scale(calc(1 - var(--i)*.05));transition:transform .45s cubic-bezier(.32,.72,0,1),opacity .12s ease}',
+      '.nps.fan .npc{transform:translateY(calc(var(--i)*-70px)) scale(1)}',
+      '.nps .npc.in{opacity:0;transform:translateY(16px) scale(.96)}',
+      '.nps .npc.out{opacity:0;pointer-events:none}',
+      '.npc:hover{background:linear-gradient(var(--hover),var(--hover)),var(--bg)}',
+      '.npc .avatar,.npc .msg-av{width:36px;height:36px;flex-shrink:0}',
+      '.npc-text{display:block;font-size:14px;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.npc-meta{display:flex;font-size:12.5px;line-height:17px;color:var(--muted);white-space:nowrap}',
+      '.npc-meta>:first-child{overflow:hidden;text-overflow:ellipsis}',
+      '.npc-meta>:last-child{flex-shrink:0;white-space:pre}',
+      '.npx{position:absolute;z-index:5;right:-' + Math.min(8, sidePx) + 'px;bottom:46px;width:24px;height:24px;padding:0;border:1px solid var(--them-border);border-radius:50%;background:var(--bg);color:var(--muted);font-size:16px;line-height:20px;cursor:pointer;opacity:0;transition:opacity .15s ease}',
+      '.npx::after{content:"";position:absolute;inset:-6px;border-radius:50%}',
+      '.npx:hover{color:var(--text)}',
+      '.nps.show:hover .npx,.nps.show:focus-within .npx{opacity:1;pointer-events:auto}',
+      '@media (hover:none){.nps.show .npx{opacity:1;pointer-events:auto}}',
+      '.np-say{position:fixed;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}',
+      '@media (prefers-reduced-motion:reduce){.np,.unread-badge{transition:none}.nps,.npc{transition:opacity .2s ease,visibility .2s}}',
       '.bubble:active{transform:scale(.92)}',
       '.bubble svg{transition:transform .28s cubic-bezier(.32,.72,0,1)}',
-      '.bubble:focus-visible,.send:focus-visible,.icon-btn:focus-visible,.cta:focus-visible,.nav-btn:focus-visible{outline:3px solid #93c5fd;outline-offset:2px}',
+      '.bubble:focus-visible,.send:focus-visible,.icon-btn:focus-visible,.cta:focus-visible,.nav-btn:focus-visible,.npc:focus-visible,.npx:focus-visible{outline:3px solid #93c5fd;outline-offset:2px}',
       '.panel{position:fixed;' + pos + ':' + sidePx + 'px;bottom:calc(' + (bottomPx + 66) + 'px + var(--ha-lift, 0px));width:380px;max-width:calc(100vw - 32px);height:560px;max-height:calc(100vh - 112px - var(--ha-lift, 0px));',
       'background:var(--bg);border-radius:34px;box-shadow:0 20px 60px var(--shadow);border:1px solid var(--line);display:flex;flex-direction:column;overflow:hidden;color:var(--text);',
       'transform-origin:bottom ' + pos + ';opacity:0;visibility:hidden;pointer-events:none;transform:translate3d(0,14px,0) scale(.84);will-change:transform,opacity;',
@@ -954,6 +1106,9 @@
       '.nav{display:flex;border-top:1px solid var(--line);background:var(--bg);padding:8px 0}',
       '.nav-btn{flex:1;background:transparent;border:0;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;padding:4px 8px;font-size:12px;font-weight:500;color:var(--muted)}',
       '.nav-btn.active{color:var(--accent-fg)}',
+      '.nav-ic{position:relative;display:flex}',
+      '.nav-ic b{position:absolute;top:-6px;left:calc(100% - 8px);min-width:16px;height:16px;padding:0 4px;border-radius:8px;background:#ff3b30;color:#fff;font-size:10.5px;line-height:16px;text-align:center;box-shadow:0 0 0 2px var(--bg);opacity:0;transform:scale(.4);transition:opacity .2s ease,transform .2s ease}',
+      '.nav-ic b.show{opacity:1;transform:none}',
       // Chat view header
       '.head{position:relative;background:var(--bg);color:var(--text);padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid var(--line)}',
       headerBgCss,
@@ -1136,10 +1291,10 @@
       '@media (prefers-reduced-motion:reduce){.status-fold,.status-fold-inner,.live-dot{transition:none!important}}',
       '.home-status{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--sub)}',
       '.home-status:empty{display:none}',
-      '@media (max-width:480px){.bubble{width:46px;height:46px;' + pos + ':14px;bottom:calc(14px + var(--ha-lift, 0px))}.bubble.pill{width:auto;height:42px;padding:0 14px}.bubble svg{width:22px;height:22px}.panel,.panel.expanded{top:0;right:0;left:0;bottom:0;width:100%;max-width:none;height:100%;max-height:none;border-radius:0;border:0;box-shadow:none;transform-origin:bottom center;transform:translate3d(0,24px,0);padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}.panel.open{transform:none}.expand-item{display:none}.input{font-size:16px}:host([data-open]) .bubble,:host([data-open]) .np,:host([data-open]) .unread-badge{display:none!important}}',
+      '@media (max-width:480px){.bubble{width:46px;height:46px;' + pos + ':14px;bottom:calc(14px + var(--ha-lift, 0px))}.np,.nps{' + pos + ':14px;bottom:calc(72px + var(--ha-lift, 0px))}.unread-badge{' + pos + ':8px;bottom:calc(44px + var(--ha-lift, 0px))}.bubble.pill{width:auto;height:42px;padding:0 14px}.bubble svg{width:22px;height:22px}.panel,.panel.expanded{top:0;right:0;left:0;bottom:0;width:100%;max-width:none;height:100%;max-height:none;border-radius:0;border:0;box-shadow:none;transform-origin:bottom center;transform:translate3d(0,24px,0);padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}.panel.open{transform:none}.expand-item{display:none}.input{font-size:16px}:host([data-open]) .bubble,:host([data-open]) .np,:host([data-open]) .nps,:host([data-open]) .unread-badge{display:none!important}}',
       '.m-close{display:none}',
       '@media (max-width:480px){.m-close{display:flex;position:absolute;top:calc(env(safe-area-inset-top) + 10px);right:10px;z-index:30;width:34px;height:34px;border:0;border-radius:50%;align-items:center;justify-content:center;cursor:pointer;background:rgba(0,0,0,.28);color:#fff;-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}.m-close svg{width:18px;height:18px}}',
-      ':host([data-hidden]) .bubble,:host([data-hidden]) .np,:host([data-hidden]) .unread-badge{display:none!important}',
+      ':host([data-hidden]) .bubble,:host([data-hidden]) .np,:host([data-hidden]) .nps,:host([data-hidden]) .unread-badge{display:none!important}',
       // iMessage-style conversation (kept last so it wins over the rules above)
       ':host{--im-gray:#e9e9eb}',
       ':host([data-theme=dark]){--im-gray:#2c2c2e}',
@@ -1226,6 +1381,7 @@
       '.up-bar{display:block;height:100%;width:0;border-radius:99px;background:#fff;transition:width .15s linear}',
       '.msg-group.pending .msg-file{opacity:.85}',
       '.up-err{color:#ef4444}',
+      '.msg-group.failed .msg-time{display:block}',
       '.up-link{border:0;background:transparent;color:var(--text);font:inherit;font-weight:600;cursor:pointer;padding:0 0 0 6px}',
       '.msg.me .msg-file{background:' + meBlue + '!important;color:#fff!important}',
       ':host([data-theme=dark]) .msg.me .msg-file{background:' + meBlueDark + '!important}',
@@ -1254,16 +1410,47 @@
       '.thread-preview{font-size:14px;margin-top:3px}',
       '.thread-del{opacity:0;transition:opacity .15s ease,color .15s ease,background .15s ease}',
       '.thread-row:hover .thread-del,.thread-del:focus-visible{opacity:1}',
+      '.thread-row.asking{display:grid;grid-template-columns:minmax(0,1fr);overflow:hidden}.thread-row.asking:hover{background:transparent}',
+      '.thread-row.asking>*{grid-area:1/1}.asking>.thread,.asking>.thread-del{visibility:hidden}.asking>.thread-del{justify-self:end;align-self:center}',
+      '.thread-ask{display:flex;align-items:center;gap:8px;min-height:66px;padding:8px 14px 8px 18px;box-sizing:border-box}',
+      '.thread-ask p{flex:1;min-width:0;margin:0;font-size:13.5px;line-height:1.35}',
+      '.thread-ask .cta{width:auto;flex:none;padding:8px 14px;font-size:13px;box-shadow:none}.thread-ask .cta:disabled{opacity:.6}',
+      '.thread-ask .cta.danger{background:#d92d20!important;color:#fff;min-width:84px}',
+      '.thread-ask .cta.ghost{color:var(--text)!important;border-color:var(--field-border)!important}',
+      '.waiting-files{display:flex;flex-wrap:wrap;gap:6px;padding:2px 0 6px}',
+      '.waiting-file{position:relative;height:60px;max-width:160px;border-radius:14px;background:var(--surface);display:flex;align-items:center;font-size:12px;color:var(--text)}',
+      '.waiting-file.new{animation:waiting-in .2s cubic-bezier(.2,.8,.2,1)}',
+      '@keyframes waiting-in{from{opacity:0;transform:scale(.86)}}',
+      '@media (prefers-reduced-motion:reduce){.waiting-file.new{animation:none}}',
+      '.waiting-file img{height:100%;width:60px;object-fit:cover;border-radius:14px;display:block}',
+      '.waiting-file span{padding:0 28px 0 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      // The cross sits inside the photo; the area that takes the tap is bigger than what shows.
+      '.waiting-file button{position:absolute;top:0;right:0;width:30px;height:30px;border:0;background:none;color:#fff;padding:0;cursor:pointer}',
+      '.waiting-file button svg{position:absolute;top:4px;right:4px;width:18px;height:18px;padding:5px;box-sizing:border-box;border-radius:50%;background:rgba(0,0,0,.55);transition:background .15s ease}',
+      '.waiting-file button:hover svg{background:rgba(0,0,0,.8)}',
+      '.waiting-add{width:60px;height:60px;border-radius:14px;border:0;background:var(--them);color:var(--sub);display:flex;align-items:center;justify-content:center;padding:0;cursor:pointer;transition:color .15s ease}',
+      '.waiting-add:hover{color:var(--text)}',
+      '.waiting-add svg{width:20px;height:20px}',
+      '.waiting-info{flex-basis:100%;display:flex;align-items:center;gap:4px;font-size:12px;color:var(--sub);padding:2px 0 0 1px}',
+      '.waiting-info i{width:6px;height:6px;border-radius:50%;background:var(--muted);opacity:.4}',
+      '.waiting-info i.on{background:var(--accent-fg);opacity:1}',
+      '.waiting-info i+span{margin-left:4px}',
+      '.attach.off{opacity:.4}',
+      '.ask-file .msg-file-sub{color:var(--sub)!important}',
+      '.msg:not(.img-only) .ask-file{width:calc(100% + 10px);max-width:none}',
+      '.ask-file:disabled{cursor:default;filter:none}.ask-file.done .msg-file-icon{background:#1f8a4c}',
+      '.composer.has-files .send{background:' + meBlue + '!important;color:#fff!important}',
       '@media (hover:none){.thread-del{opacity:1}}',
       '.msgs-cta-wrap{border-top:0;padding:10px 16px 14px}',
       '.cta:not(.ghost){background:' + meBlue + ';color:#fff;box-shadow:none!important}',
       ':host([data-theme=dark]) .cta:not(.ghost){background:' + meBlueDark + ';color:#fff}',
       '@media (prefers-color-scheme:dark){:host([data-theme=auto]) .cta:not(.ghost){background:' + meBlueDark + ';color:#fff}}',
       '.cta.ghost{color:' + meBlue + ';border-color:' + meBlue + '}',
-      ':host([data-theme=dark]) .cta.ghost{color:' + meBlueDark + ';border-color:' + meBlueDark + '}',
+      ':host([data-theme=dark]) .cta.ghost{color:' + meBlueText + ';border-color:' + meBlueText + '}',
+      '@media (prefers-color-scheme:dark){:host([data-theme=auto]) .cta.ghost{color:' + meBlueText + ';border-color:' + meBlueText + '}}',
       '.nav-btn.active{color:' + meBlue + '}',
-      ':host([data-theme=dark]) .nav-btn.active{color:' + meBlueDark + '}',
-      '@media (prefers-color-scheme:dark){:host([data-theme=auto]) .nav-btn.active{color:' + meBlueDark + '}}',
+      ':host([data-theme=dark]) .nav-btn.active{color:' + meBlueText + '}',
+      '@media (prefers-color-scheme:dark){:host([data-theme=auto]) .nav-btn.active{color:' + meBlueText + '}}',
       // iOS-style Home view
       ':host{--im-card:#f2f2f7}',
       ':host([data-theme=dark]){--im-card:#232326}',
@@ -1318,7 +1505,6 @@
         '@media (max-width:480px){.home-ask textarea{font-size:16px}}'  // smaller and iPhones zoom in
       ) : '',
       news ? (
-        '.nav-ic{position:relative;display:flex}' +
         '.nav-ic i{position:absolute;top:-3px;right:-5px;width:8px;height:8px;border-radius:50%;background:#ff3b30;box-shadow:0 0 0 2px var(--bg);opacity:0;transform:scale(.4);transition:opacity .2s ease,transform .2s ease}' +
         '.nav-btn.fresh .nav-ic i{opacity:1;transform:none}' +
         '.home-news{display:flex;align-items:center;gap:12px;width:100%;padding:12px 14px;border:0;text-align:left;color:var(--text);cursor:pointer;transition:background .15s ease}' +
@@ -1529,6 +1715,12 @@
     var DOWNLOAD_ICON =
       '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
       'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+    var CAMERA_ICON =
+      '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>';
+    var VIDEO_ICON =
+      '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>';
+    var CHECK_ICON =
+      '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg>';
     var FILE_ICON =
       '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
       'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
@@ -1586,6 +1778,7 @@
     }
 
     var ticketNavBtns = [];
+    var msgsNavBtns = [];
     var helpOn = config.help_tab === true && config.help_articles !== false;
     function setTicketsTabVisible(show) {
       ticketNavBtns.forEach(function (btn) { btn.style.display = show ? '' : 'none'; });
@@ -1598,7 +1791,8 @@
       hBtn.addEventListener('click', function () { setView('home'); });
       var mBtn = el('button', 'nav-btn' + (activeTab === 'messages' ? ' active' : ''));
       mBtn.type = 'button';
-      mBtn.innerHTML = MSGS_ICON + '<span>Messages</span>';
+      mBtn.innerHTML = '<span class="nav-ic">' + MSGS_ICON + '<b></b></span><span>Messages</span>';
+      msgsNavBtns.push(mBtn);  // renderUnread puts the count on it
       mBtn.addEventListener('click', function () { setView('messages'); });
       var tBtn = el('button', 'nav-btn' + (activeTab === 'tickets' ? ' active' : ''));
       tBtn.type = 'button';
@@ -1674,6 +1868,7 @@
       // Type the question right here: the chat opens with it already sent.
       homeAsk = el('form', 'home-ask');
       var askBox = el('textarea');
+      askBox.dir = 'auto';
       askBox.rows = 2;
       askBox.maxLength = 1000;
       askBox.placeholder = inputPlaceholder;
@@ -1889,7 +2084,7 @@
       if (script.getAttribute('data-preview') !== '1') {
         for (var i = 0; i < rules.length; i++) {
           var rule = String(rules[i].page || '').trim().toLowerCase();
-          if (rule && pageMatches(rule) && Array.isArray(rules[i].articles) && rules[i].articles.length) return rules[i].articles;
+          if (rule && pageRule(rule) && Array.isArray(rules[i].articles) && rules[i].articles.length) return rules[i].articles;
         }
       }
       return Array.isArray(suggestedCfg.articles) ? suggestedCfg.articles : [];
@@ -1980,15 +2175,8 @@
         btn.type = 'button';
         btn.addEventListener('click', function () {
           setView('chat');
-          if (state.token && !contact.classList.contains('show')) {
-            input.value = promptText;
-            send.disabled = false;
-            form.dispatchEvent(new Event('submit', { cancelable: true }));
-          } else {
-            pendingStarterPrompt = promptText;
-            input.value = promptText;
-            send.disabled = false;
-          }
+          if (state.token && !contact.classList.contains('show')) sendChatText(promptText, true);
+          else pendingStarterPrompt = promptText;
         });
         promptWrap.appendChild(btn);
       });
@@ -2012,6 +2200,7 @@
       if (!token) return;
       var vid = visitorId || state.visitorId || null;
       var ts = updatedAt || Date.now();
+      var known = threads.filter(function (t) { return t.token === token || (prevToken && t.token === prevToken) || (vid && t.id === vid); });
       var next = [{
         id: vid,
         token: token,
@@ -2020,14 +2209,22 @@
         humanHandoff: Boolean(state.humanHandoff),
         assignedAgent: state.assignedAgent || null,
         people: peopleHere(),
+        unread: known[0] ? known[0].unread || 0 : 0,
+        seenAt: known[0] ? known[0].seenAt || 0 : 0,
+        countedAt: known[0] ? known[0].countedAt || 0 : 0,
       }];
-      threads.forEach(function (t) {
-        if (t.token === token || (prevToken && t.token === prevToken)) return;
-        if (vid && t.id === vid) return;
-        next.push(t);
+      // A login gives the chat a new name; its cards go along.
+      cards.forEach(function (c) {
+        if (!known.some(function (t) { return t.token === c.token; })) return;
+        c.token = token;
+        c.id = vid;
       });
-      next.sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
+      threads.forEach(function (t) { if (known.indexOf(t) < 0) next.push(t); });
       threads = next.slice(0, 25);
+      sortThreads();
+    }
+    function sortThreads() {
+      threads.sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
       saveThreads(threads);
       renderThreads();
     }
@@ -2049,45 +2246,141 @@
       }
     }
 
-    function setThreadUnread(token, count) {
-      if (!token) return;
-      var changed = false;
-      threads.forEach(function (t) {
-        if (t.token === token || (state.visitorId && t.id === state.visitorId)) {
-          var next = Math.max(0, count || 0);
-          if ((t.unread || 0) !== next) {
-            t.unread = next;
-            changed = true;
-          }
-        }
-      });
-      if (changed) {
-        saveThreads(threads);
-        renderThreads();
-      }
+    // The chat on screen now, or the one that would be if the window were open.
+    function isCurrent(t) {
+      return t.token === state.token || Boolean(state.visitorId && t.id === state.visitorId);
+    }
+    function pickThread(token) {
+      if (state.token === token) return;
+      leaveBox();
+      state.token = token;
+      state.visitorId = (threads.filter(function (t) { return t.token === token; })[0] || {}).id || null;
+      saveToken(token);
+      disconnect();
+      forgetMarks();
+      state.started = false;
+      log.textContent = '';
+    }
+    // Another chat is opened: how far this one was read, and what it was still loading.
+    function forgetMarks() {
+      state.latestAt = state.sentSeenAt = state.sentDeliveredAt = 0;
+      state.turn += 1;
+      state.from = null;
+      state.syncInFlight = false;
     }
 
-    function deleteThread(token) {
-      threads = threads.filter(function (t) { return t.token !== token; });
+    // The bin asks first, in the chat's own row. The chat leaves the list only once it is really
+    // deleted: without internet it used to vanish here and stay with the team.
+    var asking = null;  // { token, busy, failed }
+    function ask(next) {
+      var was = asking;
+      var old = was && rowOf(was.token);
+      old = old && old.querySelector('.thread-ask');
+      asking = next;
+      renderThreads();
+      if (was && next && was.token === next.token) return;
+      if (next) slideAsk(rowOf(next.token));
+      if (old) slideAsk(rowOf(was.token), old);
+    }
+    function rowOf(token) {
+      return Array.prototype.filter.call(threadList.children, function (r) { return r.token === token; })[0] || null;
+    }
+    // The question comes in from the right and pushes the chat out to the left. `leaving` is the
+    // question on its way back out.
+    function slideAsk(row, leaving) {
+      if (!row || !row.offsetHeight || !canMove()) return;
+      var how = { duration: 320, easing: SOFT };
+      var glide = function (node, away) {
+        if (!node) return null;
+        var out = { transform: 'translateX(' + away + ')', visibility: 'visible' };
+        var home = { transform: 'none', visibility: 'visible' };
+        return node.animate((node.className === 'thread-ask') === !leaving ? [out, home] : [home, out], how);
+      };
+      if (leaving) {
+        row.classList.add('asking');
+        leaving.setAttribute('aria-hidden', 'true');
+        leaving.style.pointerEvents = 'none';
+        row.appendChild(leaving);
+      }
+      glide(row.querySelector('.thread'), '-100%');
+      var moving = glide(row.querySelector('.thread-ask'), '100%');
+      if (leaving && moving) moving.onfinish = moving.oncancel = function () {
+        leaving.remove();
+        row.classList.remove('asking');
+      };
+    }
+    // A deleted chat's row folds away; the list below follows it up.
+    function foldRow(row) {
+      if (!row || !row.offsetHeight || document.hidden || !canMove()) { renderThreads(); return; }
+      row.style.overflow = 'hidden';
+      row.style.pointerEvents = 'none';
+      var fold = row.animate(
+        [{ height: row.offsetHeight + 'px', opacity: 1 }, { opacity: 0, offset: 0.5 }, { height: '0px', opacity: 0 }],
+        { duration: 280, easing: SOFT, fill: 'forwards' }
+      );
+      fold.onfinish = function () { if (row.parentNode) renderThreads(); };
+    }
+    function askRow(t) {
+      var row = el('div', 'thread-ask');
+      row.setAttribute('role', 'group');
+      row.setAttribute('aria-label', 'Delete conversation');
+      var text = el('p', null, asking.failed
+        ? "Couldn't delete it. Check your internet and try again."
+        : 'Delete this chat? This can\u2019t be undone.');
+      if (asking.failed) text.setAttribute('role', 'alert');
+      var keep = el('button', 'cta ghost', 'Cancel');
+      keep.type = 'button';
+      keep.addEventListener('click', function () { ask(null); });
+      var go = el('button', 'cta danger', asking.busy ? 'Deleting\u2026' : asking.failed ? 'Try again' : 'Delete');
+      go.type = 'button';
+      keep.disabled = go.disabled = Boolean(asking.busy);
+      go.addEventListener('click', function () { deleteThread(t.token, t.id); });
+      row.appendChild(text);
+      row.appendChild(keep);
+      row.appendChild(go);
+      return row;
+    }
+    function deleteThread(token, id) {
+      ask({ token: token, busy: true });
+      fetch(base + '/api/widget/session/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: token }),
+      }).then(function (r) {
+        // 401: this chat can't be opened any more (too old), so there is nothing left to delete.
+        if (!r.ok && r.status !== 401) throw new Error('not deleted');
+        forgetThread(token, id);
+      }).catch(function () {
+        if (asking && asking.token === token) ask({ token: token, failed: true });
+      });
+    }
+    function forgetThread(token, id) {
+      var row = rowOf(token);
+      if (asking && asking.token === token) asking = null;
+      if (id) delete drafts[id];
+      var kept = function (t) { return t.token !== token && !(id && t.id === id); };
+      threads = threads.filter(kept);
+      cards = cards.filter(kept);
       saveThreads(threads);
-      if (state.token === token) {
+      renderUnread();
+      if (state.token === token || (id && state.visitorId === id)) {
+        leaveBox();
+        if (id) delete drafts[id];
         state.token = threads[0] ? threads[0].token : null;
         state.visitorId = threads[0] ? (threads[0].id || null) : null;
         saveToken(state.token);
         disconnect();
+        forgetMarks();
         state.started = false;
         state.hasMessages = false;
         state.humanHandoff = false;
         state.assignedAgent = null;
         renderHeadAvatar();
         log.textContent = '';
+        // The next chat is live again once the row has folded away, also with the window closed.
+        if (state.token) setTimeout(function () { start(); }, 300);
       }
-      renderThreads();
-      fetch(base + '/api/widget/session/delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: token }),
-      }).catch(function () { /* already removed locally */ });
+      foldRow(row);
     }
 
     function plainText(s) {
@@ -2151,14 +2444,7 @@
         btn.appendChild(av);
         btn.appendChild(info);
         btn.addEventListener('click', function () {
-          if (state.token !== t.token) {
-            state.token = t.token;
-            state.visitorId = t.id || null;
-            saveToken(t.token);
-            disconnect();
-            state.started = false;
-            log.textContent = '';
-          }
+          pickThread(t.token);
           setView('chat');
         });
         var del = el('button', 'thread-del');
@@ -2168,10 +2454,17 @@
         del.innerHTML = TRASH_ICON;
         del.addEventListener('click', function (e) {
           e.stopPropagation();
-          deleteThread(t.token);
+          ask({ token: t.token });
+          var first = threadList.querySelector('.thread-ask button');
+          if (first) first.focus({ preventScroll: true });
         });
+        row.token = t.token;
         row.appendChild(btn);
         row.appendChild(del);
+        if (asking && asking.token === t.token) {
+          row.classList.add('asking');
+          row.appendChild(askRow(t));
+        }
         threadList.appendChild(row);
       });
     }
@@ -2182,21 +2475,29 @@
     msgsCta.type = 'button';
     msgsCta.addEventListener('click', function () {
       if (!state.token) { setView('chat'); return; }
+      var from = state.token;
+      leaveBox();
+      input.value = drafts.fresh || '';
+      waitingFiles = heldFiles.fresh || [];
+      delete drafts.fresh;
+      delete heldFiles.fresh;
+      drawWaiting();
       // Ask the server for a new thread (it keeps the visitor's name and email, and a logged-in
       // visitor would otherwise be sent back to their usual thread).
       disconnect();
-      state.started = true;
+      forgetMarks();
+      // No chat at all until the new one is there: nothing sent now may go to the one they leave.
+      state.from = from;
+      state.token = null;
+      state.visitorId = null;
+      state.started = false;
+      state.ready = false;
       state.hasMessages = false;
       state.humanHandoff = false;
       state.assignedAgent = null;
       renderHeadAvatar();
       log.textContent = '';
-      msgsCta.disabled = true;
       setView('chat');
-      postSession({ new_conversation: true })
-        .then(function (data) { applySession(data); input.focus(); })
-        .catch(function (err) { note(err.message || 'Could not start a new conversation.'); })
-        .finally(function () { msgsCta.disabled = false; });
     });
     msgsCtaWrap.appendChild(msgsCta);
     var myTickets = el('div', 'my-tickets');
@@ -2472,20 +2773,18 @@
     var helpLogTimer = null;
     var helpQuery = '';
     var helpArtFrom = 'help';
-    var helpDataToken = null;
-    var helpSessionWait = null;
+    var helpWanted = null;
+    var helpDataFor = null;
     function signedInUser() { return !!(state.user && state.user.email && state.user.hash); }
     // A customer the website signed in may read signed-in-only articles. The server knows them
     // by the chat's visitor pass, which is made when the chat starts; start it now if needed.
     function helpSession() {
-      if (!signedInUser() || state.token) return helpSessionWait || Promise.resolve();
-      if (!helpSessionWait) {
-        state.started = true;
-        helpSessionWait = postSession({}).then(applySession).catch(function () { state.started = false; })
-          .then(function () { helpSessionWait = null; });
-      }
-      return helpSessionWait;
+      if (!signedInUser() || state.token) return Promise.resolve();
+      start();
+      return state.starting;
     }
+    // Whose list it is: signed-in customers may see more.
+    function helpReader() { return signedInUser() ? state.user.email : null; }
     function helpApi(path, opts) {
       opts = opts || {};
       var headers = {};
@@ -2533,21 +2832,20 @@
     }
     function askUs(question) {
       setView('chat');
-      if (question) {
-        input.value = question;
+      if (question && input.value.indexOf(question) === -1) {
+        input.value = (input.value.trim() ? input.value + '\n' : '') + question;
+        fitBox();
         send.disabled = false;
       }
     }
     function loadHelp() {
-      // A signed-in customer without a pass yet must not reuse the anonymous list.
-      var pass = signedInUser() ? (state.token || 'pending') : null;
-      if (helpData && helpDataToken === pass) return Promise.resolve(helpData);
+      if (helpData && helpDataFor === helpReader()) return Promise.resolve(helpData);
       if (!helpLoading) {
         helpLoading = helpSession().then(function () {
-          var asked = signedInUser() ? state.token : null;
+          var asked = state.token ? helpReader() : null;
           return helpApi('').then(function (d) {
             helpData = d;
-            helpDataToken = asked;  // signing in or out later shows a different list
+            helpDataFor = asked;  // signing in or out later shows a different list
             helpLoading = null;
             return d;
           });
@@ -2555,13 +2853,19 @@
       }
       return helpLoading;
     }
-    function showHelpHome() {
+    // Signed in or out: what is on the Help tab was made for someone else.
+    function helpChanged() {
+      if (!helpData || helpDataFor === helpReader()) return;
+      helpOpenCol = null;
+      if (activeView === 'help') showHelpHome();
+    }
+    function showHelpHome(loaded) {
       helpOpenCol = null;
       if (helpQuery) return;
       helpBody.textContent = '';
-      if (!helpData) {
+      if (!helpData || (loaded !== true && helpDataFor !== helpReader())) {
         helpBody.appendChild(el('div', 'help-empty', 'Loading…'));
-        loadHelp().then(showHelpHome).catch(function () {
+        loadHelp().then(function () { showHelpHome(true); }).catch(function () {
           helpBody.textContent = '';
           helpBody.appendChild(el('div', 'help-empty', 'Couldn\u2019t load help articles. Please try again.'));
         });
@@ -2686,7 +2990,9 @@
       helpArtBody.textContent = '';
       helpArtBody.appendChild(el('div', 'help-empty', 'Loading…'));
       setView('help-article');
+      helpWanted = id;
       helpSession().then(function () { return helpApi('/articles/' + id); }).then(function (a) {
+        if (helpWanted !== id) return;  // another one was opened meanwhile
         helpTopTitle.textContent = a.title || 'Help';
         helpArtBody.textContent = '';
         var art = el('div', 'help-art');
@@ -2830,6 +3136,7 @@
         helpArtBody.scrollTop = 0;
         helpApi('/articles/' + a.id + '/view', { method: 'POST' }).catch(function () {});
       }).catch(function (e) {
+        if (helpWanted !== id) return;
         helpArtBody.textContent = '';
         helpArtBody.appendChild(el('div', 'help-empty', e && e.status === 403
           ? 'This article is for signed-in customers. Sign in on this website to read it.'
@@ -3092,6 +3399,7 @@
     var form = el('form', 'form');
     var composer = el('div', 'composer');
     var input = el('textarea', 'input');
+    input.dir = 'auto';  // Hebrew and Arabic start on the right
     input.rows = 1;
     input.maxLength = 1000;
     input.placeholder = inputPlaceholder;
@@ -3102,19 +3410,351 @@
     send.innerHTML = SEND_ICON;
     // Attach a photo or document (screenshots of an error, a bill...).
     var attach = el('label', 'attach');
-    attach.setAttribute('aria-label', 'Attach a photo or file');
-    attach.title = 'Attach a photo or file';
+    attach.setAttribute('aria-label', 'Attach a photo');
+    attach.title = 'Attach a photo';
     attach.innerHTML = CLIP_ICON;
     var fileInput = el('input');
     fileInput.type = 'file';
     fileInput.multiple = true;
-    fileInput.accept = 'image/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.txt,.zip';
+    fileInput.accept = 'image/*';
     fileInput.className = 'file-input';
     attach.appendChild(fileInput);
     fileInput.addEventListener('change', function () {
       var files = Array.prototype.slice.call(fileInput.files || []);
       fileInput.value = '';
-      files.forEach(sendFile);
+      addPhotos(files, null);
+    });
+    attach.addEventListener('click', function (e) {
+      if (state.photosLeft !== 0) return;
+      e.preventDefault();
+      askAgain(function () { fileInput.click(); });
+    });
+    // All used, as far as we know: a teammate may have replied in another chat, or a day passed.
+    function askAgain(go) {
+      var token = state.token;
+      if (!token) return;
+      postSession({}).then(function (data) {
+        if (state.token !== token) return;
+        setPhotos(data.photos);
+        if (state.photosLeft === 0) photosFull();
+        else go();
+      }).catch(function () { note('Couldn’t connect. Please try again in a moment.'); });
+    }
+
+    // What a teammate asked for, or the bot when something is broken: a card in the chat.
+    var ASKS = {
+      photo: ['Add a photo', 'Up to 10 MB each', 'image/*'],
+      pdf: ['Add your PDF', 'Under 10 MB', '.pdf,application/pdf'],
+      video: ['Add your video', 'Under 50 MB', 'video/*'],
+    };
+    var askInput = el('input', 'file-input');
+    askInput.type = 'file';
+    askInput.tabIndex = -1;
+    askInput.setAttribute('aria-hidden', 'true');
+    var askedFor = null;
+    askInput.addEventListener('change', function () {
+      var files = Array.prototype.slice.call(askInput.files || []);
+      var ask = askedFor;
+      askInput.value = '';
+      if (!ask || !files.length || ask.token !== state.token) return;
+      if (ask.kind === 'photo') addPhotos(files, ask.id);
+      else sendFile(files[0], ask);
+    });
+    function askCard(item, fromTeam) {
+      var words = ASKS[item.kind];
+      var card = el('button', 'msg-file msg-article ask-file');
+      card.type = 'button';
+      card.setAttribute('data-ask', item.ask);
+      card.setAttribute('data-kind', item.kind);
+      card.appendChild(el('span', 'msg-file-icon'));
+      var info = el('span', 'msg-file-info');
+      info.appendChild(el('span', 'msg-file-name'));
+      info.appendChild(el('span', 'msg-file-sub'));
+      card.appendChild(info);
+      askCount(card, 0);
+      card.addEventListener('click', function () {
+        // Only a teammate's request goes past the limit; the bot's is an ordinary photo.
+        var pick = function () {
+          askedFor = { kind: item.kind, id: fromTeam ? item.ask : null, token: state.token };
+          askInput.accept = words[2];
+          askInput.multiple = item.kind === 'photo';
+          askInput.click();
+        };
+        if (!fromTeam && state.photosLeft === 0) askAgain(pick);
+        else pick();
+      });
+      return card;
+    }
+    // How many came in: the card says so. A PDF or video is asked for once; photos can be more.
+    function askCount(card, sent) {
+      var kind = card.getAttribute('data-kind');
+      card.setAttribute('data-sent', String(sent));
+      card.classList.toggle('done', sent > 0);
+      card.disabled = !showAttachments || sent > 0 && (kind !== 'photo' || sent >= 5);
+      card.querySelector('.msg-file-icon').innerHTML = sent ? CHECK_ICON : kind === 'photo' ? CAMERA_ICON : kind === 'video' ? VIDEO_ICON : FILE_ICON;
+      card.querySelector('.msg-file-name').textContent = !sent ? ASKS[kind][0] : kind === 'photo' ? (sent === 1 ? 'Photo sent' : sent + ' photos sent') : kind === 'pdf' ? 'PDF sent' : 'Video sent';
+      card.querySelector('.msg-file-sub').textContent = !sent ? ASKS[kind][1] : card.disabled ? 'Thank you!' : 'Tap to add another';
+    }
+    // The team deleted the files of a message: they go here too, without moving the rest.
+    function dropFiles(at, files) {
+      var first = null;
+      (files || []).forEach(function (f) {
+        var href = safeHref(f.url);
+        // The same photo can be in more messages: the one sent at that time.
+        var link = Array.prototype.slice.call(log.querySelectorAll('.msg-img-link,.msg-file[href]')).filter(function (a) {
+          return a.getAttribute('href') === href && (!first || first.contains(a));
+        }).sort(function (a, b) {
+          var far = function (x) { return Math.abs((Number(x.closest('.msg-group').getAttribute('data-at')) || 0) - at); };
+          return far(a) - far(b);
+        })[0];
+        if (!link) return;
+        first = link.closest('.msg-group');
+        link.remove();
+        if (first.classList.contains('me')) askAnswered(f, -1);
+      });
+      if (!first) return;
+      var newest = lastItem() === first;
+      if (!first.querySelector('.msg').childNodes.length) {
+        var before = first.previousElementSibling;
+        var after = first.nextElementSibling;
+        var run = Boolean(after && after.classList.contains('cont'));
+        if (first.classList.contains('cont')) { if (before) before.classList.toggle('has-next', run); }
+        else if (run) after.classList.remove('cont');
+        if (before && before.classList.contains('time-sep') && !run && (!after || after.classList.contains('time-sep'))) before.remove();
+        first.remove();
+        if (!first.classList.contains('me')) unreadGone(at);
+      }
+      if (newest) {
+        var groups = log.querySelectorAll('.msg-group');
+        var last = groups[groups.length - 1];
+        var words = last && last.querySelector('.msg');
+        var line = !words ? '' : words.querySelector('.msg-img') ? '📷 Photo' : (words.querySelector('.msg-file-name') || words).textContent.slice(0, 200);
+        upsertThread(state.token, line, state.visitorId, null, last ? Number(last.getAttribute('data-at')) || 0 : 0);
+      }
+    }
+    function askAnswered(att, more) {
+      var cards = Array.prototype.slice.call(log.querySelectorAll('.ask-file'));
+      var card = cards.filter(function (c) { return att.ask && c.getAttribute('data-ask') === att.ask; })[0];
+      if (!card && att.type === 'image') card = cards.filter(function (c) { return c.getAttribute('data-kind') === 'photo'; }).pop();
+      if (!card) return;
+      askCount(card, Math.max(0, (Number(card.getAttribute('data-sent')) || 0) + (more || 1)));
+    }
+    function setPhotos(photos) {
+      if (!photos) return;
+      var before = state.photosLeft;
+      state.photosLeft = photos.left === null ? null : Number(photos.left) || 0;
+      state.noPhotos = photos.limit === 0;  // the team turned them off in this chat
+      attach.classList.toggle('off', state.photosLeft === 0);
+      attach.title = 'Attach a photo' + (state.photosLeft ? ' (' + state.photosLeft + ' left)' : '');
+      if (waitingFiles && waitingFiles.length && state.photosLeft !== before) drawWaiting();  // the team allowed more
+      if (before === 0 && state.photosLeft !== 0) {
+        var told = log.querySelector('.photos-full');
+        if (told) told.remove();
+      }
+    }
+    // All photos used: said once, under the newest message. They can always keep writing.
+    function photosFull() {
+      var told = log.querySelector('.photos-full');
+      if (told) told.remove();
+      addLast(el('div', 'sys-note photos-full', state.noPhotos
+        ? 'Photos can\u2019t be sent right now. Please describe it in a message instead.'
+        : 'Thanks, we\u2019ve passed your photos to our team. You can add more after they reply.'));
+      if (!state.teamLive && !state.ticket && !log.querySelector('.choices,.tform')) renderChoices('ticket_option');
+      scroll();
+    }
+    function photoRoom(ask) {
+      return ask || state.photosLeft === null || state.photosLeft === undefined ? MAX_WAITING : Math.min(MAX_WAITING, state.photosLeft);
+    }
+    // Picked or pasted photos wait above the text, so a wrong one can be taken out again.
+    function addPhotos(files, ask) {
+      var photos = files.filter(function (f) { return /^image\//.test(f.type || '') && f.type !== 'image/svg+xml'; });
+      if (photos.length < files.length) note('Only photos can be sent here.');
+      var room = Math.max(0, photoRoom(ask) - waitingFiles.length);
+      waitingFiles = waitingFiles.concat(photos.slice(0, room).map(function (f) { return { file: f, ask: ask }; }));
+      if (photos.length > room) {
+        if (room === 0 && !waitingFiles.length) photosFull();
+        else note('You can add up to ' + photoRoom(ask) + (photoRoom(ask) === 1 ? ' photo' : ' photos') + ' now.');
+      }
+      drawWaiting();
+      scroll();
+    }
+
+    // What is typed but not sent stays with its chat, also on the website's next page. In this tab
+    // only, and gone once the tab closes or the visitor logs out.
+    var draftsKey = 'instaflow_drafts_' + key;
+    function readDrafts() {
+      try { return JSON.parse(window.sessionStorage.getItem(draftsKey)) || {}; } catch (e) { return {}; }
+    }
+    var drafts = readDrafts();
+    var heldFiles = {};      // pasted pictures of the other chats: files can't go to the next page
+    var boxOf = null;        // whose text is in the box; null: a chat that is still opening
+    var waitingFiles = [];   // pasted, going out with Send: [{ file, url }]
+    // Sent but not arrived yet, or it couldn't be: { node, chat, token }, a text also { id, text,
+    // at, page }. It stays in its own chat with Retry. No token: that chat is still opening.
+    var unsent = drafts.unsent || [];
+    function fitBox() {
+      input.style.height = 'auto';
+      if (input.scrollHeight) input.style.height = Math.min(input.scrollHeight, 110) + 'px';
+    }
+    function setDraft(name, value) {
+      if (value) drafts[name] = value;
+      else delete drafts[name];
+    }
+    function keepBox() {
+      setDraft(boxOf || 'new', input.value.trim() ? input.value : '');
+    }
+    // Before another chat is opened: its own text comes with it, never this one's.
+    function leaveBox() {
+      stopVoice(true);
+      // A new chat nothing was sent in isn't in the list: its text waits for the next new chat.
+      var name = boxOf && state.hasMessages ? boxOf : 'fresh';
+      if (boxOf) delete drafts[boxOf];
+      if (input.value.trim()) drafts[name] = input.value;
+      if (waitingFiles.length) heldFiles[name] = waitingFiles;
+      input.value = '';
+      waitingFiles = [];
+      boxOf = null;
+      // Sent in a new chat that never opened: it waits with that text, for the next new chat.
+      unsent = unsent.filter(function (u) {
+        if (u.token) return true;
+        drafts.fresh = (drafts.fresh ? drafts.fresh + '\n' : '') + u.text;
+        return false;
+      });
+      drawWaiting();
+      fitBox();
+    }
+    function fillBox(id) {
+      if (!id || id === boxOf) return;
+      // The same visitor under a new id (just signed in), or typed while the chat was opening.
+      var typed = input.value.trim() ? input.value : drafts['new'] || '';
+      var saved = drafts[id] || '';
+      if (boxOf) delete drafts[boxOf];
+      delete drafts['new'];
+      boxOf = id;
+      if (saved && typed && saved !== typed) typed = (saved + '\n' + typed).slice(0, input.maxLength);
+      if ((typed || saved) !== input.value) input.value = typed || saved;
+      waitingFiles = (heldFiles[id] || []).concat(waitingFiles);
+      delete heldFiles[id];
+      drawWaiting();
+      fitBox();
+    }
+    function forgetDrafts() {
+      stopVoice(false);
+      drafts = {};
+      unsent = [];
+      heldFiles = {};
+      waitingFiles = [];
+      boxOf = null;
+      input.value = nameField.value = emailField.value = '';
+      if (homeAsk) { askBox.value = ''; askFit(); }
+      drawWaiting();
+      writeDrafts();
+    }
+    function writeDrafts() {
+      var any = Object.keys(drafts).some(function (k) { return k !== 'user'; });
+      try {
+        if (any) window.sessionStorage.setItem(draftsKey, JSON.stringify(drafts));
+        else window.sessionStorage.removeItem(draftsKey);
+      } catch (e) { /* storage blocked or full */ }
+    }
+    function keepDrafts() {
+      keepBox();
+      if (homeAsk) setDraft('home', askBox.value.trim() ? askBox.value : '');
+      setDraft('who', nameField.value || emailField.value ? [nameField.value, emailField.value] : null);
+      // Still on its way: the next page sends it again, and the server takes it once.
+      var texts = unsent.filter(function (u) { return u.text; });
+      setDraft('unsent', texts.length ? texts.map(function (u) {
+        return { id: u.id, text: u.text, at: u.at, page: u.page, chat: u.chat, token: u.token };
+      }) : null);
+      writeDrafts();
+    }
+    // Someone else signed in on this browser, and the website didn't call reset().
+    function checkDrafts() {
+      if (!state.user) return;
+      if (drafts.user && drafts.user !== state.user.email) forgetDrafts();
+      drafts.user = state.user.email;
+    }
+    checkDrafts();
+    window.addEventListener('pagehide', keepDrafts);
+    window.addEventListener('pageshow', function (e) {
+      if (!e.persisted) return;
+      // Back to a page the browser kept: the text may have been sent from the page after it.
+      drafts = readDrafts();
+      if (boxOf) input.value = drafts[boxOf] || '';
+      if (homeAsk) { askBox.value = drafts.home || ''; askFit(); }
+      fitBox();
+    });
+    document.addEventListener('visibilitychange', function () { if (document.hidden) keepDrafts(); });
+    if (homeAsk && drafts.home) { askBox.value = drafts.home; askSend.disabled = false; }
+    if (drafts.who) { nameField.value = drafts.who[0] || ''; emailField.value = drafts.who[1] || ''; }
+
+    // A pasted screenshot waits above the text until Send, so a wrong paste is never sent.
+    var MAX_WAITING = 5;
+    var waitingRow = el('div', 'waiting-files');
+    function drawWaiting() {
+      waitingRow.textContent = '';
+      composer.classList.toggle('has-files', waitingFiles.length > 0);
+      if (!waitingFiles.length) { waitingRow.remove(); return; }
+      waitingFiles.forEach(function (w) {
+        var card = el('div', 'waiting-file' + (w.shown ? '' : ' new'));
+        w.shown = true;
+        if (/^image\//.test(w.file.type)) {
+          if (!w.url) w.url = URL.createObjectURL(w.file);
+          var pic = el('img');
+          pic.src = w.url;
+          pic.alt = w.file.name;
+          card.appendChild(pic);
+        } else card.appendChild(el('span', null, w.file.name));
+        var off = el('button');
+        off.innerHTML = '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 1.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+        off.type = 'button';
+        off.setAttribute('aria-label', 'Remove ' + w.file.name);
+        off.addEventListener('click', function () {
+          waitingFiles = waitingFiles.filter(function (x) { return x !== w; });
+          if (w.url) URL.revokeObjectURL(w.url);
+          drawWaiting();
+          input.focus();
+        });
+        card.appendChild(off);
+        waitingRow.appendChild(card);
+      });
+      var ask = waitingFiles[0].ask;
+      var most = photoRoom(ask);
+      if (waitingFiles.length < most) {
+        var more = el('button', 'waiting-add');
+        more.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3.5v13M3.5 10h13" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+        more.type = 'button';
+        more.setAttribute('aria-label', 'Add another photo');
+        more.addEventListener('click', function () {
+          askedFor = { kind: 'photo', id: ask, token: state.token };
+          askInput.accept = 'image/*';
+          askInput.multiple = true;
+          askInput.click();
+        });
+        waitingRow.appendChild(more);
+      }
+      // How many more they can add: from the settings, minus what they sent, plus what the team allowed.
+      if (ask || state.photosLeft !== null) {
+        var info = el('div', 'waiting-info');
+        var all = Math.max(waitingFiles.length, ask ? most : state.photosLeft || 0);
+        var left = all - waitingFiles.length;
+        for (var n = 0; n < all && all <= 10; n++) info.appendChild(el('i', n < waitingFiles.length ? 'on' : null));
+        info.appendChild(el('span', null, left === 0 ? 'No more photos for now' : left === 1 ? '1 photo left' : left + ' photos left'));
+        waitingRow.appendChild(info);
+      }
+      composer.insertBefore(waitingRow, input);
+    }
+    input.addEventListener('paste', function (e) {
+      var data = e.clipboardData;
+      var files = Array.prototype.slice.call((data && data.files) || []);
+      if (!files.length || !showAttachments) return;
+      // Cells copied from Excel or Word come as text and a picture of it: those stay text. Macs add
+      // the name of a copied file as text.
+      var words = data.getData('text/plain').trim();
+      if (words && !files.some(function (f) { return words.split(/[\r\n]+/).indexOf(f.name) !== -1; })) return;
+      e.preventDefault();
+      e.stopPropagation();
+      addPhotos(files, null);
     });
 
     var emojiBtn = el('button', 'attach');
@@ -3480,6 +4120,7 @@
 
     composer.appendChild(input);
     composer.appendChild(composerBar);
+    composer.appendChild(askInput);
     form.appendChild(emojiPop);
     form.appendChild(composer);
     if (privacyUrl) { privacyEl = privacyLine(); form.appendChild(privacyEl); }
@@ -3576,6 +4217,7 @@
 
     function setView(name) {
       if (name !== activeView) stopVideos();
+      if (name !== 'messages' && asking && !asking.busy) ask(null);
       activeView = name;
       if (name !== 'chat') { setExpanded(false); stopVoice(true); }
       homeView.classList.toggle('active', name === 'home');
@@ -3595,11 +4237,13 @@
         } catch (e) {}
       }
       if (name === 'home' || name === 'messages' || name === 'tickets') loadMyTickets();
+      if (name === 'home' && homeAsk && askBox.value) askFit();
       if (name === 'chat') {
+        fitBox();
         start();
         if (state.started && isViewing()) markSeen();
         scroll();
-        if (isViewing()) markSeen();
+        if (isViewing()) { markSeen(); askEmailSoon(); }
         if (panel.classList.contains('open')) {
           setTimeout(function () {
             (contact.classList.contains('show') ? nameField : input).focus();
@@ -3689,7 +4333,7 @@
       return b;
     }
     function appendInline(parent, str) {
-      var tokenRe = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|(https?:\/\/[^\s<]+)|\[(\d{1,2})\](?!\()/g;
+      var tokenRe = /\[([^\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)|\*\*([^*]+)\*\*|`([^`]+)`|(https?:\/\/[^\s<]+)|\[(\d{1,2})\](?!\()/g;
       var last = 0;
       var m;
       while ((m = tokenRe.exec(str)) !== null) {
@@ -3715,7 +4359,9 @@
           else parent.appendChild(document.createTextNode(m[0]));
         } else if (m[5]) {
           var rawUrl = m[5];
-          var trimmed = rawUrl.replace(/[.,;:!?)]+$/, '');
+          // The end of the sentence isn't part of it, a bracket that was opened in it is.
+          var trimmed = rawUrl;
+          while (/[.,;:!?)]$/.test(trimmed) && !(/\)$/.test(trimmed) && trimmed.split('(').length >= trimmed.split(')').length)) trimmed = trimmed.slice(0, -1);
           var trail = rawUrl.slice(trimmed.length);
           var linkHref = safeHref(trimmed);
           if (linkHref) {
@@ -3760,7 +4406,7 @@
       lines.forEach(function (line) {
         var trimmed = line.trim();
         var ul = trimmed.match(/^(?:[-*•])\s+(.+)$/);
-        var ol = trimmed.match(/^\d+\.\s+(.+)$/);
+        var ol = trimmed.match(/^(\d{1,3})\.\s+(.+)$/);  // "2027. That year" is a sentence
         if (ul) {
           flushPara();
           if (listTag !== 'ul') {
@@ -3777,9 +4423,10 @@
             flushList();
             listTag = 'ol';
             listEl = el('ol');
+            listEl.start = Number(ol[1]);
           }
           var liO = el('li');
-          appendInline(liO, ol[1]);
+          appendInline(liO, ol[2]);
           listEl.appendChild(liO);
         } else if (!trimmed) {
           flushPara();
@@ -3995,7 +4642,13 @@
 
     var scrollUnread = 0;
     function isNearBottom() { return log.scrollHeight - log.scrollTop - log.clientHeight < 64; }
+    // Was the end in view before a photo made the chat longer? Only scrolling up changes that.
+    var atEnd = true;
+    var lastTop = 0;
     function syncJumpBtn() {
+      if (isNearBottom()) atEnd = true;
+      else if (log.scrollTop < lastTop - 1) atEnd = false;
+      lastTop = log.scrollTop;
       var away = !isNearBottom() && log.scrollHeight > log.clientHeight + 40;
       jumpBtn.classList.toggle('show', away);
       if (!away && scrollUnread > 0) {
@@ -4151,6 +4804,15 @@
     })();
 
     // agent: { name, initials, avatar_url } of the teammate who sent an Inbox reply.
+    // A message without words, as one line for the chat list.
+    function filesLine(items) {
+      var f = (items || []).filter(function (x) { return x && x.type !== 'actions' && x.type !== 'source'; })[0];
+      if (!f) return '';
+      if (f.type === 'image') return '📷 Photo';
+      if (f.type === 'article') return '📖 ' + (f.title || 'Help article');
+      if (f.type === 'ask_file') return ASKS[f.kind] ? ASKS[f.kind][0] : '';
+      return f.type === 'file' || f.type === 'video' ? '📄 ' + (f.name || 'File') : '';
+    }
     function add(role, text, sources, createdAtMs, agent) {
       var dots = typing && role !== 'lead' && isOnScreen() && (typing.classList.contains('typing') ? typing : typing.querySelector('.typing'));
       var dotsAt = dots ? dots.getBoundingClientRect() : null;
@@ -4208,8 +4870,11 @@
         return s && safeHref(s.url) && (s.type === 'file' || s.type === 'video' || (s.type === 'image' && isDoc(s)));
       });
       var articles = role === 'lead' ? [] : list.filter(function (s) { return s && s.type === 'article' && s.id; });
-      var mediaOnly = !text && (images.length || files.length || articles.length);
+      var asks = role === 'lead' ? [] : list.filter(function (s) { return s && s.type === 'ask_file' && ASKS[s.kind]; });
+      if (role === 'lead') images.concat(files).forEach(askAnswered);
+      var mediaOnly = !text && (images.length || files.length || articles.length || asks.length);
       var bubbleEl = el('div', 'msg ' + (role === 'lead' ? 'me' : 'them') + (mediaOnly ? ' img-only' : ''));
+      bubbleEl.dir = 'auto';
       images.forEach(function (im) {
         var link = el('a', 'msg-img-link');
         link.href = safeHref(im.url);
@@ -4219,7 +4884,7 @@
         img.src = safeHref(im.url);
         img.alt = 'Image';
         img.loading = 'lazy';
-        img.addEventListener('load', scroll);
+        img.addEventListener('load', function () { if (atEnd) scroll(); });
         link.appendChild(img);
         bubbleEl.appendChild(link);
       });
@@ -4273,6 +4938,7 @@
         card.addEventListener('click', function () { openArticle(Number(a.id), a.title); });
         bubbleEl.appendChild(card);
       });
+      asks.forEach(function (a) { bubbleEl.appendChild(askCard(a, role === 'agent')); });
       citeMap = null;
       if (numbered.length) sources = [];  // shown as numbered badges in the text instead
       if (role !== 'lead' && sources.length > 0) {
@@ -4317,7 +4983,7 @@
         if (lastButtons.kind === 'rate') renderRating(lastButtons.ticket);
         else renderChoices(lastButtons.kind, lastButtons);
       }
-      if (state.token && state.hasMessages && !state.replaying) upsertThread(state.token, text || (images.length ? '📷 Photo' : files.length ? '📄 ' + (files[0].name || 'File') : articles.length ? '📖 ' + (articles[0].title || 'Help article') : ''), state.visitorId, null, createdAtMs);
+      if (state.token && state.hasMessages && !state.replaying) upsertThread(state.token, text || filesLine(images.concat(files, articles, asks)), state.visitorId, null, createdAtMs);
       if (!state.replaying && role !== 'lead' && !following) {
         scrollUnread += 1;
         jumpBadge.textContent = scrollUnread > 9 ? '9+' : String(scrollUnread);
@@ -4357,7 +5023,8 @@
       var busy = log.querySelector('.choices:not(.links)');
       state.askTimer = setTimeout(function () {
         if (!mayAskEmail()) return;
-        if (typing || input.value.trim() || !isOnScreen()) { askEmailSoon(); return; }
+        if (!isOnScreen()) return;  // asked again when they are back at the chat
+        if (typing || input.value.trim()) { askEmailSoon(); return; }
         glide(showEmailAsk);
       }, busy ? 12000 : 2500);
     }
@@ -4485,9 +5152,15 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+      }).catch(function () {
+        throw new Error('Not sent. Check your connection.');
       }).then(function (r) {
         return r.json().catch(function () { return {}; }).then(function (data) {
-          if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Something went wrong. Please try again.');
+          if (!r.ok) {
+            var err = new Error(typeof data.detail === 'string' ? data.detail : 'Something went wrong. Please try again.');
+            err.refused = r.status === 400;
+            throw err;
+          }
           return data;
         });
       });
@@ -4646,13 +5319,7 @@
             row.appendChild(main);
             row.appendChild(el('span', 'tpill ' + t.status, STATUS_TEXT[t.status] || t.status));
             row.addEventListener('click', function () {
-              if (state.token !== t.token) {
-                state.token = t.token;
-                saveToken(t.token);
-                disconnect();
-                state.started = false;
-                log.textContent = '';
-              }
+              pickThread(t.token);
               setView('chat');
             });
             myTickets.appendChild(row);
@@ -4736,6 +5403,20 @@
       videoIn.setAttribute('aria-label', 'Screen recording link (optional)');
       f.appendChild(videoIn);
       f.appendChild(el('p', 'tform-hint', 'Recorded your screen? Paste a Loom, Google Drive or YouTube link.'));
+      // Half filled in and then another page: the same button brings the answers back.
+      var formOf = 'ticket:' + (state.visitorId || '');
+      var fields = { problem: problemIn, email: emailIn, phone: phoneIn, video: videoIn };
+      Object.keys(fields).forEach(function (name) {
+        var saved = drafts[formOf] && drafts[formOf][name];
+        if (fields[name] && saved) fields[name].value = saved;
+      });
+      f.addEventListener('input', function () {
+        var typed = {};
+        Object.keys(fields).forEach(function (name) {
+          if (fields[name] && fields[name].value.trim()) typed[name] = fields[name].value;
+        });
+        setDraft(formOf, Object.keys(typed).length ? typed : null);
+      });
       var err = el('div', 'tform-err');
       f.appendChild(err);
       var row = el('div', 'tform-row');
@@ -4748,6 +5429,7 @@
       f.appendChild(row);
       cancel.addEventListener('click', function () {
         f.remove();
+        delete drafts[formOf];
         if (from) renderChoices(from.open ? 'ticket_option' : from.kind, { kind: from.kind, ask: from.ask });
         scroll();
         askEmailSoon();
@@ -4772,6 +5454,7 @@
           .then(function (data) {
             if (problem && !data.existing) addSaid(problem, before);
             f.remove();
+            delete drafts[formOf];
             if (emailIn) state.knownEmail = true;
             if (phoneIn) state.knownPhone = true;
             setTicket(data.ticket);
@@ -4830,12 +5513,13 @@
       );
     }
     function refreshPresence() {
+      state.presenceAt = Date.now();
       fetch(base + '/api/widget/' + encodeURIComponent(key) + '/presence')
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (d) { if (d) setTeamLive(d.team_live, d.reply_time, d.back_at_ms); })
         .catch(function () { /* keep the last known status */ });
     }
-    setInterval(function () { if (panel.classList.contains('open')) refreshPresence(); }, 30000);
+    setInterval(function () { if (panel.classList.contains('open') && !document.hidden) refreshPresence(); }, 30000);
     function note(text) { addLast(el('div', 'note', text)); scroll(); }
     function typingInitials(name) {
       var parts = String(name || '').trim().split(/\s+/).filter(Boolean);
@@ -4928,20 +5612,37 @@
       }
     }
 
+    // Does this window still show a file the team deleted while it was offline?
+    function holdsDeleted(messages) {
+      var from = messages.length ? messages[0].created_at_ms || 0 : 0;
+      var kept = {};
+      messages.forEach(function (m) { (m.sources || []).forEach(function (s) { if (s && s.url) kept[safeHref(s.url)] = true; }); });
+      return Array.prototype.slice.call(log.querySelectorAll('.msg-img-link,.msg-file[href]')).some(function (a) {
+        return Number(a.closest('.msg-group').getAttribute('data-at')) >= from && !kept[a.getAttribute('href')];
+      });
+    }
+
     function syncMissedMessages() {
       if (!state.token || state.syncInFlight) return;
       state.syncInFlight = true;
-      var reqToken = state.token;
+      var turn = state.turn;
+      var arrived = state.arrived;
       postSession({})
         .then(function (data) {
-          if (!data || data.token !== reqToken || !Array.isArray(data.messages)) return;
+          if (turn !== state.turn) return;
+          state.syncInFlight = false;
+          // One of theirs arrived meanwhile and may be missing in this answer: ask once more.
+          if (arrived !== state.arrived) { syncMissedMessages(); return; }
+          if (state.hadDisconnect && state.socket && state.socket.readyState === 1) {
+            state.hadDisconnect = false;
+            stopPoll();
+            checkOthers();
+          }
           var last = data.messages.length ? data.messages[data.messages.length - 1] : null;
-          var serverKey = _msgKey(last);
-          if (serverKey === state.lastMsgKey) return;
+          if (data.token === state.token && _msgKey(last) === state.lastMsgKey && !holdsDeleted(data.messages)) return;
           applySession(data);
         })
-        .catch(function () { /* keep retrying while disconnected */ })
-        .then(function () { state.syncInFlight = false; });
+        .catch(function () { if (turn === state.turn) state.syncInFlight = false; });  // the poll tries again
     }
 
     function disconnect() {
@@ -4955,23 +5656,26 @@
 
     function connect() {
       if (!state.token) return;
-      var socket = new WebSocket(wsBase + '/ws/widget?token=' + encodeURIComponent(state.token));
+      // Their latest other chats too: a reply there also shows as a card.
+      var also = threads.filter(function (t) { return !isCurrent(t); }).slice(0, 4).map(function (t) { return '&also=' + encodeURIComponent(t.token); });
+      var socket = new WebSocket(wsBase + '/ws/widget?token=' + encodeURIComponent(state.token) + '&tabs=1' + also.join(''));
       state.socket = socket;
       socket.onopen = function () {
         state.retry = 0;
-        stopPoll();
-        if (state.hadDisconnect) {
-          state.hadDisconnect = false;
-          syncMissedMessages();
-        }
+        // The poll stops once what was missed is really here.
+        if (state.hadDisconnect) syncMissedMessages();
+        else stopPoll();
       };
       socket.onmessage = function (e) {
         try {
           var m = JSON.parse(e.data);
+          if (m && m.type === 'other') { onOtherReply(m); return; }
           if (m && m.type === 'deleted') {
             // The team deleted this conversation: drop it and start fresh.
             hideTyping();
-            deleteThread(state.token);
+            var typed = input.value;  // meant for the team: it goes along into the next chat
+            forgetThread(state.token, state.visitorId);
+            input.value = typed;
             if (panel.classList.contains('open')) start();
             return;
           }
@@ -5012,6 +5716,8 @@
             renderAgentSeen();
             return;
           }
+          if (m && m.type === 'photos') { setPhotos(m); return; }
+          if (m && m.type === 'files_deleted') { dropFiles(Number(m.at_ms) || 0, m.files); return; }
           if (m && m.type === 'waiting') { setWaiting(m.waiting); return; }
           if (m && m.type === 'handoff') {
             if (m.bot_paused === false) setWaiting(false);
@@ -5024,7 +5730,7 @@
             syncCurrentThreadHandoff();
             return;
           }
-          var hasImage = m && Array.isArray(m.sources) && m.sources.some(function (x) { return x && (x.type === 'image' || x.type === 'file' || x.type === 'video' || x.type === 'article'); });
+          var hasImage = m && Array.isArray(m.sources) && m.sources.some(function (x) { return x && (x.type === 'image' || x.type === 'file' || x.type === 'video' || x.type === 'article' || x.type === 'ask_file'); });
           if (m && m.role === 'bot' && state.ended) return;  // it was still writing when they left
           if (m && (m.text || hasImage)) {
             if (m.role === 'agent') {
@@ -5036,6 +5742,10 @@
               syncCurrentThreadHandoff();
             }
             var msgAt = m.created_at_ms || Date.now();
+            if (m.role === 'lead' && sentHere[m.client_id]) {
+              state.lastMsgKey = _msgKey({ created_at_ms: msgAt, role: m.role, text: m.text || '' });
+              return;  // already on this page; other tabs show it now
+            }
             add(m.role, m.text || '', m.sources, msgAt, m.agent);
             state.lastMsgKey = _msgKey({ created_at_ms: msgAt, role: m.role, text: m.text || '' });
             if (m.role !== 'lead') onLiveReply(m);
@@ -5047,7 +5757,8 @@
         state.hadDisconnect = true;
         if (!state.pollTimer) {
           state.pollTimer = setInterval(function () {
-            if (!document.hidden && panel.classList.contains('open')) syncMissedMessages();
+            var live = state.socket && state.socket.readyState === 1;
+            if (!document.hidden && (live || panel.classList.contains('open'))) syncMissedMessages();
           }, 5000);
         }
         state.retry = Math.min(state.retry + 1, 4);
@@ -5056,8 +5767,19 @@
       };
     }
 
+    // "The same person as before", also after they delete their chats. Says nothing else.
+    var personKey = 'instaflow_person_' + key;
+    var person = null;
+    try { person = window.localStorage.getItem(personKey); } catch (e) { /* storage blocked */ }
+    function savePerson(mark) {
+      person = mark || null;
+      try {
+        if (person) window.localStorage.setItem(personKey, person);
+        else window.localStorage.removeItem(personKey);
+      } catch (e) { /* storage blocked */ }
+    }
     function postSession(extra) {
-      var body = { token: state.token, user: state.user };
+      var body = { token: state.token, user: state.user, person: person || undefined };
       for (var k in extra) body[k] = extra[k];
       return fetch(base + '/api/widget/' + encodeURIComponent(key) + '/session', {
         method: 'POST',
@@ -5071,13 +5793,24 @@
       });
     }
 
-    function applySession(data) {
-      var prevToken = state.token;
+    // fresh: a new chat, not the one that was open under a new pass (just signed in, gave an email).
+    function applySession(data, fresh) {
+      var prevToken = fresh ? null : state.token;
       var changed = data.token !== state.token;
       state.token = data.token;
+      savePerson(data.person);
+      setPhotos(data.photos);
       state.visitorId = data.visitor_id || state.visitorId || null;
+      fillBox(state.visitorId);
       saveToken(data.token);
-      state.hasMessages = Boolean(data.messages && data.messages.length);
+      unsent.forEach(function (u) {
+        if (u.token ? !prevToken || u.token !== prevToken : data.needs_contact) return;
+        u.chat = state.visitorId;
+        if (!u.token) onItsWay(u);
+        if (!u.busy) u.token = data.token;
+      });
+      var waiting = unsent.filter(function (u) { return !u.token || u.chat === state.visitorId; });
+      state.hasMessages = Boolean((data.messages && data.messages.length) || waiting.length);
       state.humanHandoff = Boolean(data.human_handoff);
       state.botPaused = Boolean(data.bot_paused);
       state.assignedAgent = data.assigned_agent || null;
@@ -5104,20 +5837,26 @@
       greetingLines.forEach(function (line) { add('bot', line, null, null); });
       data.messages.forEach(function (m) { add(m.role, m.text, m.sources, m.created_at_ms, m.agent); });
       state.lastMsgKey = _msgKey(data.messages.length ? data.messages[data.messages.length - 1] : null);
+      waiting.forEach(function (u) {
+        if (u.node) { addLast(u.node); return; }
+        add('lead', u.text, null, u.at);  // from the page before
+        u.node = lastGroup();
+      });
       state.replaying = false;
       state.ready = true;
       renderAgentSeen();
-      noteMissed(data.messages);
-      if (state.hasMessages) {
-        var lastMsg = data.messages[data.messages.length - 1];
+      var lastMsg = data.messages[data.messages.length - 1] || (waiting[0] && { text: waiting[waiting.length - 1].text, created_at_ms: waiting[waiting.length - 1].at });
+      if (lastMsg) {
         upsertThread(
           data.token,
-          lastMsg.text,
+          lastMsg.text || filesLine(lastMsg.sources),
           state.visitorId,
           prevToken,
           lastMsg.created_at_ms || Date.now()
         );
       }
+      noteMissed(data.messages, data.seen_at_ms);
+      checkOthers();
       state.knownEmail = Boolean(data.known_email);
       state.knownPhone = Boolean(data.known_phone);
       setTicket(data.ticket);
@@ -5128,14 +5867,13 @@
       showClosed(data.conversation_status === 'closed' && !data.needs_contact);
       if (openForm && !state.ticket) { clearChoices(); hideEmailAsk(); addLast(openForm); }
       setWaiting(data.waiting);
+      unsent.forEach(function (u) { if (u.text && u.token && !u.busy && !u.failed) deliver(u); });
       scroll();  // the closed bar or contact form may have shrunk the message area
       if (changed || !state.socket) { disconnect(); connect(); }
       if (pendingStarterPrompt && state.token && !contact.classList.contains('show')) {
         var promptToSend = pendingStarterPrompt;
         pendingStarterPrompt = '';
-        input.value = promptToSend;
-        send.disabled = false;
-        form.dispatchEvent(new Event('submit', { cancelable: true }));
+        sendChatText(promptToSend, true);
       }
     }
 
@@ -5143,16 +5881,24 @@
       tries = tries || 0;
       if (state.started && !tries) return;
       state.started = true;
-      postSession({})
-        .then(applySession)
+      var turn = state.turn;
+      var from = state.from;  // a new chat keeps the visitor's name and email from this one
+      state.starting = postSession(from ? { token: from, new_conversation: true } : {})
+        .then(function (data) {
+          if (turn !== state.turn) return;
+          state.from = null;
+          applySession(data, Boolean(from));
+        })
         .catch(function () {
+          if (turn !== state.turn) return;
           // Busy or briefly unreachable: try again quietly before giving up (QA I-05).
           if (tries < 3) {
-            setTimeout(function () { start(tries + 1); }, 2000 * Math.pow(2, tries));
+            setTimeout(function () { if (turn === state.turn) start(tries + 1); }, 2000 * Math.pow(2, tries));
             return;
           }
           state.started = false;
           note('Chat is unavailable right now. Please try again later.');
+          unsent.forEach(function (u) { if (!u.token) notSent(u, 'Not sent.'); });
         });
     }
 
@@ -5187,32 +5933,53 @@
       }
       return { message: proactiveMessage, delayMs: proactiveDelayMs };
     }
-    var activeProactive = resolveProactiveRule();
-    if (proactiveEnabled && activeProactive.message) {
-      var proactiveDismissedKey = 'instaflow_proactive_dismissed_' + key;
-      var alreadyDismissed = false;
-      try { alreadyDismissed = window.sessionStorage.getItem(proactiveDismissedKey) === '1'; } catch (e) {}
-      if (!alreadyDismissed) {
-        setTimeout(function () {
-          if (panel.classList.contains('open') || preview.classList.contains('show')) return;
-          proactiveBubble.textContent = '';
-          proactiveBubble.appendChild(makeAvatar());
-          var pBody = el('div', 'np-body');
-          pBody.appendChild(el('div', 'np-name', botName || config.title));
-          pBody.appendChild(el('div', 'np-text', activeProactive.message));
-          proactiveBubble.appendChild(pBody);
-          var pClose = el('button', 'np-close', '×');
-          pClose.type = 'button';
-          pClose.setAttribute('aria-label', 'Dismiss');
-          pClose.addEventListener('click', function (e) {
-            e.stopPropagation();
-            proactiveBubble.classList.remove('show');
-            try { window.sessionStorage.setItem(proactiveDismissedKey, '1'); } catch (err) {}
-          });
-          proactiveBubble.appendChild(pClose);
-          proactiveBubble.classList.add('show');
-        }, activeProactive.delayMs);
-      }
+    var proactiveDismissedKey = 'instaflow_proactive_dismissed_' + key;
+    var proactiveWait = null;  // { timer, rule }
+    // The message of the page they are on now. Single-page websites change pages without a reload.
+    function armProactive() {
+      var rule = resolveProactiveRule();
+      if (proactiveWait && (!proactiveWait.timer || (proactiveWait.rule.message === rule.message && proactiveWait.rule.delayMs === rule.delayMs))) return;
+      if (proactiveWait) clearTimeout(proactiveWait.timer);
+      proactiveWait = !rule.message ? null : { rule: rule, timer: setTimeout(function () {
+        proactiveWait.timer = null;  // once per page load
+        if (panel.classList.contains('open') || unreadBadge.classList.contains('show')) return;
+        proactiveBubble.textContent = '';
+        proactiveBubble.appendChild(makeAvatar());
+        var pBody = el('div', 'np-body');
+        pBody.appendChild(el('div', 'np-name', botName || config.title));
+        pBody.appendChild(el('div', 'np-text', rule.message));
+        proactiveBubble.appendChild(pBody);
+        var pClose = el('button', 'np-close', '×');
+        pClose.type = 'button';
+        pClose.setAttribute('aria-label', 'Dismiss');
+        pClose.addEventListener('click', function (e) {
+          e.stopPropagation();
+          proactiveBubble.classList.remove('show');
+          try { window.sessionStorage.setItem(proactiveDismissedKey, '1'); } catch (err) {}
+        });
+        proactiveBubble.appendChild(pClose);
+        proactiveBubble.classList.add('show');
+      }, rule.delayMs) };
+    }
+    // Single-page websites: fn runs when the page changes without a reload.
+    function onNewPage(fn) {
+      ['pushState', 'replaceState'].forEach(function (name) {
+        var original = window.history[name];
+        if (typeof original !== 'function') return;
+        window.history[name] = function () {
+          var result = original.apply(this, arguments);
+          setTimeout(fn, 0);
+          return result;
+        };
+      });
+      window.addEventListener('popstate', fn);
+      window.addEventListener('hashchange', fn);
+    }
+    var alreadyDismissed = false;
+    try { alreadyDismissed = window.sessionStorage.getItem(proactiveDismissedKey) === '1'; } catch (e) {}
+    if (proactiveEnabled && !alreadyDismissed) {
+      armProactive();
+      if (proactiveRules.length) onNewPage(armProactive);
     }
 
     var phoneQuery = window.matchMedia ? window.matchMedia('(max-width: 480px)') : null;
@@ -5252,8 +6019,11 @@
       if (open) {
         loadCover();
         refreshPresence();
+        if (activeView === 'home' && homeAsk && askBox.value) askFit();
         if (activeView === 'chat') {
+          fitBox();
           start();
+          askEmailSoon();
           setTimeout(function () {
             (contact.classList.contains('show') ? nameField : input).focus();
           }, 50);
@@ -5278,24 +6048,11 @@
     var hideRules = cleanRules(config.hide_on_paths);
     var onlyRules = cleanRules(config.show_only_on_paths);
     var showOnMobile = config.show_on_mobile !== false;
-    function pageMatches(rule) {
-      var path = (window.location.pathname || '/').toLowerCase();
-      var hay = rule.indexOf('://') !== -1 ? String(window.location.href).toLowerCase() : path;
-      if (rule.indexOf('*') !== -1) {
-        var pattern = rule.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-        try { return new RegExp('^' + pattern + '$').test(hay); } catch (e) { return false; }
-      }
-      // "/checkout" covers /checkout and everything under it, like /checkout/payment.
-      if (hay !== path) return hay.indexOf(rule) === 0;  // a full address: that page and below
-      var base = rule.length > 1 ? rule.replace(/\/+$/, '') : rule;
-      if (base === '/') return path === '/';  // "/" means the home page only
-      return path === base || path.indexOf(base + '/') === 0;
-    }
     function launcherAllowed() {
       if (isPreview) return true;
       if (!showOnMobile && phoneQuery && phoneQuery.matches) return false;
-      if (onlyRules.length && !onlyRules.some(pageMatches)) return false;
-      return !hideRules.some(pageMatches);
+      if (onlyRules.length && !onlyRules.some(pageRule)) return false;
+      return !hideRules.some(pageRule);
     }
     var openedByApi = false;
     function applyVisibility() {
@@ -5306,17 +6063,7 @@
       if (!allowed && panel.classList.contains('open') && !openedByApi) toggle(false);
     }
     if (!isPreview && (hideRules.length || onlyRules.length || !showOnMobile)) {
-      ['pushState', 'replaceState'].forEach(function (name) {
-        var original = window.history[name];
-        if (typeof original !== 'function') return;
-        window.history[name] = function () {
-          var result = original.apply(this, arguments);
-          setTimeout(applyVisibility, 0);
-          return result;
-        };
-      });
-      window.addEventListener('popstate', applyVisibility);
-      window.addEventListener('hashchange', applyVisibility);
+      onNewPage(applyVisibility);
       if (phoneQuery) {
         if (phoneQuery.addEventListener) phoneQuery.addEventListener('change', applyVisibility);
         else if (phoneQuery.addListener) phoneQuery.addListener(applyVisibility);
@@ -5326,62 +6073,164 @@
 
     // --- Unread replies ------------------------------------------------------------------------
     // A reply that arrives while the visitor isn't looking at the chat (closed, on Home, or on
-    // another tab) shows a red count on the button, a preview card above it, and plays a soft
+    // another tab) shows a red count on the button, a card on the stack above it, and plays a soft
     // sound. Replies missed while they were off the site are counted when they come back.
-    var seenKey = storageKey + ':seen';
-    var unread = 0;
+    // The count of each chat is kept with it, in the chat list.
     var unreadBadge = el('span', 'unread-badge');
     unreadBadge.setAttribute('aria-hidden', 'true');
-    var preview = el('div', 'np');
-    preview.setAttribute('role', 'status');
-    root.appendChild(preview);
     root.appendChild(unreadBadge);
-    preview.addEventListener('click', function () {
-      toggle(true);
-      setView('chat');
-    });
+    var cards = [];  // the newest unread replies, newest first: { id, token, at, who, text, node }
+    var closedKey = storageKey + ':closed';
+    var closedAt = 0;  // replies up to here were closed with the ×, also on the site's next page
+    try { closedAt = Number(window.localStorage.getItem(closedKey)) || 0; } catch (e) { /* storage blocked */ }
+    function setClosed(at) {
+      closedAt = at;
+      try { window.localStorage.setItem(closedKey, String(at)); } catch (e) { /* storage blocked */ }
+    }
+    var stack = null;  // made when the first card comes
+    var sayBox = null;
+    var ageTimer = null;
 
     function isViewing() {
       return panel.classList.contains('open') && activeView === 'chat' && document.visibilityState !== 'hidden';
     }
-    function readSeen() {
-      try {
-        var saved = JSON.parse(window.localStorage.getItem(seenKey) || 'null');
-        return saved && saved.t === state.token ? Number(saved.at) || 0 : null;
-      } catch (e) { return null; }
-    }
-    function writeSeen(at) {
-      try { window.localStorage.setItem(seenKey, JSON.stringify({ t: state.token, at: at })); } catch (e) { /* private mode */ }
-    }
     function renderUnread() {
       var open = panel.classList.contains('open');
-      unreadBadge.textContent = unread > 9 ? '9+' : String(unread);
-      unreadBadge.classList.toggle('show', unread > 0 && !open);
-      if (!open) bubble.setAttribute('aria-label', unread ? 'Open chat, ' + unread + ' unread' : 'Open chat');
-      if (open || !unread) preview.classList.remove('show');
-    }
-    function showPreview(m) {
-      if (panel.classList.contains('open')) return;
-      proactiveBubble.classList.remove('show');
-      preview.textContent = '';
-      var who = m.role === 'agent' && m.agent && m.agent.name ? m.agent : null;
-      preview.appendChild(who ? agentAvatar(who) : makeAvatar());
-      var body = el('div', 'np-body');
-      body.appendChild(el('div', 'np-name', who ? who.name : m.role === 'bot' && botName ? botName : config.title));
-      var files = Array.isArray(m.sources) ? m.sources : [];
-      var sentArticle = files.filter(function (f) { return f && f.type === 'article'; })[0];
-      var text = (m.role === 'bot' ? plainText(m.text) : (m.text || '').trim()) || (sentArticle ? '📖 ' + (sentArticle.title || 'Help article') : files.some(function (f) { return f && f.type === 'image'; }) ? '📷 Photo' : files.length ? '📄 File' : '');
-      body.appendChild(el('div', 'np-text', text.length > 160 ? text.slice(0, 160) + '…' : text));
-      preview.appendChild(body);
-      var close = el('button', 'np-close', '×');
-      close.type = 'button';
-      close.setAttribute('aria-label', 'Dismiss');
-      close.addEventListener('click', function (e) {
-        e.stopPropagation();
-        preview.classList.remove('show');  // the red count stays until they read it
+      var n = threads.reduce(function (sum, t) { return sum + (t.unread || 0); }, 0);
+      var paint = function (badge, show) {
+        if (n) badge.textContent = n > 9 ? '9+' : String(n);  // at 0 the old number fades out
+        badge.classList.toggle('show', show);
+      };
+      paint(unreadBadge, n > 0 && !open);
+      if (!open) bubble.setAttribute('aria-label', n ? 'Open chat, ' + n + ' unread' : 'Open chat');
+      msgsNavBtns.forEach(function (btn) {
+        paint(btn.querySelector('b'), n > 0);
+        btn.setAttribute('aria-label', n ? 'Messages, ' + n + ' unread' : 'Messages');
       });
-      preview.appendChild(close);
-      preview.classList.add('show');
+      drawStack();
+    }
+    function addCard(chat, at, who, text) {
+      if (at <= closedAt || cards.some(function (c) { return c.id === chat.id && c.token === chat.token && c.at === at && c.text === text; })) return;
+      cards.push({ id: chat.id, token: chat.token, at: at, who: who, text: text });
+      cards.sort(function (a, b) { return b.at - a.at; });
+      cards = cards.slice(0, window.innerHeight < 400 ? 2 : 3);  // a phone on its side
+    }
+    function lineOf(m) {
+      return (m.role === 'bot' ? plainText(m.text) : (m.text || '').trim()) || filesLine(m.sources);
+    }
+    function addReplyCard(chat, m) {
+      addCard(chat, m.created_at_ms || Date.now(), m.role === 'agent' && m.agent && m.agent.name ? m.agent : null, lineOf(m));
+    }
+    function makeCard(c) {
+      var node = el('button', 'npc');
+      node.type = 'button';
+      var face = node.appendChild(c.who ? agentAvatar(c.who) : makeAvatar());
+      face.setAttribute('aria-hidden', 'true');
+      var body = node.appendChild(el('span', 'np-body'));
+      var text = body.appendChild(el('span', 'npc-text', c.text.slice(0, 160)));
+      var meta = body.appendChild(el('span', 'npc-meta'));
+      text.dir = meta.appendChild(el('span', null, c.who ? c.who.name : botName || config.title)).dir = 'auto';
+      c.age = meta.appendChild(el('span'));
+      node.addEventListener('click', function (e) {
+        // No mouse to fan the cards out: the first tap does it. (A key press has no detail.)
+        if (e.detail && cards.length > 1 && !stack.classList.contains('fan')) { fan(true); return; }
+        if (!isCurrent(c)) pickThread(c.token);
+        toggle(true);
+        setView('chat');
+      });
+      return node;
+    }
+    function showAges() {
+      cards.forEach(function (c) {
+        var age = shortAge(c.at);
+        age = ' • ' + (age === 'now' ? 'Just now' : age);
+        if (c.age.textContent !== age) c.age.textContent = age;
+      });
+    }
+    function fan(open) {
+      stack.classList.toggle('fan', open);
+      // While they are stacked, Tab stops only at the front card.
+      cards.forEach(function (c, i) { c.node.tabIndex = open || !i ? 0 : -1; });
+      if (open) document.addEventListener('pointerdown', foldOutside, true);
+      else document.removeEventListener('pointerdown', foldOutside, true);
+    }
+    function foldOutside(e) { if (e.composedPath().indexOf(stack) < 0) fan(false); }
+    function makeStack() {
+      stack = el('div', 'nps');
+      stack.setAttribute('role', 'group');
+      stack.setAttribute('aria-label', 'Unread replies');
+      var close = stack.appendChild(el('button', 'npx', '×'));
+      close.type = 'button';
+      close.setAttribute('aria-label', 'Close');
+      close.addEventListener('click', function () {
+        setClosed(cards[0].at);  // the red count stays until they read them
+        cards = [];
+        drawStack();
+        bubble.focus({ preventScroll: true });
+      });
+      // A finger also "enters", but it taps: see the click on a card.
+      stack.addEventListener('pointerenter', function (e) { if (e.pointerType !== 'touch') fan(true); });
+      stack.addEventListener('pointerleave', function (e) {
+        if (e.pointerType !== 'touch' && !stack.querySelector(':focus-visible')) fan(false);
+      });
+      stack.addEventListener('focusin', function (e) { if (e.target.matches(':focus-visible')) fan(true); });
+      stack.addEventListener('focusout', function (e) {
+        if (!stack.contains(e.relatedTarget) && !stack.matches(':hover')) fan(false);
+      });
+      stack.addEventListener('keydown', function (e) {
+        if (e.key !== 'Escape' || !stack.classList.contains('fan')) return;
+        e.stopPropagation();
+        cards[0].node.focus();
+        fan(false);
+      });
+      root.appendChild(stack);
+      sayBox = root.appendChild(el('div', 'np-say'));
+      sayBox.setAttribute('role', 'status');
+    }
+    function drawStack() {
+      if (!cards.length || panel.classList.contains('open')) {
+        // The cards stay in the page while they fade out.
+        if (stack) stack.classList.remove('show');
+        clearInterval(ageTimer);
+        ageTimer = null;
+        return;
+      }
+      if (!stack) makeStack();
+      proactiveBubble.classList.remove('show');
+      var shown = stack.classList.contains('show');
+      if (!shown) stack.classList.remove('fan');
+      Array.prototype.slice.call(stack.querySelectorAll('.npc')).forEach(function (node) {
+        if (cards.some(function (c) { return c.node === node; })) return;
+        if (!shown) { node.remove(); return; }
+        if (node.classList.contains('out')) return;  // already leaving
+        if (node === root.activeElement) cards[0].node ? cards[0].node.focus() : bubble.focus();
+        node.style.setProperty('--i', 3);
+        node.classList.add('out');
+        setTimeout(function () { node.remove(); }, 400);
+      });
+      var fresh = [];
+      cards.forEach(function (c, i) {
+        if (!c.node) {
+          c.node = makeCard(c);
+          if (shown) c.node.classList.add('in');
+          stack.insertBefore(c.node, i ? cards[i - 1].node.nextSibling : stack.firstChild);
+          fresh.push(c.node);
+        }
+        c.node.style.setProperty('--i', i);
+      });
+      stack.style.height = cards.length * 70 - 8 + 'px';
+      showAges();
+      fan(stack.classList.contains('fan'));
+      if (!shown || fresh.length) stack.offsetWidth;  // drawn once where they start, then they glide
+      fresh.forEach(function (node) { node.classList.remove('in'); });
+      stack.classList.add('show');
+      if (!ageTimer) ageTimer = setInterval(showAges, 10000);
+      var top = cards[0];
+      if (top.said) return;
+      top.said = true;
+      if (host.hasAttribute('data-hidden')) return;
+      sayBox.textContent = '';
+      setTimeout(function () { sayBox.textContent = 'New reply: ' + top.text.slice(0, 160); }, 100);
     }
     function renderAgentSeen() {
       var prevTags = log.querySelectorAll('.seen-tag');
@@ -5398,10 +6247,14 @@
     }
     function markSeen() {
       if (!state.token) return;
-      var seenAt = Math.max(state.latestAt || 0, readSeen() || 0);
-      writeSeen(seenAt);
-      unread = 0;
-      setThreadUnread(state.token, 0);
+      cards = cards.filter(function (c) { return !isCurrent(c); });
+      var t = threads.filter(isCurrent)[0];
+      if (t && (t.unread || (t.seenAt || 0) < state.latestAt)) {
+        t.unread = 0;
+        t.seenAt = Math.max(t.seenAt || 0, state.latestAt || 0);
+        saveThreads(threads);
+        renderThreads();
+      }
       renderUnread();
       if (state.latestAt && state.latestAt > (state.sentSeenAt || 0)) {
         state.sentSeenAt = state.latestAt;
@@ -5417,7 +6270,7 @@
     }
     var audioCtx = null;
     function chime() {
-      if (!soundEnabled) return;
+      if (!soundEnabled || host.hasAttribute('data-hidden')) return;
       // A short, soft two-note sound made in the browser (no sound file to load).
       try {
         var Ctx = window.AudioContext || window.webkitAudioContext;
@@ -5450,26 +6303,100 @@
       else if (m.role === 'bot') refreshPresence();
       if (isViewing()) { markSeen(); return; }
       markDelivered();
-      unread += 1;
-      setThreadUnread(state.token, unread);
+      // The team wrote first: the chat isn't in the list yet.
+      if (!threads.some(isCurrent)) upsertThread(state.token, lineOf(m), state.visitorId, null, m.created_at_ms);
+      countReply(threads.filter(isCurrent)[0], m);
+    }
+    // A live reply in another chat of this visitor.
+    function onOtherReply(m) {
+      var t = threads.filter(function (x) { return x.id === m.chat; })[0];
+      if (!t || isCurrent(t) || !lineOf(m)) return;
+      t.preview = lineOf(m);
+      t.updatedAt = m.created_at_ms;
+      countReply(t, m);
+    }
+    function countReply(t, m) {
+      var at = m.created_at_ms || Date.now();
+      // Another tab of this site may have counted it already.
+      if (at > (t.countedAt || 0) && at > (t.seenAt || 0)) {
+        t.unread = (t.unread || 0) + 1;
+        t.countedAt = at;
+      }
+      sortThreads();
+      addReplyCard(t, m);
       renderUnread();
-      showPreview(m);
       chime();
     }
-    // The chat history loaded: count replies that arrived since the visitor last looked.
-    function noteMissed(messages) {
-      var replies = (messages || []).filter(function (m) { return m.role !== 'lead'; });
-      state.latestAt = (messages || []).reduce(function (a, m) { return Math.max(a, m.created_at_ms || 0); }, 0);
-      var seen = readSeen();
-      if (seen === null || isViewing()) { markSeen(); return; }  // first visit: nothing is "new"
-      markDelivered();
-      var missed = replies.filter(function (m) { return (m.created_at_ms || 0) > seen; });
-      unread = missed.length;
-      setThreadUnread(state.token, unread);
-      renderUnread();
-      if (missed.length) showPreview(missed[missed.length - 1]);
+    // The replies of one chat as the server has them: those after `seen` are unread.
+    function setMissed(t, replies, seen) {
+      t.seenAt = Math.max(t.seenAt || 0, seen || 0);
+      var missed = replies.filter(function (m) { return m.role !== 'lead' && lineOf(m) && m.created_at_ms > t.seenAt; });
+      t.unread = missed.length;
+      t.countedAt = missed.reduce(function (a, m) { return Math.max(a, m.created_at_ms); }, t.countedAt || 0);
+      cards = cards.filter(function (c) {
+        return c.token !== t.token || missed.some(function (m) { return m.created_at_ms === c.at; });
+      });
+      missed.slice(-3).forEach(function (m) { addReplyCard(t, m); });
     }
-    document.addEventListener('visibilitychange', function () { if (isViewing()) markSeen(); });
+    // The chat history loaded: count replies that arrived since the visitor last looked.
+    function noteMissed(messages, seen) {
+      state.latestAt = messages.reduce(function (a, m) { return Math.max(a, m.created_at_ms || 0); }, 0);
+      if (isViewing()) { markSeen(); return; }
+      markDelivered();
+      var t = threads.filter(isCurrent)[0];
+      if (t) setMissed(t, messages, seen);
+      saveThreads(threads);
+      renderThreads();
+      renderUnread();
+    }
+    // Their other chats: what the team or the bot wrote there meanwhile.
+    function checkOthers() {
+      var others = threads.filter(function (t) { return !isCurrent(t); });
+      if (!others.length) return;
+      postJson('/api/widget/unread', { tokens: others.map(function (t) { return t.token; }) }).then(function (data) {
+        (data.chats || []).forEach(function (chat) {
+          var t = threads.filter(function (x) { return x.token === chat.token; })[0];
+          if (!t || isCurrent(t)) return;
+          var last = chat.replies[chat.replies.length - 1];
+          if (last && last.created_at_ms > (t.updatedAt || 0)) {
+            t.preview = lineOf(last) || t.preview;
+            t.updatedAt = last.created_at_ms;
+          }
+          setMissed(t, chat.replies, chat.seen_at_ms);
+        });
+        sortThreads();
+        renderUnread();
+      }).catch(function () { /* the next page tries again */ });
+    }
+    // The team deleted a file: a reply that was nothing else is gone.
+    function unreadGone(at) {
+      var t = threads.filter(isCurrent)[0];
+      cards = cards.filter(function (c) { return !isCurrent(c) || c.at !== at; });
+      if (t && t.unread) {
+        t.unread = Array.prototype.filter.call(log.querySelectorAll('.msg-group:not(.me)'), function (g) {
+          return Number(g.getAttribute('data-at')) > (t.seenAt || 0);
+        }).length;
+        saveThreads(threads);
+        renderThreads();
+      }
+      renderUnread();
+    }
+    // Read, deleted or counted in another tab of this site: the same here.
+    window.addEventListener('storage', function (e) {
+      if (e.key !== threadsKey) return;
+      threads = readThreads();
+      cards = cards.filter(function (c) {
+        return threads.some(function (t) { return t.token === c.token && t.unread && c.at > (t.seenAt || 0); });
+      });
+      renderThreads();
+      if (isViewing()) markSeen();
+      else renderUnread();
+    });
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden || !panel.classList.contains('open')) return;
+      if (Date.now() - (state.presenceAt || 0) > 30000) refreshPresence();
+      if (isViewing()) { markSeen(); askEmailSoon(); }
+    });
     function setHeadMenu(open) {
       headMenu.classList.toggle('open', open);
       moreBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
@@ -5604,7 +6531,13 @@
       a.remove();
       setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
     });
-    panel.addEventListener('keydown', function (e) { if (e.key === 'Escape') toggle(false); });
+    // Esc closes what is on top first.
+    panel.addEventListener('keydown', function (e) {
+      if (e.key !== 'Escape') return;
+      if (emojiPop.classList.contains('open')) { emojiPop.classList.remove('open'); input.focus(); }
+      else if (headMenu.classList.contains('open')) { setHeadMenu(false); moreBtn.focus(); }
+      else toggle(false);
+    });
     // A website with one-letter shortcuts ("s" to search) can't see that the visitor is typing in
     // here: it would swallow those letters. What is typed in the chat stays in the chat.
     ['keydown', 'keypress', 'keyup'].forEach(function (type) {
@@ -5621,28 +6554,31 @@
       postJson('/api/widget/typing', { token: state.token }).catch(function () { /* not important */ });
     }
     input.addEventListener('input', function () {
-      input.style.height = 'auto';
-      input.style.height = Math.min(input.scrollHeight, 110) + 'px';
+      fitBox();
       sendTyping();
     });
     input.addEventListener('keydown', function (e) {
-      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
+      // Japanese, Chinese and Korean keyboards: Enter also picks the word being written.
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); form.requestSubmit(); }
     });
 
     contact.addEventListener('submit', function (e) {
       e.preventDefault();
       startBtn.disabled = true;
+      var turn = state.turn;
       postSession({ contact: { name: nameField.value, email: emailField.value } })
-        .then(function (data) { applySession(data); input.focus(); })
+        .then(function (data) { if (turn === state.turn) { applySession(data); input.focus(); } })
         .catch(function (err) { note(err.message || 'Please check your details and try again.'); })
         .finally(function () { startBtn.disabled = false; });
     });
 
     newConvBtn.addEventListener('click', function () {
       newConvBtn.disabled = true;
-      postSession({ new_conversation: true })
+      var turn = state.turn;
+      postSession({ token: state.token || state.from, new_conversation: true })
         .then(function (data) {
-          applySession(data);
+          if (turn !== state.turn) return;
+          applySession(data, true);
           input.focus();
         })
         .catch(function (err) {
@@ -5666,8 +6602,43 @@
       return wrap;
     }
 
-    function sendFile(file) {
+    // Phone photos are 3 to 12 MB: made smaller here, they arrive faster and take little room.
+    // One this browser can't open goes as it is, and the server decides.
+    var SMALL_ENOUGH = 400 * 1024;
+    var LONGEST_SIDE = 2000;
+    function shrink(file) {
+      if (!/^image\/(jpeg|png|webp|bmp)$/.test(file.type) || file.size <= SMALL_ENOUGH) return Promise.resolve(file);
+      var src = URL.createObjectURL(file);
+      return new Promise(function (resolve) {
+        var pic = new Image();  // turned the right way up by the browser, unlike the raw picture
+        pic.onload = function () { resolve(pic); };
+        pic.onerror = function () { resolve(null); };
+        pic.src = src;
+      }).then(function (pic) {
+        if (!pic || !pic.naturalWidth) return file;
+        var scale = Math.min(1, LONGEST_SIDE / Math.max(pic.naturalWidth, pic.naturalHeight));
+        var canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(pic.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(pic.naturalHeight * scale));
+        var ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#fff';  // see-through parts would turn black
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(pic, 0, 0, canvas.width, canvas.height);
+        return new Promise(function (resolve) { canvas.toBlob(resolve, 'image/jpeg', 0.85); }).then(function (blob) {
+          canvas.width = canvas.height = 0;  // give the memory back at once
+          if (!blob || blob.size >= file.size) return file;
+          var small = new Blob([blob], { type: 'image/jpeg' });
+          small.name = file.name.replace(/\.[^.]*$/, '') + '.jpg';
+          return small;
+        });
+      }).catch(function () { return file; }).then(function (done) { URL.revokeObjectURL(src); return done; });
+    }
+
+    // ask: { id, kind } when it answers a teammate's request.
+    function sendFile(file, ask) {
       if (!state.token) { note('Please wait a moment and try again.'); return; }
+      var isVideo = Boolean(ask && ask.kind === 'video');
+      var most = isVideo ? 50 * 1024 * 1024 : MAX_UPLOAD;
       var isImage = /^image\//.test(file.type || '');
       var group = el('div', 'msg-group me pending');
       var bubble = el('div', 'msg me img-only');
@@ -5702,9 +6673,13 @@
       group.appendChild(status);
       addLast(group);
       scroll();
+      var held = { node: group, chat: state.visitorId, token: state.token };
+      unsent.push(held);
 
+      var cancel = null;  // a big file on a slow connection can be stopped
       function setProgress(pct) {
-        status.textContent = pct >= 100 ? 'Sending…' : 'Uploading… ' + pct + '%';
+        status.textContent = pct >= 100 ? 'Sending…' : 'Uploading… ' + pct + '% ';
+        if (cancel && pct < 99) status.appendChild(cancel);
         if (bar) bar.style.width = pct + '%';
         if (ring) {
           var arc = ring.querySelector('.up-arc');
@@ -5712,66 +6687,106 @@
         }
       }
 
-      function fail(message) {
+      function fail(message, never) {
         group.classList.add('failed');
         if (ring) ring.remove();
-        status.textContent = '';
-        status.appendChild(el('span', 'up-err', message + ' '));
-        var retry = el('button', 'up-link', 'Retry');
-        retry.type = 'button';
-        retry.addEventListener('click', function () { group.remove(); sendFile(file); });
-        var remove = el('button', 'up-link', 'Remove');
-        remove.type = 'button';
-        remove.addEventListener('click', function () { group.remove(); });
-        if (file.size <= MAX_UPLOAD) status.appendChild(retry);
-        status.appendChild(remove);
+        sayFailed(status, message, never ? null : function () {
+          if (!att) { settle(held); sendFile(file, ask); return; }
+          // It is uploaded: only the message is sent again, and the server takes it once.
+          group.classList.remove('failed');
+          deliverFile();
+        }, function () { settle(held); });
       }
 
-      if (file.size > MAX_UPLOAD) { fail('This file is bigger than 10 MB.'); return; }
+      var att = null;
+      var clientId = 'f' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      sentHere[clientId] = true;
+      var token = state.token;  // it belongs to this chat, also if another is opened meanwhile
+      var tooBig = isVideo
+        ? 'This video is bigger than 50 MB. Please send a shorter one.'
+        : 'This file is bigger than 10 MB. You can upload any file under 10 MB.';
+      if (!isImage && file.size > most) { fail(tooBig, true); return; }
+      if (ask && ask.kind === 'pdf' && !/\.pdf$/i.test(file.name)) { fail('Please choose a PDF.', true); return; }
+      if (isVideo && !/^video\//.test(file.type || '')) { fail('Please choose a video.', true); return; }
+      if (!isImage) { upload(file); return; }
+      shrink(file).then(function (small) {
+        if (small.size > most) fail(tooBig, true);
+        else upload(small);
+      });
 
-      var xhr = new XMLHttpRequest();
-      xhr.open('POST', base + '/api/widget/upload');
-      xhr.upload.onprogress = function (e) {
-        if (e.lengthComputable) setProgress(Math.min(99, Math.round((e.loaded / e.total) * 100)));
-      };
-      xhr.onerror = function () { fail('Couldn’t upload. Check your connection.'); };
-      xhr.onload = function () {
-        var data = null;
-        try { data = JSON.parse(xhr.responseText); } catch (e) { data = null; }
-        if (xhr.status === 429) { fail('Too many uploads. Wait a moment.'); return; }
-        if (xhr.status < 200 || xhr.status >= 300 || !data || !data.url) {
-          fail((data && typeof data.detail === 'string') ? data.detail : 'Upload failed.');
-          return;
+      function upload(body) {
+        var xhr = new XMLHttpRequest();
+        xhr.open('POST', base + '/api/widget/upload' + (isVideo ? '/video/' + ask.id : ''));
+        xhr.upload.onprogress = function (e) {
+          if (e.lengthComputable) setProgress(Math.min(99, Math.round((e.loaded / e.total) * 100)));
+        };
+        if (!isImage) {
+          cancel = el('button', 'up-link', 'Cancel');
+          cancel.type = 'button';
+          cancel.addEventListener('click', function () { xhr.abort(); settle(held); });
+          setProgress(0);
         }
+        xhr.onerror = function () { fail('Couldn’t upload. Check your connection.'); };
+        xhr.onload = function () {
+          var data = null;
+          try { data = JSON.parse(xhr.responseText); } catch (e) { data = null; }
+          if (xhr.status === 429) { fail('Too many uploads. Wait a moment.'); return; }
+          if (data && data.photos) setPhotos(data.photos);
+          if (xhr.status < 200 || xhr.status >= 300 || !data || !data.url) {
+            // Refused for good (too many, wrong kind): the same file won't do better.
+            fail((data && typeof data.detail === 'string') ? data.detail : 'Upload failed.', xhr.status === 400);
+            return;
+          }
+          att = { type: data.type, url: data.url, name: data.name, size: data.size, ask: data.ask };
+          deliverFile();
+        };
+        var form2 = new FormData();
+        form2.append('token', token);
+        if (ask && ask.id) form2.append('ask', ask.id);
+        form2.append('file', body, body.name || file.name);
+        xhr.send(form2);
+      }
+      function deliverFile() {
         setProgress(100);
-        var att = { type: data.type, url: data.url, name: data.name, size: data.size };
         postJson('/api/widget/messages', {
-          token: state.token,
+          token: token,
           text: '',
           attachment: att,
+          client_id: clientId,
           page: String(window.location.href || '').slice(0, 1000),
           referrer: document.referrer || undefined,
         })
-          .then(function () {
+          .then(function (d) {
             if (preview && preview.src) { try { URL.revokeObjectURL(preview.src); } catch (e) { /* ignore */ } }
-            group.remove();
-            add('lead', '', [att], Date.now());
+            settle(held);
+            state.arrived += 1;
+            if (state.visitorId !== held.chat || shows(d.at_ms)) return;
+            add('lead', '', [att], sentAt(d.at_ms));
+            if (state.photosLeft === 0 && !att.ask && !log.querySelector('.msg-group.pending:not(.failed)')) photosFull();
           })
-          .catch(function (err) { fail(err.message); });
-      };
-      var form2 = new FormData();
-      form2.append('token', state.token);
-      form2.append('file', file);
-      xhr.send(form2);
+          .catch(function (err) {
+            if (err.refused) att = null;  // too long ago: Retry uploads it again
+            fail(err.message);
+          });
+      }
     }
 
     form.addEventListener('submit', function (e) {
       e.preventDefault();
       var text = input.value.trim();
-      if (!text || !state.token) return;
+      var files = waitingFiles;
+      if (!text && !files.length) return;
+      if (files.length && !state.token) { note('Please wait a moment and try again.'); return; }
       input.value = '';
-      input.style.height = 'auto';
-      sendChatText(text, true);
+      waitingFiles = [];
+      keepDrafts();
+      drawWaiting();
+      fitBox();
+      if (text) sendChatText(text, true);
+      files.forEach(function (w) {
+        if (w.url) URL.revokeObjectURL(w.url);
+        sendFile(w.file, w.ask ? { id: w.ask, kind: 'photo' } : null);
+      });
     });
 
     // A question typed on Home: open the chat and send it, once the chat has loaded and (if this
@@ -5784,27 +6799,77 @@
       sendChatText(text, true);
     }
 
+    var sentHere = {};  // the ids of what this page sent; the live line says it back
+    state.arrived = 0;
+    function settle(u) {
+      u.node.remove();
+      unsent = unsent.filter(function (x) { return x !== u; });
+    }
+    function sentAt(ms) { return ms > 1e12 ? ms : Date.now(); }
+    // Is it on screen already, from the server?
+    function shows(ms) { return Boolean(ms && log.querySelector('.msg-group.me[data-at="' + Number(ms) + '"]')); }
+    function sayFailed(line, message, retry, remove) {
+      line.textContent = '';
+      line.appendChild(el('span', 'up-err', message + ' '));
+      [['Retry', retry], ['Remove', remove]].forEach(function (way) {
+        if (!way[1]) return;
+        var b = el('button', 'up-link', way[0]);
+        b.type = 'button';
+        b.addEventListener('click', way[1]);
+        line.appendChild(b);
+      });
+    }
+    function onItsWay(u) {
+      if (u.failed && u.node) {
+        u.node.classList.remove('failed');
+        u.node.querySelector('.msg-time').textContent = formatClock(u.at);
+      }
+      u.failed = false;
+    }
+    function notSent(u, message) {
+      u.failed = true;
+      if (!u.node) return;
+      u.node.classList.add('failed');
+      sayFailed(u.node.querySelector('.msg-time'), message, function () {
+        onItsWay(u);
+        if (u.token) deliver(u);
+        else start();  // its chat never opened
+      }, function () { settle(u); });
+      if (atEnd) scroll();
+    }
+
     // refocus: put the cursor back in the box (not after tapping a button: phones open the keyboard).
     function sendChatText(text, refocus) {
-      if (!text || !state.token) return;
+      if (!text) return;
+      var at = Date.now();
+      add('lead', text, null, at);
+      var u = {
+        id: 'm' + at.toString(36) + Math.random().toString(36).slice(2, 10),
+        text: text, at: at, page: String(window.location.href || '').slice(0, 1000),
+        chat: state.visitorId, token: state.token, node: lastGroup(),
+      };
+      unsent.push(u);
+      if (u.token) deliver(u, refocus);  // otherwise as soon as its chat is open
+    }
+    function deliver(u, refocus) {
+      u.busy = true;
+      sentHere[u.id] = true;
       send.disabled = true;
-      add('lead', text, null, Date.now());
       var repliesBefore = state.replyCount || 0;
-      var sentAt = Date.now();
-      var payload = JSON.stringify({
-        token: state.token,
-        text: text,
-        page: String(window.location.href || '').slice(0, 1000),
-        referrer: document.referrer || undefined,
-        client_id: 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10),
-      });
+      var began = Date.now();
       // A busy server or dropped connection gets up to 3 quiet retries (the same client_id
       // means the server stores it once even if an earlier try did arrive). QA I-05.
       var attempt = function (n) {
         return fetch(base + '/api/widget/messages', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: payload,
+          body: JSON.stringify({
+            token: u.token,
+            text: u.text,
+            page: u.page,
+            referrer: document.referrer || undefined,
+            client_id: u.id,
+          }),
         }).then(function (r) {
           if ((r.status === 429 || r.status >= 500) && n < 3) return wait(n).then(function () { return attempt(n + 1); });
           return r;
@@ -5818,52 +6883,80 @@
       };
       attempt(0)
         .then(function (r) {
-          if (r.status === 429) note('You’re sending messages too fast. Please wait a moment.');
-          else if (!r.ok) {
-            r.json().then(function (d) {
-              note(d && typeof d.detail === 'string' && r.status < 500 ? d.detail : 'Message not sent. Please try again.');
-            }, function () { note('Message not sent. Please try again.'); });
-          } else {
+          return r.json().catch(function () { return {}; }).then(function (d) {
+            u.busy = false;
+            if (!r.ok) {
+              notSent(u, r.status === 429 ? 'You’re sending messages too fast. Please wait a moment.'
+                : r.status < 500 && typeof d.detail === 'string' ? d.detail : 'Not sent. Please try again.');
+              return;
+            }
+            state.arrived += 1;
+            unsent = unsent.filter(function (x) { return x !== u; });
+            if (u.node) {
+              u.node.removeAttribute('data-at');
+              if (shows(d.at_ms)) u.node.remove();
+              else u.node.setAttribute('data-at', String(sentAt(d.at_ms)));
+            }
+            if (d.bot === 'off') return;  // nobody is typing an answer yet
             // The dots come once the message has landed, unless it is answered by then.
-            r.json().catch(function () { return {}; }).then(function (d) {
-              if (d && d.bot === 'off') return;  // nobody is typing an answer yet
-              setTimeout(function () {
-                // Not once a person has taken over: the bot is quiet, and their own dots show when they type.
-                if ((state.replyCount || 0) === repliesBefore && !state.closed && !state.botPaused) showTyping();
-              }, Math.max(0, sentAt + 420 - Date.now()));
-            });
-          }
-        })
-        .catch(function () { note('Message not sent. Check your connection.'); })
+            setTimeout(function () {
+              // Not once a person has taken over: the bot is quiet, and their own dots show when they type.
+              if (u.chat === state.visitorId && (state.replyCount || 0) === repliesBefore && !state.closed && !state.botPaused) showTyping();
+            }, Math.max(0, began + 420 - Date.now()));
+          });
+        }, function () { u.busy = false; notSent(u, 'Not sent. Check your connection.'); })
         .finally(function () { send.disabled = false; if (refocus) input.focus(); });
     }
 
     var queued = api._queue;
     api = {
       identify: function (user) {
-        state.user = user && user.email ? { name: user.name || null, email: user.email, hash: user.hash || null, pic: user.pic || null } : null;
+        user = user && user.email ? { name: user.name || null, email: user.email, hash: user.hash || null, pic: user.pic || null } : null;
+        if (isSomeoneElse(user)) { startOver(user); return; }
+        state.user = user;
+        checkDrafts();
         renderHomeHeadline();
-        if (state.started) postSession({}).then(applySession).catch(function () {});
+        helpChanged();
+        if (!state.started) return;
+        var turn = state.turn;
+        // Its first answer is still on the way, made before we knew who this is: ask again.
+        if (!state.token) { state.turn += 1; state.started = false; start(); return; }
+        postSession({}).then(function (data) { if (turn === state.turn) applySession(data); }).catch(function () {});
       },
-      reset: function () {
-        // Call on logout so the next person on this browser starts a fresh chat.
-        state.user = null;
-        renderHomeHeadline();
-        state.token = null;
-        saveToken(null);
-        disconnect();
-        state.started = false;
-        state.humanHandoff = false;
-        state.assignedAgent = null;
-        renderHeadAvatar();
-        log.textContent = '';
-        if (panel.classList.contains('open')) start();
-      },
+      // Call on logout so the next person on this browser starts a fresh chat.
+      reset: function () { saveWho(null); startOver(null); },
       open: function () { openedByApi = true; toggle(true); },
       close: function () { toggle(false); },
     };
+    function startOver(user) {
+      state.user = user;
+      renderHomeHeadline();
+      forgetDrafts();
+      state.token = null;
+      saveToken(null);
+      savePerson(null);
+      disconnect();
+      state.started = false;
+      state.humanHandoff = false;
+      state.assignedAgent = null;
+      renderHeadAvatar();
+      log.textContent = '';
+      // The next person must not see these chats, or a reply meant for someone else.
+      forgetMarks();
+      state.visitorId = null;
+      threads = [];
+      cards = [];
+      setClosed(0);
+      sortThreads();
+      renderUnread();
+      loadMyTickets();
+      checkDrafts();
+      helpChanged();
+      if (panel.classList.contains('open')) start();
+    }
     window.HelpAssistChat = window.HelpAssistChat = api;
     queued.forEach(function (call) { api[call[0]].apply(null, call[1]); });
+    renderUnread();
     if (state.token && !state.started) start();
     if (script.getAttribute('data-open') === '1') {
       loadCover();

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import time
 from typing import Any
 
@@ -17,8 +18,10 @@ from app.core.database import get_db
 from app.models.project import Project
 from app.services import whatsapp as wa
 from app.services.audit import audited
-from app.services.bot.respond import person_owes_reply
+from app.services.bot.respond import handled, person_owes_reply
 from app.services.project_lock import lock_project
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["whatsapp"])
 
@@ -263,8 +266,15 @@ async def whatsapp_event(
     elif result is not None:
         lead, text = result
         pool = getattr(request.app.state, "arq", None)
-        if pool is not None:  # the worker holds the knowledge model
-            await pool.enqueue_job(
+        try:
+            if pool is None:
+                raise ConnectionError("no connection to the worker")
+            await pool.enqueue_job(  # the worker holds the knowledge model
                 "widget_bot_reply", project.id, lead.subscriber_id, text, int(time.time() * 1000)
             )
+        except Exception:  # noqa: BLE001 - the bot can't be asked, so a person has to answer
+            logger.exception("Couldn't ask the bot (project %s)", project.id)
+            await person_owes_reply(db, project, lead)
+    if body.id:
+        await handled(project.id, body.id)
     return {"status": "ok"}

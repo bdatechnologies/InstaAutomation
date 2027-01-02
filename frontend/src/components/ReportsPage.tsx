@@ -10,6 +10,7 @@ import { ChannelDonut } from './ChannelDonut';
 import { channelId, type ChannelId } from './ChannelDot';
 import { ChartPicker } from './ChartPicker';
 import { ReportCard, StarBars } from './ReportCard';
+import { StorageCard } from './StorageCard';
 import { DarkSelect } from './DarkSelect';
 import { SlidingPill } from './SlidingPill';
 import { usePhone } from './SwipeChatRow';
@@ -125,7 +126,7 @@ const ofClosed = (d: { bot_solved: number; closed_answered: number }) =>
   `${count(d.bot_solved)} of ${count(d.closed_answered)} closed ${d.closed_answered === 1 ? 'chat' : 'chats'}`;
 const answered = (n: number) => `${count(n)} ${n === 1 ? 'chat' : 'chats'} answered`;
 
-export function ReportsPage({ projectId }: { projectId: number }) {
+export function ReportsPage({ projectId, storageAsked = 0 }: { projectId: number; storageAsked?: number }) {
   const [days, setDays] = useKeptState<number>('reports.days', 7);
   const [exporting, setExporting] = useState(false);
   const [note, setNote] = useState<string | null>(null);
@@ -155,7 +156,12 @@ export function ReportsPage({ projectId }: { projectId: number }) {
     if (err) setNote(err);
   };
 
+  const reportOf = useRef(projectId);
   useEffect(() => {
+    // Not when the page opens (the project is known a moment later): a refresh keeps the team.
+    const before = reportOf.current;
+    reportOf.current = projectId;
+    if (before === null || before === projectId) return;
     setTeam('');
     setData(null);
     setTeamNames([]);
@@ -685,6 +691,7 @@ export function ReportsPage({ projectId }: { projectId: number }) {
       {/* Bot & Knowledge Health (moved from Knowledge page) */}
       <div className={data || error ? '' : 'invisible'}>
         <BotHealthCard projectId={projectId} />
+        <StorageCard asked={data || error ? storageAsked : 0} />
       </div>
     </div>
   );

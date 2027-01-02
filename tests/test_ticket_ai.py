@@ -87,7 +87,7 @@ async def test_report_numbers_and_previous_period(
 ) -> None:
     day = svc.DAY_MS
     # This week: replied in 2h and resolved in 10h (rated 5); replied late (30h); still waiting.
-    await _ticket(
+    rated = await _ticket(
         db_session,
         shop,
         1,
@@ -96,9 +96,9 @@ async def test_report_numbers_and_previous_period(
         first_response_at_ms=NOW - 2 * day + 2 * H,
         resolved_at_ms=NOW - 2 * day + 10 * H,
         status="resolved",
-        rating=5,
         category="refund",
     )
+    await svc.set_rating(db_session, rated, 5, None, NOW - 2 * day + 10 * H)
     await _ticket(
         db_session,
         shop,

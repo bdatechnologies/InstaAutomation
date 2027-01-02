@@ -176,7 +176,10 @@ async def test_assign_team_and_category_ring_once(
     assert (await _bulk(api_client, ids, assignee="priya")).json()["updated"] == 3
     assert (await _bulk(api_client, ids, team_id=billing["id"])).json()["updated"] == 3
     assert (await _bulk(api_client, ids[:1], category="refund")).json()["updated"] == 1
-    bells = list(await db_session.scalars(select(Notification).order_by(Notification.id)))
+    # Not the ones from when the tickets were made (kind "ticket").
+    bells = list(await db_session.scalars(
+        select(Notification).where(Notification.kind != "ticket").order_by(Notification.id)
+    ))
     assert [(b.username, b.kind, b.title, b.subscriber_id) for b in bells] == [
         ("priya", "handover_tickets", f"{me} assigned you 3 tickets", ""),
         ("priya", "team_tickets", f"{me} sent Billing 3 tickets", f"team:{billing['id']}"),

@@ -206,7 +206,10 @@ def _select(imap: imaplib.IMAP4_SSL, folder: str) -> tuple[int, int]:
 
 def _status_number(imap: imaplib.IMAP4_SSL, folder: str, item: str) -> int:
     typ, data = imap.status(_quote_folder(folder), f"({item})")
-    if typ == "OK" and data and data[0]:
+    if typ != "OK":
+        # "Try later". Taken as 0, the folder would look brand new and old emails come in again.
+        raise MailboxDropped("The mail server is busy. Trying again soon.")
+    if data and data[0]:
         raw = data[0].decode() if isinstance(data[0], bytes) else str(data[0])
         found = re.search(rf"{item}\s+(\d+)", raw)
         if found:
@@ -261,6 +264,8 @@ def fetch_new_sync(cfg: MailboxConfig, last_uid: int, uidvalidity: int) -> Fetch
     imap = _imap_login(cfg)
     try:
         validity, uidnext = _select(imap, cfg.folder)
+        if uidvalidity and not (validity and uidnext):
+            raise MailboxDropped("The mail server gave no answer. Trying again soon.")
         if uidvalidity and validity != uidvalidity:
             # The folder was recreated: start over from now rather than re-import old mail.
             return FetchResult(validity, max(0, uidnext - 1))
@@ -274,7 +279,7 @@ def fetch_new_sync(cfg: MailboxConfig, last_uid: int, uidvalidity: int) -> Fetch
         for uid in uids[:MAX_PER_CHECK]:
             try:
                 raw = _fetch_one(imap, uid)
-            except (OSError, imaplib.IMAP4.error):
+            except (OSError, imaplib.IMAP4.error, MailboxDropped):
                 if not result.raws:
                     raise
                 break  # keep what was read; the next check reads the rest
@@ -287,6 +292,10 @@ def fetch_new_sync(cfg: MailboxConfig, last_uid: int, uidvalidity: int) -> Fetch
         _safe_logout(imap)
 
 
+# Put before an email of which only the headers could be read.
+_ONLY_HEADERS = "X-HelpAssist-Only-Headers"
+
+
 def _fetch_one(imap: imaplib.IMAP4_SSL, uid: int) -> bytes:
     typ, data = imap.uid("fetch", str(uid), "(RFC822.SIZE)")
     size = 0
@@ -294,12 +303,18 @@ def _fetch_one(imap: imaplib.IMAP4_SSL, uid: int) -> bytes:
         raw = data[0].decode() if isinstance(data[0], bytes) else str(data[0])
         found = re.search(r"RFC822\.SIZE\s+(\d+)", raw)
         size = int(found.group(1)) if found else 0
-    part = "BODY.PEEK[HEADER]" if size > MAX_EMAIL_BYTES else "BODY.PEEK[]"
-    typ, data = imap.uid("fetch", str(uid), f"({part})")
+    whole = size <= MAX_EMAIL_BYTES
+    if whole:
+        typ, data = imap.uid("fetch", str(uid), "(BODY.PEEK[])")
+        whole = typ == "OK"  # refused: is it this email, or the server?
+    if not whole:
+        typ, data = imap.uid("fetch", str(uid), "(BODY.PEEK[HEADER])")
+        if typ != "OK":
+            raise MailboxDropped("The mail server is busy. Trying again soon.")
     for item in data or []:
         if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], bytes):
-            return item[1]
-    return b""
+            return item[1] if whole else f"{_ONLY_HEADERS}: 1\r\n".encode() + item[1]
+    return b""  # deleted a moment ago
 
 
 async def fetch_new(cfg: MailboxConfig, last_uid: int, uidvalidity: int) -> FetchResult:
@@ -323,13 +338,23 @@ class InboundEmail:
     too_large: bool = False
     unverified: bool = False  # failed the mailbox's sender checks: may be a fake sender
     blocked_files: list[str] = field(default_factory=list)  # attachments left out for safety
+    left_out: list[str] = field(default_factory=list)  # files that didn't fit: too big, too many
+    cut: bool = False  # the text was longer than we keep
+    # A website form: the site sent it, and this is the address its visitor typed.
+    form_reply_to: str = ""
+    form_name: str = ""
+    to_itself: bool = False  # from and to the same address
     # Everyone else on the email (To + Cc), lower-cased, without the sender.
     others: list[str] = field(default_factory=list)
 
 
 _NOREPLY = re.compile(r"^(no-?reply|do-?not-?reply|mailer-daemon|postmaster|bounce)", re.I)
+# "On Mon, 7 Dec 2026 at 10:00, Shop <support@shop.com> wrote:"
+_WROTE = re.compile(r"(?<=[\s>])On ([^\n]{0,300}(?:\n(?!On )[^\n]{0,200})?)wrote:[ \t]*(?=\n)")
+_DATE_OR_ADDRESS = re.compile(r"@|\b\d{4}\b|\b\d{1,2}[:.]\d{2}\b")
+_FORWARDED = re.compile(r"\n[> \t]*(?:-{2,}[ ]*Forwarded message|Begin forwarded message)", re.I)
+_FORWARD_SUBJECT = re.compile(r"^\s*(?:fwd?|wg|tr|rv|i)\s*:", re.I)
 _QUOTE_HEADERS = [
-    re.compile(r"\n[^\n]*On [^\n]{0,300}(?:\n[^\n]{0,200})?wrote:\s*\n", re.I),
     re.compile(r"\n-{2,}\s*Original Message\s*-{2,}", re.I),
     re.compile(r"\n_{5,}\s*\nFrom: ", re.I),
     re.compile(r"\nFrom: [^\n]+\n(?:Sent|Date): [^\n]+\n", re.I),
@@ -372,15 +397,49 @@ def _failed_sender_checks(msg: Any) -> bool:
     return spf_bad and not dkim_ok
 
 
-def strip_quoted(text: str) -> str:
-    """Keep only what the customer just wrote, not the earlier emails quoted below it."""
+def _first_quote(text: str) -> int:
+    """Where the first earlier email below a reply starts."""
+    starts = [f.start() for p in _QUOTE_HEADERS if (f := p.search(text))]
+    starts += [f.start() for f in _WROTE.finditer(text) if _DATE_OR_ADDRESS.search(f.group(1))]
+    return min(starts, default=len(text))
+
+
+def strip_quoted(text: str, forwarded: bool = False, is_reply: bool = True) -> str:
+    """Keep only what the customer just wrote, not the earlier emails quoted below it. What they
+    forward is part of what they say, and so are answers written between the quoted lines."""
     text = text.replace("\r\n", "\n")
+    if forwarded:
+        return re.sub(r"\n{3,}", "\n\n", text).strip()
+    marker = _FORWARDED.search("\n" + text)
+    at = marker.start() if marker else 0
+    # Not one inside the earlier emails of a reply.
+    if (
+        marker
+        and not marker.group(0).lstrip("\n").startswith(">")
+        and not (is_reply and _first_quote("\n" + text) < at)
+    ):
+        above = strip_quoted(text[:at], is_reply=is_reply) if text[:at].strip() else ""
+        return f"{above}\n\n{strip_quoted(text[at:], forwarded=True)}".strip()
     cut = len(text)
-    for pattern in _QUOTE_HEADERS:
+    # Only a reply has earlier emails below it. Elsewhere these lines are something they pasted.
+    for pattern in _QUOTE_HEADERS if is_reply else []:
         found = pattern.search("\n" + text)
         if found:
             cut = min(cut, max(0, found.start() - 1))
-    lines = [ln for ln in text[:cut].split("\n") if not ln.lstrip().startswith(">")]
+    kept = "\n" + text[:cut]
+    for wrote in list(_WROTE.finditer(kept)):
+        if not _DATE_OR_ADDRESS.search(wrote.group(1)):
+            continue  # "On the box somebody wrote:"
+        below = kept[wrote.end() :]
+        if not re.search(r"^\s*>", below, re.M):
+            if not is_reply:
+                continue
+            # Quoted without ">": what is theirs below it can't be told apart.
+            kept = kept[: wrote.start()]
+            break
+        # Blank it, so the places of the next ones stay right.
+        kept = kept[: wrote.start()] + "\n" * (wrote.end() - wrote.start()) + below
+    lines = [ln for ln in kept.split("\n") if not ln.lstrip().startswith(">")]
     out = "\n".join(lines).strip()
     out = re.sub(r"\n{3,}", "\n\n", out)
     return out or text.strip()
@@ -442,6 +501,69 @@ def attachment_allowed(filename: str, content_type: str) -> bool:
     return "svg" not in content_type.lower() and "html" not in content_type.lower()
 
 
+def _plain(part: Any) -> str:
+    try:
+        content = str(part.get_content())
+    except (LookupError, ValueError):
+        return ""
+    if part.get_content_subtype() == "html":
+        from app.services.help_center import html_to_text
+
+        return html_to_text(content)
+    return content
+
+
+def _read_parts(msg: Any) -> tuple[str, list[Any]]:
+    """The text of an email, and its other parts. Phones put a photo between two pieces of text,
+    or deep inside the formatted copy of the text: all of it counts, each text once."""
+    body = msg.get_body(preferencelist=("plain", "html"))
+    texts: list[str] = []
+    files: list[Any] = []
+
+    def visit(part: Any, copy_of_text: bool) -> None:
+        kind = part.get_content_type()
+        if part is body:
+            texts.append(_plain(part))
+        elif kind == "multipart/alternative":
+            inside = any(p is body for p in part.walk())
+            other = None if inside or copy_of_text else part.get_body(("plain", "html"))
+            for child in part.iter_parts():
+                if child is other:
+                    texts.append(_plain(child))
+                else:
+                    visit(child, True)
+        elif part.get_content_maintype() == "multipart":
+            for child in part.iter_parts():
+                visit(child, copy_of_text)
+        elif kind in ("text/plain", "text/html") and not (
+            part.is_attachment() or part.get_filename()
+        ):
+            if not copy_of_text:
+                texts.append(_plain(part))
+        elif not (copy_of_text and part.get_content_maintype() == "text"):
+            files.append(part)
+
+    visit(msg, False)
+    return "\n".join(t for t in texts if t.strip()), files
+
+
+def _form_reply_to(msg: Any, sender: str) -> tuple[str, str]:
+    """(address, name) of the visitor who filled in a website form. The site sends it from an
+    address of its own, and "Reply-To" says who should get the answer."""
+    if msg.get("In-Reply-To") or msg.get("References"):
+        return "", ""
+    listed = str(msg.get("Precedence") or "").strip().lower() in {"bulk", "list", "junk"}
+    if listed or any(msg.get(h) for h in ("List-Id", "List-Unsubscribe", "List-Post")):
+        return "", ""  # a newsletter or mailing list
+    found = getaddresses([str(v) for v in msg.get_all("Reply-To") or []])
+    if len(found) != 1:
+        return "", ""
+    name, address = found[0][0], found[0][1].strip().lower()
+    if address == sender or not valid_address(address) or _NOREPLY.match(address):
+        return "", ""
+    return address, storable(" ".join(name.split()))[:120]
+
+
 def parse_email(raw: bytes) -> InboundEmail | None:
     try:
         msg = message_from_bytes(raw, policy=policy.default)
@@ -452,25 +574,24 @@ def parse_email(raw: bytes) -> InboundEmail | None:
     if "@" not in addr:
         return None
     body_text = ""
+    left_out: list[str] = []
     attachments: list[tuple[str, str, bytes]] = []
     blocked: list[str] = []
     too_large = False
-    if msg.is_multipart() or msg.get_content_maintype() == "text":
-        body = msg.get_body(preferencelist=("plain", "html"))
-        if body is not None:
-            try:
-                content = body.get_content()
-            except (LookupError, ValueError):
-                content = ""
-            if body.get_content_subtype() == "html":
-                from app.services.help_center import html_to_text
-
-                content = html_to_text(str(content))
-            body_text = strip_quoted(str(content))
-        for part in msg.iter_attachments():
-            if len(attachments) >= MAX_ATTACHMENTS:
-                break
-            filename = safe_filename(str(part.get_filename() or "attachment"))
+    subject = " ".join(str(msg.get("Subject") or "").split())
+    if msg.get(_ONLY_HEADERS):
+        too_large = True
+    elif msg.is_multipart() or msg.get_content_maintype() == "text":
+        said, files = _read_parts(msg)
+        answers = msg.get("In-Reply-To") or msg.get("References")
+        body_text = strip_quoted(
+            said,
+            forwarded=bool(_FORWARD_SUBJECT.match(subject)),
+            is_reply=bool(answers or re.match(r"re\s*:", subject, re.I)),
+        )
+        for part in files:
+            unnamed = "email.eml" if part.get_content_type() == "message/rfc822" else "attachment"
+            filename = safe_filename(str(part.get_filename() or unnamed))
             if not attachment_allowed(filename, part.get_content_type()):
                 blocked.append(filename)
                 continue
@@ -478,36 +599,49 @@ def parse_email(raw: bytes) -> InboundEmail | None:
                 payload = part.get_payload(decode=True)
                 data = payload if isinstance(payload, bytes) else b""
             except (LookupError, ValueError):
-                continue
+                data = b""
             # Tiny inline images are usually signature logos: leave them out.
-            if not data or len(data) > MAX_ATTACHMENT_BYTES:
-                continue
             is_logo = part.get_content_maintype() == "image" and len(data) < 20_000
             if part.get("Content-ID") and is_logo:
+                continue
+            if not data or len(data) > MAX_ATTACHMENT_BYTES:
+                left_out.append(f"{filename} ({'too big' if data else 'unreadable'})")
+                continue
+            if len(attachments) >= MAX_ATTACHMENTS:
+                left_out.append(filename)
                 continue
             attachments.append((storable(filename), part.get_content_type(), data))
     else:
         too_large = True
     message_id = (_ids(msg.get("Message-ID")) or [""])[0]
     others: list[str] = []
+    to_itself = False
     for _, other in getaddresses(
         [str(v) for v in (msg.get_all("To") or []) + (msg.get_all("Cc") or [])]
     ):
         other = other.strip().lower()
+        to_itself = to_itself or other == addr
         if valid_address(other) and other != addr and other not in others:
             others.append(other)
+    text = storable(body_text)
+    form_reply_to, form_name = _form_reply_to(msg, addr)
     return InboundEmail(
         message_id=message_id,
         from_email=addr,
         from_name=storable(" ".join(str(name or "").split()))[:120],
-        subject=storable(" ".join(str(msg.get("Subject") or "").split()))[:300],
-        text=storable(body_text)[:MAX_TEXT],
+        subject=storable(subject)[:300],
+        text=text[:MAX_TEXT],
+        cut=len(text) > MAX_TEXT,
+        left_out=left_out,
+        form_reply_to=form_reply_to,
+        form_name=form_name,
+        to_itself=to_itself,
         in_reply_to=(_ids(msg.get("In-Reply-To")) or [""])[0],
         references=_ids(msg.get("References"))[-20:],
         attachments=attachments,
         automated=_is_automated(msg, addr),
         unverified=_failed_sender_checks(msg),
-        blocked_files=blocked[:10],
+        blocked_files=blocked,
         others=others[:30],
         too_large=too_large
         or (

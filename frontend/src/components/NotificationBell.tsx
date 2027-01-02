@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowRightLeft, AtSign, Bell, Bot, Clock, Instagram, Mail, MessageCircle, Send, Ticket, UserCheck, X } from 'lucide-react';
+import { ArrowRightLeft, AtSign, Bell, Bot, Clock, HardDrive, Instagram, Mail, MessageCircle, Send, Ticket, UserCheck, X } from 'lucide-react';
 import { tryApi as api } from '../api';
 import { inboxView } from '../inboxNotify';
 import { EmptyState } from './EmptyState';
@@ -47,6 +47,7 @@ const KIND_ICON = {
   chat: { Icon: UserCheck, cls: 'text-emerald-300 bg-emerald-500/20', badge: 'bg-emerald-500 text-white' },
   ticket: { Icon: Ticket, cls: 'text-violet-300 bg-violet-500/20', badge: 'bg-violet-500 text-white' },
   handover: { Icon: ArrowRightLeft, cls: 'text-emerald-300 bg-emerald-500/20', badge: 'bg-emerald-500 text-white' },
+  storage: { Icon: HardDrive, cls: 'text-amber-300 bg-amber-500/20', badge: 'bg-amber-500 text-zinc-950' },
   overdue: { Icon: Clock, cls: 'text-rose-300 bg-rose-500/20', badge: 'bg-rose-500 text-white' },
 } as const;
 
@@ -86,7 +87,7 @@ function NotificationAvatar({ item }: { item: BellItem }) {
   const BadgeIcon = channelMeta?.Icon ?? Icon;
   const badgeCls = channelMeta?.badge ?? badge;
   const badgeTitle = channelMeta?.label;
-  const showPerson = item.kind !== 'overdue' && item.kind !== 'team_tickets' && Boolean(item.avatar_url || item.sender_name || item.subscriber_id);
+  const showPerson = item.kind !== 'overdue' && item.kind !== 'storage' && item.kind !== 'team_tickets' && Boolean(item.avatar_url || item.sender_name || item.subscriber_id);
   const showImg = showPerson && Boolean(item.avatar_url) && !imgFailed;
   const label = item.sender_name || item.title;
 
@@ -485,7 +486,7 @@ export function NotificationBell({
                             )}
                             {manyProjects && only === null && n.project_name && (
                               <span className="ios-notif-meta block text-[10px] leading-tight text-zinc-500 mt-0.5 truncate">
-                                {n.project_name}
+                                {n.kind === 'storage' ? 'All projects' : n.project_name}
                               </span>
                             )}
                           </span>

@@ -15,7 +15,9 @@ from app.core.database import get_db
 from app.core.live import tell_after_commit
 from app.core.security import make_hash
 from app.models.handover import HandedOver
+from app.models.inbox_read import InboxRead
 from app.models.inbox_team import InboxTeam
+from app.models.inbox_view import InboxView
 from app.models.notification import Notification
 from app.models.project import Project
 from app.models.setting import AppSetting
@@ -381,6 +383,10 @@ async def delete_teammate(
     # A future account with the same username must not inherit these.
     await db.execute(delete(Notification).where(Notification.username == user.username))
     await db.execute(delete(HandedOver).where(HandedOver.owner == user.username))
+    await db.execute(delete(InboxRead).where(InboxRead.username == user.username))
+    await db.execute(
+        delete(InboxView).where(InboxView.owner == user.username, InboxView.shared.is_(False))
+    )
     await forget_devices(db, user.username)
     # Their own chat pictures and seen tips, kept by account number.
     mine = AppSetting.key.like(f"chat\\_theme\\_in:%:uid:{user.id}", escape="\\")

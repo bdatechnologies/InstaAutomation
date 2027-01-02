@@ -122,3 +122,32 @@ async def test_tag_several_contacts_and_undo(
 
     blank = {"subscriber_ids": ["a"], "tag": "   "}
     assert (await api_client.post(url, json=blank, headers=headers)).status_code == 400
+
+
+async def test_a_phone_number_is_found_however_it_is_typed(
+    api_client: AsyncClient, db_session: AsyncSession, project: Project
+) -> None:
+    for sid, phone in (("plus", "+919876543210"), ("spaced", "98765 43210"), ("else", "+14155550123")):
+        db_session.add(Lead(project_id=project.id, subscriber_id=sid, channel="web",
+                            first_name=sid, metadata_json={"phone": phone}))
+    db_session.add(Lead(project_id=project.id, subscriber_id="none", channel="web", first_name="Room 321"))
+    await db_session.commit()
+    s = get_settings()
+    await api_client.post(
+        "/api/auth/login", json={"username": s.ADMIN_USERNAME, "password": s.ADMIN_PASSWORD}
+    )
+    api_client.headers["X-Project-Id"] = str(project.id)
+
+    async def found(url: str, q: str) -> list[str]:
+        res = await api_client.get(url, params={"q": q})
+        assert res.status_code == 200, res.text
+        return sorted(row["subscriber_id"] for row in res.json())
+
+    both = ["plus", "spaced"]
+    for q in ("9876543210", "+91 98765-43210", "09876543210", "0091 9876543210", "(98765) 43210", "654321"):
+        assert await found("/api/contacts", q) == both, q
+        assert await found("/api/inbox/search", q) == both, q
+    assert await found("/api/contacts", "415 555 0123") == ["else"]
+    assert await found("/api/contacts", "321") == ["none", *both]  # still names too
+    for q in ("5550000", "98765a", "%", "+"):
+        assert await found("/api/contacts", q) == [], q

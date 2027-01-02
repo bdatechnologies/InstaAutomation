@@ -35,6 +35,7 @@ from app.services.project_lock import lock_project
 router = APIRouter(tags=["banners"])
 
 CSV_PART = 2000
+MAX_MS = 4_102_444_800_000  # the year 2100: past it the date is a typing mistake
 
 
 def _now() -> int:
@@ -45,16 +46,16 @@ class BannerIn(BaseModel):
     name: str = Field(min_length=1, max_length=60)
     enabled: bool = False
     design: dict[str, Any] = Field(default_factory=dict)
-    starts_at_ms: int | None = Field(default=None, ge=0)
-    ends_at_ms: int | None = Field(default=None, ge=0)
+    starts_at_ms: int | None = Field(default=None, ge=0, le=MAX_MS)
+    ends_at_ms: int | None = Field(default=None, ge=0, le=MAX_MS)
 
 
 class BannerPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=60)
     enabled: bool | None = None
     design: dict[str, Any] | None = None
-    starts_at_ms: int | None = Field(default=None, ge=0)
-    ends_at_ms: int | None = Field(default=None, ge=0)
+    starts_at_ms: int | None = Field(default=None, ge=0, le=MAX_MS)
+    ends_at_ms: int | None = Field(default=None, ge=0, le=MAX_MS)
 
 
 class OrderIn(BaseModel):
@@ -148,12 +149,15 @@ async def create_banner(
     except svc.BannerError as exc:
         raise _bad(exc) from exc
     _check_dates(body.starts_at_ms, body.ends_at_ms)
+    last = await db.scalar(
+        select(func.max(WebsiteBanner.sort_order)).where(WebsiteBanner.project_id == project.id)
+    )
     now = _now()
     banner = WebsiteBanner(
         project_id=project.id,
         name=" ".join(body.name.split()) or "Banner",
         enabled=body.enabled,
-        sort_order=int(count or 0),
+        sort_order=0 if last is None else last + 1,
         design=design,
         starts_at_ms=body.starts_at_ms or None,
         ends_at_ms=body.ends_at_ms or None,
@@ -180,7 +184,8 @@ async def update_banner(
         banner.enabled = body.enabled
     if body.design is not None:
         try:
-            banner.design = svc.clean_design(body.design)
+            # Over what is saved now, so a part a teammate changed meanwhile stays.
+            banner.design = svc.clean_design({**(banner.design or {}), **body.design})
         except svc.BannerError as exc:
             raise _bad(exc) from exc
     if "starts_at_ms" in sent:

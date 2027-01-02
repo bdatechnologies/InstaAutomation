@@ -326,7 +326,9 @@ function PanelBody({
     setError(null);
     const res = await tryApi(`/api/tickets/${id}/notes`, { method: 'POST', ...jsonBody({ text: note.trim() }) });
     if (res.ok) {
-      typeNote('');
+      // Only what was saved goes: they may have typed on meanwhile.
+      const typed = drafts.get(id) ?? '';
+      typeNote(typed.startsWith(note) ? typed.slice(note.length).trimStart() : typed);
       await load();
     } else setError('Couldn’t save the note. Try again.');
     setBusy(false);
@@ -338,13 +340,16 @@ function PanelBody({
   const active = t.status === 'open' || t.status === 'pending';
   const username = t.contact?.username && `@${t.contact.username}` !== customer ? `@${t.contact.username}` : null;
 
-  // The first reply is kept on the ticket, not in its history: it is put in its place here.
+  // The latest first reply is kept on the ticket, and the ones from before it was reopened with the
+  // reopening: they are put in their place here.
   const history: TicketEvent[] = [...(detail?.events ?? [])];
   if (detail && !history.some((e) => e.kind === 'created')) {
     history.push({ kind: 'created', actor: t.source === 'customer' ? 'customer' : 'system', data: {}, created_at_ms: t.created_at_ms });
   }
-  if (t.first_response_at_ms) {
-    history.push({ kind: 'first_reply', actor: 'team', data: {}, created_at_ms: t.first_response_at_ms });
+  const replies = [...history.map((e) => Number(e.data.first_reply_at_ms) || 0), t.first_response_at_ms ?? 0].filter(Boolean);
+  for (const at of replies) {
+    const again = history.some((e) => reopens(e) && e.created_at_ms <= at);
+    history.push({ kind: 'first_reply', actor: 'team', data: { again }, created_at_ms: at });
   }
   history.sort((a, b) => b.created_at_ms - a.created_at_ms);
   const events = allEvents ? history : history.slice(0, FIRST_EVENTS);
@@ -585,6 +590,10 @@ function PanelBody({
   );
 }
 
+const reopens = (e: TicketEvent) =>
+  e.kind === 'reopened' ||
+  (e.kind === 'status' && ['resolved', 'closed'].includes(String(e.data.old)) && ['open', 'pending'].includes(String(e.data.new)));
+
 /** One line of the history in plain words. */
 function sentence(
   e: TicketEvent,
@@ -597,7 +606,7 @@ function sentence(
     case 'created':
       return `${who} ${e.actor === 'customer' ? 'raised' : 'created'} this ticket`;
     case 'first_reply':
-      return 'The team replied for the first time';
+      return e.data.again ? 'The team replied after it was opened again' : 'The team replied for the first time';
     case 'assigned':
       if (!to) return `${who} removed the assigned person`;
       return to === person ? `${who} took this ticket` : `${who} assigned this to ${nameOf(String(to))}`;
@@ -619,6 +628,8 @@ function sentence(
       return `${who} rated this ${e.data.rating}/5`;
     case 'note':
       return `${who} added a private note`;
+    case 'not_sent':
+      return `${customer} was not told in the chat: ${e.data.reason ?? 'the message couldn’t be sent'}`;
     default:
       return `${who} updated this ticket`;
   }

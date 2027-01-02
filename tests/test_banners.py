@@ -43,6 +43,11 @@ def test_design_is_cleaned() -> None:
     for typed, saved in [("example.com/sale", "https://example.com/sale"), ("/sale", "/sale"),
                          ("mailto:a@b.co", ""), ("hello there", "")]:
         assert svc.clean_design({"text": "t", "link_url": typed})["link_url"] == saved
+    # Phones write "Https://"; ports and the page's own #part are fine; an address needs a site.
+    for typed, saved in [("Https://X.com/Sale", "https://X.com/Sale"), ("#prices", "#prices"),
+                         ("example.com:8080/a", "https://example.com:8080/a"),
+                         ("https://", ""), ("https:///x", ""), ("tel:+919000000000", "")]:
+        assert svc.clean_design({"text": "t", "link_url": typed})["link_url"] == saved
     assert "unknown" not in d
     with pytest.raises(svc.BannerError, match="message"):
         svc.clean_design({"text": " "})
@@ -242,3 +247,25 @@ async def test_max_banners_limit_and_partial_date_validation(
         "/api/banners", json={"name": "TooMany", "design": {"text": "Overflow"}}
     )
     assert over.status_code == 400
+
+
+async def test_new_banner_goes_last_and_an_ending_one_says_when(
+    api_client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await _setup(api_client, db_session)
+    made = [
+        (await api_client.post("/api/banners", json={"name": n, "design": {"text": n}})).json()["id"]
+        for n in "abcd"
+    ]
+    for banner_id in made[:2]:
+        assert (await api_client.delete(f"/api/banners/{banner_id}")).status_code == 204
+    ends = int(time.time() * 1000) + 60_000
+    new = await api_client.post("/api/banners", json={
+        "name": "new", "enabled": True, "design": {"text": "new"}, "ends_at_ms": ends,
+    })
+    assert [b["name"] for b in (await api_client.get("/api/banners")).json()] == ["c", "d", "new"]
+    # Open pages take it down themselves when its time is up.
+    config = await api_client.get("/api/widget/shop-key/config", headers={"Origin": SITE})
+    assert 50_000 < config.json()["banners"][0]["ends_in_ms"] <= 60_000
+    url = f"/api/banners/{new.json()['id']}"
+    assert (await api_client.patch(url, json={"ends_at_ms": 10**20})).status_code == 422

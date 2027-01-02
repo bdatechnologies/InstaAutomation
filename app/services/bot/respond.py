@@ -1,27 +1,33 @@
 """Run the project's bot on an inbound message and deliver its reply on the lead's channel."""
 
+import time
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_settings
-from app.core.redis import acquire_dm_rate_slot, publish_inbox_event
+from app.core.redis import acquire_dm_rate_slot, get_redis, publish_inbox_event
 from app.models.knowledge import BotReplyLog
 from app.models.lead import Lead
 from app.models.message import Message
 from app.models.project import Project
 from app.models.setting import ErrorLog
+from app.services import bot_limits
 from app.services.alerts import record_send_failure
 from app.services.bot.citations import cite, strip_citations
-from app.services.bot.engine import BotReply, answer
+from app.services.bot.engine import BotReply, answer, is_greeting
 from app.services.bot.ig_buttons import chips_for
 from app.services.bot.misses import new_miss
+from app.services.bot.turns import Turn
+from app.services.bot.wording import asked_about, asks_nothing
 from app.services.flow.engine import is_within_24h_window
 from app.services.meta.client import MetaAPIError, send_dm
+from app.services.photo_limits import bot_ask
 
 BOT_PAUSE_MS = 24 * 60 * 60 * 1000
 HISTORY_MESSAGES = 10
+TURN = "_bot_turn"  # only on the object of the job that answers, never saved
 
 
 async def _history(db: AsyncSession, project: Project, lead: Lead) -> list[dict[str, str]]:
@@ -64,15 +70,39 @@ async def deliver_bot_message(
     text: str,
     now_ms: int,
     sources: list[dict[str, Any]] | None = None,
+    *,
+    limited: bool = True,
 ) -> bool:
-    """Send `text` to the lead (Instagram, email, WhatsApp, or the website widget) and log it."""
+    """Send `text` to the lead (Instagram, email, WhatsApp, or the website widget) and log it.
+    `limited=False`: news about their ticket, which the limit on automatic emails never stops."""
+    turn: Turn | None = getattr(lead, TURN, None)
+    if turn is not None and lead.channel != "web":  # on the website it is saved, or it isn't
+        await turn.sending()
+    sent = await _deliver(db, project, lead, text, now_ms, sources, limited=limited)
+    if turn is not None:
+        await (turn.finish() if sent else turn.not_sent())
+    return sent
+
+
+async def _deliver(
+    db: AsyncSession,
+    project: Project,
+    lead: Lead,
+    text: str,
+    now_ms: int,
+    sources: list[dict[str, Any]] | None,
+    *,
+    limited: bool,
+) -> bool:
     mid: str | None = None
     if lead.channel != "web":
         text = strip_citations(text)  # numbered sources only show in the website chat
     if lead.channel == "instagram":
         if not project.ig_token or not project.ig_user_id:
             return False
-        if not await acquire_dm_rate_slot(project.id, get_settings().HOURLY_DM_LIMIT):
+        if not await acquire_dm_rate_slot(
+            project.id, bot_limits.limit(project, "instagram_hour")
+        ):
             return False
         try:
             mid = await send_dm(
@@ -99,6 +129,9 @@ async def deliver_bot_message(
         from app.services.email_channel import MailboxError
         from app.services.email_inbox import email_text, send_email_reply
 
+        if limited and not await bot_limits.take_email(project, lead.email or lead.subscriber_id):
+            await bot_limits.reached(db, project, lead, now_ms)
+            return False
         try:
             mid = await send_email_reply(
                 db, project, lead, email_text(text, sources), automated=True
@@ -108,6 +141,9 @@ async def deliver_bot_message(
     elif lead.channel == "whatsapp":
         from app.services import whatsapp as wa
 
+        if limited and wa.paused(project):
+            return False  # "Pause automatic replies"
+        text = wa.shortened(text)
         try:
             mid = await wa.send_text(db, project, lead, text, now_ms)
         except wa.WhatsAppError as exc:
@@ -179,11 +215,97 @@ async def person_owes_reply(db: AsyncSession, project: Project, lead: Lead) -> N
     await publish_inbox_event(project.id, lead.subscriber_id, "lead.updated", {"needs_human": True})
 
 
-async def run_bot(db: AsyncSession, project: Project, lead: Lead, text: str, now_ms: int) -> None:
+def _handled_key(project_id: int, mid: str) -> str:
+    return f"instaflow:{project_id}:handled:{mid}"
+
+
+async def handled(project_id: int, mid: str) -> None:
+    """Everything that had to happen with this message has happened."""
+    await get_redis().set(_handled_key(project_id, mid), "1", ex=2 * 86_400)
+
+
+async def flag_if_unanswered(db: AsyncSession, project: Project, mid: str) -> None:
+    """A message arrived again. Saved the first time, but was it answered too? The server may
+    have stopped in between: then a person has to, as nothing else would ever look at it."""
+    message = await db.scalar(
+        select(Message).where(Message.project_id == project.id, Message.mid == mid)
+    )
+    if (
+        message is None
+        or message.role != "lead"
+        or message.created_at_ms < time.time() * 1000 - BOT_PAUSE_MS
+        or await get_redis().exists(_handled_key(project.id, mid))
+    ):
+        return
+    chat = (Message.project_id == project.id, Message.subscriber_id == message.subscriber_id)
+    answered = await db.scalar(
+        select(Message.id).where(*chat, Message.id > message.id, Message.role != "lead").limit(1)
+    )
+    lead = await db.scalar(
+        select(Lead).where(
+            Lead.project_id == project.id, Lead.subscriber_id == message.subscriber_id
+        )
+    )
+    if answered is None and lead is not None and lead.status != "blocked":
+        await person_owes_reply(db, project, lead)
+
+
+async def _still_ours(db: AsyncSession, project: Project, lead: Lead) -> bool:
+    """Finding the answer takes seconds. A teammate who replied, paused or blocked the chat
+    meanwhile has the last word."""
+    try:
+        await db.refresh(lead)
+    except InvalidRequestError:
+        return False  # the chat was deleted
+    if lead.status == "paused":
+        await person_owes_reply(db, project, lead)
+    return lead.status == "active" and not lead.bot_paused_at
+
+
+async def _answer_each(
+    db: AsyncSession,
+    project: Project,
+    questions: list[str],
+    signed_in: bool,
+    together: BotReply | None,
+) -> tuple[BotReply | None, list[str]]:
+    """Several questions sent together: the saved answer of each one, and the ones without any.
+    `together`: the saved answer that fits all of them read as one, which may be just one of them."""
+    found: list[BotReply] = []
+    open_: list[str] = []
+    for question in questions:
+        said = [{"role": "lead", "text": question}]
+        reply = await answer(db, project, said, question, signed_in=signed_in, use_ai=False)
+        if reply is not None and reply.kind == "answer":
+            if all(reply.text != f.text for f in found):
+                found.append(reply)
+        elif reply is not None and reply.kind == "handoff" and not asks_nothing(question):
+            # "in the Surat shop" or "where is it?" only says more about the question beside it.
+            if together is None or ("?" in question and asked_about(question)):
+                open_.append(question)
+    if together is not None and all(together.text != f.text for f in found):
+        found.append(together)
+    if not found:
+        return None, open_
+    first = found[0]
+    used = [m for f in found for m in f.used]
+    text = "\n\n".join(f.text for f in found)
+    return BotReply("answer", text, first.score, first.source, first.matches, used), open_
+
+
+async def run_bot(
+    db: AsyncSession,
+    project: Project,
+    lead: Lead,
+    text: str,
+    now_ms: int,
+    questions: list[str] | None = None,
+) -> None:
     """Answer an inbound message that no keyword flow handled.
 
     `project.ai_chatbot` only decides whether AI helps: what the Knowledge holds is always
     answered. A chat is silenced in the Inbox.
+    `questions`: messages sent right after each other, answered together. `text` is all of them.
     """
     # Checked here too: someone may pause the bot while the question is on its way.
     if lead.status != "active":
@@ -191,12 +313,15 @@ async def run_bot(db: AsyncSession, project: Project, lead: Lead, text: str, now
             await person_owes_reply(db, project, lead)
         return
     from app.services.bot.ticket_flow import ticket_request, ticket_status_reply
-    from app.services.bot.ticket_words import only_asks_for_ticket
+    from app.services.bot.ticket_words import asks_for_ticket, only_asks_for_ticket
 
     # A human replied recently: stay out of their conversation for 24h. Except for a plain
     # "raise a ticket": the teammate may be gone by now, and the form needs nobody.
     if lead.bot_paused_at and lead.channel == "web" and only_asks_for_ticket(text):
-        await ticket_request(db, project, lead, text, now_ms)
+        if await bot_limits.take(project, lead, midway=True):
+            await ticket_request(db, project, lead, text, now_ms)
+        else:
+            await person_owes_reply(db, project, lead)
         return
     if lead.bot_paused_at:
         if now_ms - lead.bot_paused_at < BOT_PAUSE_MS:
@@ -224,17 +349,34 @@ async def run_bot(db: AsyncSession, project: Project, lead: Lead, text: str, now
             await person_owes_reply(db, project, lead)
             return
 
+    # Someone who asks for a ticket gets it a while longer.
+    wants_ticket = lead.channel in ("web", "instagram") and asks_for_ticket(text)
+    if not await bot_limits.take(project, lead, midway=wants_ticket):
+        await bot_limits.reached(db, project, lead, now_ms)
+        return
     if await ticket_request(db, project, lead, text, now_ms):
         return
     # "Where is my ticket?" / "TKT-10042": answered from the database, instantly.
     status_text = await ticket_status_reply(db, project, lead, text, now_ms)
     if status_text:
-        await deliver_bot_message(db, project, lead, status_text, now_ms)
+        if not await deliver_bot_message(db, project, lead, status_text, now_ms):
+            await person_owes_reply(db, project, lead)
         return
 
     # Only a website visitor the site vouched for (verified) gets signed-in-only articles.
     verified = lead.channel == "web" and bool(lead.identity_verified)
+    parts = [q for q in questions or [] if not is_greeting(q)]
+    if len(questions or []) > 1 and parts:
+        text = "\n".join(parts)  # "Hi" before the question only makes it harder to find
     reply = await answer(db, project, await _history(db, project, lead), text, signed_in=verified)
+    unanswered: list[str] = []
+    no_answer = reply is None or reply.kind == "handoff"
+    if len(parts) > 1 and (no_answer or (reply and reply.source == "qa")):
+        together = None if no_answer else reply
+        each, unanswered = await _answer_each(db, project, parts, verified, together)
+        reply = each or reply
+    if not await _still_ours(db, project, lead):
+        return
     if reply is None:
         if not text.strip():
             return
@@ -259,6 +401,7 @@ async def run_bot(db: AsyncSession, project: Project, lead: Lead, text: str, now
             db, project, lead, now_ms, already_handed_off
         )
         if handoff_text:
+            buttons = [*await bot_ask(project, lead, text), *buttons]
             await deliver_bot_message(db, project, lead, handoff_text, now_ms, sources=buttons)
         # The website chat may now offer to send the reply by email too.
         await publish_inbox_event(
@@ -268,4 +411,11 @@ async def run_bot(db: AsyncSession, project: Project, lead: Lead, text: str, now
     reply_text, sources = await cite(db, reply)
     if reply.kind == "answer" and lead.channel in ("web", "instagram"):
         sources = [*sources, {"type": "actions", "kind": "solved"}]  # "Did this solve it?"
-    await deliver_bot_message(db, project, lead, reply_text, now_ms, sources=sources)
+    sources = [*await bot_ask(project, lead, text), *sources]
+    if not await deliver_bot_message(db, project, lead, reply_text, now_ms, sources=sources):
+        await person_owes_reply(db, project, lead)  # it didn't go out: they still wait
+    if unanswered and reply.kind == "answer":
+        for question in unanswered:
+            db.add(await new_miss(db, project.id, question, 0.0, lead.channel, now_ms))
+        await db.commit()
+        await person_owes_reply(db, project, lead)

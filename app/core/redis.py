@@ -117,18 +117,23 @@ async def acquire_dm_rate_slot(project_id: int, hourly_limit: int = 250) -> bool
     member = f"{now_ms}:{uuid.uuid4().hex[:8]}"
     key = _rate_limit_key(project_id)
 
+    # Counted first and checked after, so sends at the same moment can't go over it.
     async with r.pipeline(transaction=True) as pipe:
         pipe.zremrangebyscore(key, 0, window_start_ms)
+        pipe.zadd(key, {member: now_ms})
         pipe.zcard(key)
+        pipe.expire(key, 3700)
         results = await pipe.execute()
 
-    current_count = int(results[1])
-    if current_count >= hourly_limit:
+    if int(results[2]) > hourly_limit:
+        await r.zrem(key, member)
         return False
-
-    await r.zadd(key, {member: now_ms})
-    await r.expire(key, 3700)
     return True
+
+
+async def dms_this_hour(project_id: int) -> int:
+    since = int((time.time() - 3600) * 1000)
+    return int(await get_redis().zcount(_rate_limit_key(project_id), since, "+inf"))
 
 
 async def set_meta_hold(token: str, seconds: int) -> None:

@@ -208,6 +208,8 @@ class WidgetVisitor:
     email: str | None = None
     verified: bool = False
     profile_pic_url: str | None = None
+    # The same in every chat this person starts, so limits count people, not chats.
+    person: str | None = None
 
 
 def create_widget_token(visitor: WidgetVisitor) -> str:
@@ -221,6 +223,8 @@ def create_widget_token(visitor: WidgetVisitor) -> str:
         data["v"] = 1
     if visitor.profile_pic_url:
         data["p"] = visitor.profile_pic_url
+    if visitor.person and visitor.person != visitor.visitor_id:
+        data["w"] = visitor.person
     return _widget_serializer().dumps(data)
 
 
@@ -236,7 +240,7 @@ def verify_widget_token(token: str) -> WidgetVisitor | None:
     if not isinstance(pid, int) or not isinstance(vid, str) or not vid:
         return None
     name, email = data.get("n"), data.get("e")
-    pic = data.get("p")
+    pic, person = data.get("p"), data.get("w")
     return WidgetVisitor(
         project_id=pid,
         visitor_id=vid,
@@ -244,7 +248,28 @@ def verify_widget_token(token: str) -> WidgetVisitor | None:
         email=email if isinstance(email, str) else None,
         verified=data.get("v") == 1,
         profile_pic_url=pic if isinstance(pic, str) else None,
+        person=person if isinstance(person, str) and person else vid,
     )
+
+
+def _person_serializer() -> URLSafeSerializer:
+    return URLSafeSerializer(get_settings().SESSION_SECRET, salt="instaflow-widget-person")
+
+
+def create_person_mark(project_id: int, person: str) -> str:
+    """Kept by the browser so deleting every chat doesn't make someone new. It only says "the same
+    person": no name, no email, and it opens no chat."""
+    return _person_serializer().dumps([project_id, person])
+
+
+def verify_person_mark(mark: str, project_id: int) -> str | None:
+    try:
+        data = _person_serializer().loads(mark)
+    except BadSignature:
+        return None
+    if isinstance(data, list) and len(data) == 2 and data[0] == project_id:
+        return data[1] if isinstance(data[1], str) and data[1] else None
+    return None
 
 
 def _optout_serializer() -> URLSafeSerializer:

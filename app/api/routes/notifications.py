@@ -50,7 +50,10 @@ async def _still_theirs(db: AsyncSession, user: dict[str, Any]) -> list[ColumnEl
 
 
 def _only(project_id: int | None) -> list[ColumnElement[bool]]:
-    return [] if project_id is None else [Notification.project_id == project_id]
+    """One project's entries, and what is about all of them (the file storage)."""
+    if project_id is None:
+        return []
+    return [or_(Notification.project_id == project_id, Notification.kind == "storage")]
 
 
 def _until(until: int | None) -> list[ColumnElement[bool]]:

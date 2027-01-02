@@ -3,7 +3,7 @@
 Every upload is its own Cloudinary file, so a file normally belongs to one chat. Some files
 are shared on purpose (an automation's image sent to many chats, the chatbot's logo). So a
 file is deleted only when nothing in the database still uses it: no message, automation,
-chatbot setting or saved Instagram copy. It's reference counting, like Intercom.
+help article, update, banner, setting or saved Instagram copy. It's reference counting, like Intercom.
 
 Only files InstaFlow uploaded itself are touched: our cloud name, under "instaflow/".
 """
@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import re
+from datetime import timedelta
 from typing import Any
 from urllib.parse import unquote
 
@@ -19,12 +20,19 @@ from sqlalchemy import String, cast, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.models.banner import WebsiteBanner
 from app.models.flow import Flow
 from app.models.help import HelpArticle, HelpArticleVersion
+from app.models.knowledge import KnowledgeItem
 from app.models.lead import Lead
 from app.models.message import MediaCache, Message
 from app.models.project import Project
+from app.models.saved_reply import SavedReply
+from app.models.scheduled_reply import ScheduledReply
+from app.models.setting import AppSetting
+from app.models.team import TeamUser
 from app.models.ticket import Ticket
+from app.models.update import ProjectUpdate
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +59,25 @@ def asset_of(url: str) -> tuple[str, str] | None:
     return resource_type, path
 
 
+def files_in(*parts: Any) -> list[str]:
+    """Every Cloudinary link in these texts or pieces of JSON."""
+    found: list[str] = []
+    for part in parts:
+        if part:
+            found += _URL_IN_TEXT.findall(part if isinstance(part, str) else json.dumps(part))
+    return list(dict.fromkeys(found))
+
+
+async def article_files(db: AsyncSession, articles: list[HelpArticle]) -> list[str]:
+    """The files of help articles about to be deleted, with those of their older versions."""
+    old = await db.scalars(
+        select(HelpArticleVersion.body_html).where(
+            HelpArticleVersion.article_id.in_([a.id for a in articles])
+        )
+    )
+    return files_in(*(t for a in articles for t in (a.body_html, a.published_body_html)), *old)
+
+
 def attachment_urls(attachments: list[Any] | None) -> list[str]:
     urls: list[str] = []
     for item in attachments or []:
@@ -74,6 +101,10 @@ async def conversation_media(
         )
     ).all()
     return await _with_cached(db, rows)
+
+
+async def files_of_message(db: AsyncSession, message: Message) -> list[str]:
+    return (await _with_cached(db, [(message.attachments, message.mid)]))[0]
 
 
 async def project_media(db: AsyncSession, project: Project) -> list[str]:
@@ -138,6 +169,14 @@ async def project_media(db: AsyncSession, project: Project) -> list[str]:
         )
     ).all():
         urls += _URL_IN_TEXT.findall(pic_url or "")
+    for text, cover in (
+        await db.execute(
+            select(ProjectUpdate.body_html, ProjectUpdate.image_url).where(
+                ProjectUpdate.project_id == project.id
+            )
+        )
+    ).all():
+        urls += files_in(text, cover)
     for settings_blob in (project.widget_settings, project.help_settings):
         if settings_blob:
             urls += _URL_IN_TEXT.findall(json.dumps(settings_blob))
@@ -164,7 +203,8 @@ async def forget_cached(db: AsyncSession, mids: list[str]) -> None:
 
 
 async def still_used(db: AsyncSession, url: str) -> bool:
-    """True if any message, automation, help article, ticket, setting or saved copy still uses the file."""
+    """True if anything in the database still uses the file. A new place that can hold a picture
+    must be added here, or its pictures can be deleted while people look at them."""
     checks = [
         select(Message.id).where(cast(Message.attachments, String).contains(url)).limit(1),
         select(MediaCache.mid).where(MediaCache.cloudinary_url == url).limit(1),
@@ -183,6 +223,18 @@ async def still_used(db: AsyncSession, url: str) -> bool:
         select(HelpArticleVersion.id)
         .where(HelpArticleVersion.body_html.contains(url))
         .limit(1),
+        select(ProjectUpdate.id)
+        .where(ProjectUpdate.body_html.contains(url) | ProjectUpdate.image_url.contains(url))
+        .limit(1),
+        select(WebsiteBanner.id).where(cast(WebsiteBanner.design, String).contains(url)).limit(1),
+        select(SavedReply.id).where(SavedReply.text.contains(url)).limit(1),
+        select(ScheduledReply.id).where(ScheduledReply.text.contains(url)).limit(1),
+        select(KnowledgeItem.id)
+        .where(KnowledgeItem.answer.contains(url) | KnowledgeItem.text.contains(url))
+        .limit(1),
+        select(TeamUser.id).where(TeamUser.avatar_url.contains(url)).limit(1),
+        select(AppSetting.key).where(AppSetting.value.contains(url)).limit(1),
+        select(Message.id).where(Message.text.contains(url)).limit(1),
         select(Ticket.id).where(Ticket.video_url.contains(url)).limit(1),
         select(Lead.subscriber_id).where(Lead.profile_pic_url.contains(url)).limit(1),
         select(Project.id)
@@ -198,8 +250,21 @@ async def still_used(db: AsyncSession, url: str) -> bool:
     return False
 
 
-async def delete_unused_media(db: AsyncSession, urls: list[str]) -> int:
-    """Delete from Cloudinary the files no longer used anywhere. Returns how many."""
+async def schedule_media_cleanup(pool: Any, urls: list[str], *, later: bool = False) -> None:
+    """Delete unused files from Cloudinary in the background (the worker re-checks usage).
+
+    `later`: a picture taken out of something that stays. Undo, or a teammate who still has the
+    old version open, can bring it back, so it goes a day later if nothing uses it by then."""
+    if pool is not None and urls:
+        wait = {"_defer_by": timedelta(days=1)} if later else {}
+        await pool.enqueue_job("delete_media_job", urls, **wait)
+
+
+async def delete_unused_media(
+    db: AsyncSession, urls: list[str], *, failed: list[str] | None = None
+) -> int:
+    """Delete from Cloudinary the files no longer used anywhere. Returns how many. `failed` gets
+    those Cloudinary couldn't delete now."""
     by_type: dict[str, list[str]] = {}
     for url in dict.fromkeys(urls):
         asset = asset_of(url)
@@ -230,7 +295,9 @@ async def delete_unused_media(db: AsyncSession, urls: list[str]) -> int:
                     invalidate=True,  # old links stop working too, not just new ones
                 )
                 deleted += len(batch)
-            except Exception:  # keep going; a failed batch just stays in Cloudinary
+            except Exception:  # keep going with the other batches
+                if failed is not None:
+                    failed += batch
                 logger.exception(
                     "Couldn't delete %d %s files from Cloudinary", len(batch), resource_type
                 )

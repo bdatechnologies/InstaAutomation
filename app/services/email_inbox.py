@@ -10,7 +10,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.redis import get_redis, publish_inbox_event
+from app.core.redis import publish_inbox_event
 from app.models.lead import Lead
 from app.models.message import Message
 from app.models.project import Project
@@ -31,32 +31,13 @@ from app.services.project_lock import lock_project
 logger = logging.getLogger(__name__)
 
 SUBSCRIBER_PREFIX = "email:"
+FORM_PREFIX = "email:form:"
 # On a website chat: the ids of the missed-message emails we sent about it.
 SENT_IDS_KEY = "email_sent_ids"
-# The bot answers at most this many emails, so a flood (or fake senders) can't make it
-# spam people from the brand's mailbox or use up its daily sending limit.
-BOT_REPLIES_PER_SENDER_PER_HOUR = 5
-BOT_REPLIES_PER_MAILBOX_PER_DAY = 200
 UNVERIFIED_NOTE = (
     "⚠ Unverified sender: this email failed the mailbox's sender checks and may not really "
     "be from this address. The bot did not reply."
 )
-
-
-async def bot_reply_allowed(project_id: int, sender: str) -> bool:
-    """Count one bot email reply; False once the hourly or daily cap is reached."""
-    redis = get_redis()
-    keys = (
-        (f"instaflow:email:bot:{project_id}:{sender}", 3600, BOT_REPLIES_PER_SENDER_PER_HOUR),
-        (f"instaflow:email:bot:{project_id}", 86400, BOT_REPLIES_PER_MAILBOX_PER_DAY),
-    )
-    for key, ttl, limit in keys:
-        count = int(await redis.incr(key))
-        if count == 1:
-            await redis.expire(key, ttl)
-        if count > limit:
-            return False
-    return True
 
 
 # A mailbox that worked this recently is fine: a dropped connection isn't shown as a problem.
@@ -179,6 +160,8 @@ def _just_worked(es: dict[str, Any]) -> bool:
 async def _import_raw(db: AsyncSession, project: Project, raw: bytes, bot_on: bool) -> bool:
     """One email from the mailbox. True if it became a message. One that fails is tried once
     more, then named in the error list, so a bad email never costs the others."""
+    from app.services.bot.respond import handled
+
     pid = project.id
     try:
         bounce, parsed = mail.parse_bounce(raw), mail.parse_email(raw)
@@ -194,11 +177,20 @@ async def _import_raw(db: AsyncSession, project: Project, raw: bytes, bot_on: bo
             logger.exception("Reading a bounce failed (project %s)", pid)
             await db.rollback()
             await db.refresh(project)  # a rollback forgets what was loaded
-    if parsed is None or parsed.from_email == str(project.email_address).lower():
-        return False  # our own sent replies, or an unreadable email
+    if parsed is None:
+        return False
+    if parsed.from_email == str(project.email_address).lower() and not (
+        parsed.to_itself and parsed.form_reply_to
+    ):
+        return False  # our own sent replies (but a website form may send from this address)
+    if parsed.form_reply_to == str(project.email_address).lower():
+        parsed.form_reply_to = ""
     for last_try in (False, True):
         try:
-            return await import_email(db, project, parsed, bot_on=bot_on)
+            imported = await import_email(db, project, parsed, bot_on=bot_on)
+            if parsed.message_id:
+                await handled(pid, parsed.message_id[:256])
+            return imported
         except Exception as exc:  # noqa: BLE001 - one bad email must not block the rest
             logger.exception("Importing an email failed (project %s)", pid)
             await db.rollback()
@@ -224,10 +216,11 @@ async def _record_lost(db: AsyncSession, project: Project, sender: str, exc: Exc
 
 
 async def _store_attachments(
-    project: Project, files: list[tuple[str, str, bytes]]
+    project: Project, mail_in: mail.InboundEmail
 ) -> list[dict[str, Any]]:
+    """Upload the files. One that can't be saved is named with the others left out."""
     out: list[dict[str, Any]] = []
-    for name, ctype, data in files:
+    for name, ctype, data in mail_in.attachments:
         kind = "file"
         if ctype.startswith(("image/", "video/")):
             kind = ctype.split("/", 1)[0]
@@ -240,6 +233,7 @@ async def _store_attachments(
             )
         except Exception:  # noqa: BLE001 - keep the email even if a file can't be saved
             logger.warning("Email attachment upload failed (project %s)", project.id)
+            mail_in.left_out.append(name)
             continue
         out.append({"type": kind, "url": url, "name": name[:200], "size": len(data)})
     return out
@@ -247,13 +241,16 @@ async def _store_attachments(
 
 def _with_notes(text: str, mail_in: mail.InboundEmail) -> str:
     """What the team should know about parts of the email that weren't imported."""
-    if mail_in.blocked_files:
-        text = (
-            text
-            + "\n\n(Not imported for safety, open it in the mailbox: "
-            + ", ".join(mail_in.blocked_files)
-            + ")"
-        ).strip()
+    if mail_in.cut:
+        text += "…\n\n(This email is longer. Read the rest in the mailbox.)"
+    for why, files in (
+        ("Not imported for safety", mail_in.blocked_files),
+        ("Not imported", mail_in.left_out),
+    ):
+        if files:
+            more = f" and {len(files) - 10} more" if len(files) > 10 else ""
+            names = ", ".join(files[:10]) + more
+            text = f"{text}\n\n({why}, open it in the mailbox: {names})".strip()
     if mail_in.too_large:
         text = (text + "\n\n(This email was too large to import. Open it in the mailbox.)").strip()
     return text
@@ -292,7 +289,7 @@ async def _import_website_reply(
     What the bot or an automation answers goes back by email, as they aren't on the website."""
     from app.services.reply_email import SENT_UPTO_KEY, email_missed_replies
 
-    attachments = await _store_attachments(project, mail_in.attachments)
+    attachments = await _store_attachments(project, mail_in)
     # They answered it, so they read it.
     read_upto = int((lead.metadata_json or {}).get(SENT_UPTO_KEY) or 0)
     await mark_receipt(db, project.id, lead, read_upto, seen=True)
@@ -354,6 +351,8 @@ async def import_email(
     db: AsyncSession, project: Project, mail_in: mail.InboundEmail, bot_on: bool
 ) -> bool:
     """Save one email as a customer message (and let the bot answer). False if skipped."""
+    from app.services.bot.respond import flag_if_unanswered
+
     if mail_in.message_id:
         dup = await db.scalar(
             select(Message.id).where(
@@ -361,6 +360,7 @@ async def import_email(
             )
         )
         if dup is not None:
+            await flag_if_unanswered(db, project, mail_in.message_id[:256])
             return False
     now_ms = int(time.time() * 1000)
     mailbox = str(project.email_address or "").lower()
@@ -368,10 +368,29 @@ async def import_email(
     if website_chat is not None:
         return await _import_website_reply(db, project, website_chat, mail_in, now_ms, bot_on)
     # Someone copied on a conversation answered: keep it in that conversation.
-    participant_of = await _conversation_replied_to(db, project, mail_in)
-    if participant_of is not None:
-        return await _import_participant_reply(db, project, participant_of, mail_in, now_ms)
-    subscriber_id = subscriber_id_for(mail_in.from_email)
+    replied_to = await _conversation_replied_to(db, project, mail_in)
+    # They answer our reply to a website form with their address: now we know it is theirs.
+    from_form = (
+        replied_to is not None
+        and replied_to.subscriber_id.startswith(FORM_PREFIX)
+        and (replied_to.email or "").lower() == mail_in.from_email
+        and not mail_in.unverified
+    )
+    if replied_to is not None and not from_form:
+        return await _import_participant_reply(db, project, replied_to, mail_in, now_ms)
+    site = mail_in.from_email
+    is_form = bool(mail_in.form_reply_to)
+    if is_form:
+        # The answer goes to the visitor, not to the website. Anyone can type any address into a
+        # form, so it never joins the chat of the person who really has that address.
+        mail_in.from_email = mail_in.form_reply_to
+        mail_in.from_name = mail_in.form_name
+        mail_in.others = []
+        subscriber_id = f"{FORM_PREFIX}{mail_in.from_email}"[:128]
+    elif replied_to is not None:
+        subscriber_id = replied_to.subscriber_id
+    else:
+        subscriber_id = subscriber_id_for(mail_in.from_email)
     lead = await db.scalar(
         select(Lead).where(Lead.project_id == project.id, Lead.subscriber_id == subscriber_id)
     )
@@ -388,7 +407,7 @@ async def import_email(
         lead.first_name = mail_in.from_name
 
     # Upload attachments first: the contact stays locked from here until the commit.
-    attachments = await _store_attachments(project, mail_in.attachments)
+    attachments = await _store_attachments(project, mail_in)
     await lock_lead(db, lead)
     meta = dict(lead.metadata_json or {})
     thread = dict(meta.get("email_thread") or {})
@@ -440,6 +459,12 @@ async def import_email(
         text = f"Subject: {mail_in.subject}\n\n{text}".strip()
     if mail_in.unverified:
         text = f"{UNVERIFIED_NOTE}\n\n{text}".strip()
+    if is_form:
+        text = (
+            f"This looks like a website form. {site} sent it and asks to answer "
+            f"{mail_in.from_email}. Nobody checked that address. The bot did not reply."
+            f"\n\n{text}"
+        ).strip()
     text = _with_notes(text, mail_in)
 
     lead.last_inbound_at = now_ms
@@ -466,7 +491,8 @@ async def import_email(
     if (
         mail_in.automated
         or mail_in.unverified
-        or (attachments and not mail_in.text)
+        or is_form
+        or not mail_in.text  # only a photo, or nothing that could be read
         or lead.status == "paused"
     ):
         lead.needs_human = True  # an auto-reply, only a photo, or the bot is paused here
@@ -482,7 +508,7 @@ async def import_email(
     if ticket_changed is not None:
         await ticket_svc.publish(ticket_changed)
 
-    if mail_in.automated or mail_in.unverified:
+    if mail_in.automated or mail_in.unverified or is_form:
         return True  # never answer auto-replies, newsletters or possibly fake senders
     from app.services.chatbot_rules import apply_chatbot_rules
 
@@ -501,9 +527,9 @@ async def import_email(
     if lead.status == "active" and mail_in.text and not skip_ai:
         from app.services.bot.respond import person_owes_reply, run_bot
 
-        if bot_on and await bot_reply_allowed(project.id, mail_in.from_email):
+        if bot_on:
             await run_bot(db, project, lead, mail_in.text, now_ms)
-        else:  # the mailbox's bot is off, or it wrote to them enough for now
+        else:
             await person_owes_reply(db, project, lead)
     return True
 
@@ -674,13 +700,14 @@ async def _import_participant_reply(
     text = f"From {who} (copied on this email):\n\n{mail_in.text}".strip()
     if mail_in.unverified:
         text = f"{UNVERIFIED_NOTE}\n\n{text}"
-    attachments = await _store_attachments(project, mail_in.attachments)
+    attachments = await _store_attachments(project, mail_in)
+    text = _with_notes(text[: mail.MAX_TEXT + 300], mail_in)
     db.add(
         Message(
             project_id=project.id,
             subscriber_id=lead.subscriber_id,
             role="lead",
-            text=text[: mail.MAX_TEXT + 300],
+            text=text,
             mid=mail_in.message_id[:256] or None,
             attachments=attachments,
             created_at_ms=now_ms,

@@ -51,11 +51,14 @@ const primaryBtn =
 export function EmailSettingsCard({
   projectId,
   activity,
+  limits,
   onConnectedChange,
 }: {
   projectId: number;
   /** The live graph shown while a mailbox is connected. */
   activity?: ReactNode;
+  /** How many emails the bot sends, shown while a mailbox is connected. */
+  limits?: (gmail: boolean) => ReactNode;
   onConnectedChange?: (connected: boolean) => void;
 }) {
   const [s, setS] = useState<EmailSettings | null>(null);
@@ -432,6 +435,7 @@ export function EmailSettingsCard({
               label="Bot replies to emails"
             />
           </div>
+          {limits?.(s?.provider === 'gmail')}
           {trackingRow}
           <div>
             <div className="flex items-center gap-1.5 mb-1">

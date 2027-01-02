@@ -1,17 +1,24 @@
 """Cloudinary Free Tier media upload and Instagram CDN caching service."""
 
 import asyncio
+import json
+import logging
+import time
 from datetime import UTC, datetime
 from typing import Any
 
 import cloudinary
+import cloudinary.api
 import cloudinary.uploader
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.redis import get_redis
 from app.models.message import MediaCache
+
+logger = logging.getLogger(__name__)
 
 
 def configure_cloudinary() -> bool:
@@ -90,3 +97,33 @@ async def cache_instagram_media(
     )
     await db.commit()
     return secure_url
+
+
+USAGE_SECONDS = 600
+
+
+async def storage_usage() -> dict[str, Any] | None:
+    """How full the file storage is, for every project together. Asked at most every 10 minutes
+    (a failure: every minute), because Cloudinary only updates it now and then anyway."""
+    redis = get_redis()
+    key = "instaflow:cloudinary:usage"
+    if kept := await redis.get(key):
+        return dict(json.loads(kept)) or None
+    out: dict[str, Any] = {}
+    if configure_cloudinary():
+        try:
+            raw = await asyncio.to_thread(cloudinary.api.usage, timeout=8)
+            credit = raw.get("credits") or {}
+            limit = credit.get("limit")
+            out = {
+                "bytes": int((raw.get("storage") or {}).get("usage") or 0),
+                "viewed_bytes": int((raw.get("bandwidth") or {}).get("usage") or 0),
+                # One credit is 1 GB kept, 1 GB looked at in the last 30 days, or 1,000 resizes.
+                "used": round(float(credit.get("usage") or 0), 2),
+                "limit": float(limit) if limit else None,
+                "at_ms": int(time.time() * 1000),
+            }
+        except Exception as exc:  # noqa: BLE001 - only a number on a page
+            logger.warning("Couldn't read the Cloudinary usage: %s", type(exc).__name__)
+    await redis.set(key, json.dumps(out), ex=USAGE_SECONDS if out else 60)
+    return out or None

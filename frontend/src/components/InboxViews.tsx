@@ -278,7 +278,7 @@ export function ViewEditor({
               <button type="button" onClick={() => set({ channels: [] })} className={chip(d.filters.channels.length === 0)}>
                 All
               </button>
-              {(['web', 'instagram', 'email'] as const).map((c) => (
+              {(['web', 'instagram', 'email', 'whatsapp'] as const).map((c) => (
                 <button key={c} type="button" onClick={() => toggleIn('channels', c)} className={chip(d.filters.channels.includes(c))}>
                   {CHANNEL_LABEL[c]}
                 </button>
@@ -420,8 +420,14 @@ export function ViewEditor({
             </span>
           </label>
 
-          {error && <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 p-2.5 rounded-lg">{error}</div>}
         </div>
+
+        {/* Outside the scrolling part: below it, a save that failed looked like nothing happened. */}
+        {error && (
+          <div role="alert" className="mx-5 mt-2 mb-3 text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 p-2.5 rounded-lg">
+            {error}
+          </div>
+        )}
 
         <div className="flex items-center justify-between gap-2 px-5 py-4 border-t border-white/[0.06]">
           <div className="text-xs text-zinc-500">

@@ -14,6 +14,7 @@ import { WhatsAppWebCard } from './WhatsAppWebCard';
 // Telegram switched off for now: import { TelegramCard } from './TelegramCard';
 import { EmailSettingsCard } from './EmailSettingsCard';
 import { CHANNEL_COLORS } from './ChannelDot';
+import { ChannelLimits, useLimits } from './ChannelLimits';
 import { ChannelLines } from './ChannelLines';
 import { api, jsonBody, type ProjectDetail } from '../api';
 import { InfoTip } from './SettingsUi';
@@ -121,6 +122,7 @@ export function ChannelsPage({
   const [waLinked, setWaLinked] = useState(false);
   const [range, setRange] = useState<StatRange>('24h');
   const [focus, setFocus] = useState<ChannelKey | 'all'>('all');
+  const limits = useLimits(projectId);
   const { stats: allStats, pulse } = useChannelStats(projectId, range);
   // Telegram switched off for now: leave its numbers out of the graph and legend.
   const stats = useMemo(() => {
@@ -367,6 +369,7 @@ export function ChannelsPage({
             {project?.ig_connected ? (
               <>
                 <ChannelActivity channel="instagram" stats={stats} pulse={pulse} />
+                <ChannelLimits channel="instagram" limits={limits} className="pt-4 border-t border-white/[0.06]" />
                 <div className={`${tileRow} pt-4 border-t border-white/[0.06]`}>
                   <p className="text-[12px] text-zinc-500 min-w-0">
                     New chats answered by <span className="text-zinc-200 font-medium">{project.name}</span>.{' '}
@@ -447,6 +450,7 @@ export function ChannelsPage({
           <WhatsAppWebCard
             onLinkedChange={setWaLinked}
             activity={<ChannelActivity channel="whatsapp" stats={stats} pulse={pulse} />}
+            limits={<ChannelLimits channel="whatsapp" limits={limits} />}
           />
 
           {/* Telegram switched off for now.
@@ -486,6 +490,7 @@ export function ChannelsPage({
             projectId={projectId}
             onConnectedChange={setEmailConnected}
             activity={<ChannelActivity channel="email" stats={stats} pulse={pulse} />}
+            limits={(gmail) => <ChannelLimits channel="email" limits={limits} gmail={gmail} />}
           />
         </div>
       </section>

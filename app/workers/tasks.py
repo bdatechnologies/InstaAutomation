@@ -5,12 +5,12 @@ import logging
 import time
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
 from arq import ArqRedis
-from redis.exceptions import RedisError
+from redis.exceptions import LockError, RedisError
 from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -25,13 +25,14 @@ from app.models.lead import Lead
 from app.models.message import Message
 from app.models.project import Project
 from app.models.setting import ErrorLog
-from app.services import ticket_ai
+from app.services import bot_limits, ticket_ai
 from app.services.alerts import send_alert
 from app.services.audit import prune as prune_audit
 from app.services.bot import guidance, ig_buttons, ticket_flow
 from app.services.bot.citations import strip_citations
 from app.services.bot.crawler import sync_source
 from app.services.bot.engine import answer
+from app.services.bot.health import prune as prune_bot_replies
 from app.services.bot.ingest import (
     NOT_UPDATED,
     embed_pending_items,
@@ -40,7 +41,8 @@ from app.services.bot.ingest import (
     ingest_document,
 )
 from app.services.bot.misses import suggest_answer
-from app.services.bot.respond import run_bot
+from app.services.bot.respond import TURN, flag_if_unanswered, person_owes_reply, run_bot
+from app.services.bot.turns import Turn
 from app.services.comment_sync import sync_missed_comments
 from app.services.comments import handle_comment
 from app.services.conversations import (
@@ -62,14 +64,17 @@ from app.services.flow.engine import (
 )
 from app.services.flow.history import PAUSED, Trail, node_of, prune
 from app.services.flow.matcher import match_dm_flow
+from app.services.flow.steps import teammate_is_chatting
 from app.services.flow.talk import close_questions, find_answer, set_waiting, suggest_text
 from app.services.help_center import articles_to_learn, help_doc_ids, sync_article_to_bot
 from app.services.media import contact_photo
 from app.services.media.cleanup import delete_unused_media
+from app.services.media.storage_watch import watch_storage
 from app.services.meta.client import (
     MetaAPIError,
     fetch_profile,
     refresh_long_lived_token,
+    who_wrote,
 )
 from app.services.meta.parser import (
     ParsedRead,
@@ -78,11 +83,27 @@ from app.services.meta.parser import (
     parse_postbacks,
     parse_reads,
 )
+from app.services.notifications import prune as prune_notifications
 from app.services.reply_email import email_missed_replies
 from app.services.tickets import close_resolved, on_customer_message
 from app.services.tickets import publish as publish_ticket
 
 logger = logging.getLogger(__name__)
+
+# Has the bot answer one message: (project id, contact, text, when).
+AskBotFn = Callable[[int, str, str, int], Awaitable[None]]
+
+
+def _bot_queue(ctx: dict[str, Any]) -> AskBotFn | None:
+    """The bot's own job: what they send meanwhile is answered together with it."""
+    pool: ArqRedis | None = ctx.get("redis")
+    if pool is None:
+        return None
+
+    async def _ask(project_id: int, subscriber_id: str, text: str, now_ms: int) -> None:
+        await pool.enqueue_job("widget_bot_reply", project_id, subscriber_id, text, now_ms)
+
+    return _ask
 
 
 def _scheduler(ctx: dict[str, Any]) -> ScheduleDelayFn:
@@ -134,7 +155,12 @@ async def _continue_from_button(
     target = find_choice_target(flow_obj, node_id, port_id)
     if target is None:
         return False
+    if not await bot_limits.take(project, lead, midway=True):
+        await bot_limits.reached(db, project, lead, int(time.time() * 1000))
+        return True
     (await Trail.open(db, flow_obj, lead)).add(node_of(flow_obj, node_id), "They tapped a button")
+    if teammate_is_chatting(lead, int(time.time() * 1000)):
+        await person_owes_reply(db, project, lead)  # the automation stays quiet
     await execute_from_node(
         db=db,
         flow=flow_obj,
@@ -153,8 +179,10 @@ async def _process_entry(
     entry_payload: dict[str, Any],
     now_ms: int,
     schedule_delay: ScheduleDelayFn,
+    ask_bot: AskBotFn | None = None,
+    again: bool = False,
 ) -> None:
-    settings = get_settings()
+    """`again`: the job was cut off (a restart) and runs once more."""
     token, ig_user_id = project.ig_token, project.ig_user_id
     # Without their cards: only the one that starts needs them (see load_cards).
     flows = list(
@@ -174,7 +202,7 @@ async def _process_entry(
             c,
             project=project,
             flows=flows,
-            hourly_dm_limit=settings.HOURLY_DM_LIMIT,
+            hourly_dm_limit=bot_limits.limit(project, "instagram_hour"),
             now_ms=now_ms,
             schedule_delay=schedule_delay,
         )
@@ -185,7 +213,15 @@ async def _process_entry(
             select(Message).where(Message.project_id == project.id, Message.mid == ev.mid)
         )
         if existing_msg is not None:
+            if again and ev.kind == "inbound":
+                await flag_if_unanswered(db, project, ev.mid)
             continue
+        writer = (
+            await who_wrote(str(ig_user_id), ev.lead_id, ev.text) if ev.kind == "echo" else None
+        )
+        templates = any(a.get("type") == "template" for a in ev.attachments)
+        if writer == "us" or (writer == "perhaps us" and templates):
+            continue  # on its way out from here: saved by whoever is sending it
 
         lead = await db.scalar(
             select(Lead).where(Lead.project_id == project.id, Lead.subscriber_id == ev.lead_id)
@@ -240,7 +276,12 @@ async def _process_entry(
                 meta["entry_source"] = entry_src
                 lead.metadata_json = meta
 
-        role = "bot" if ev.kind == "echo" else "lead"
+        role = "lead"
+        if writer is not None:
+            role = "agent" if writer == "teammate" else "bot"
+        if writer == "teammate":  # in the Instagram app itself: the bot stays out, as always
+            lead.bot_paused_at = now_ms
+            lead.needs_human = False
         db.add(
             Message(
                 project_id=project.id,
@@ -255,6 +296,13 @@ async def _process_entry(
         )
         if ev.kind == "inbound" and lead.status == "paused":
             lead.needs_human = True  # the bot is paused in this chat: a person's turn
+        if (
+            ev.kind == "inbound"
+            and ev.attachments
+            and not ev.text.strip()
+            and not ev.is_story_mention
+        ):
+            lead.needs_human = True  # only a photo or voice message: the bot can't answer it
         await db.commit()
         await publish_inbox_event(
             project.id,
@@ -270,6 +318,11 @@ async def _process_entry(
         if ev.kind != "inbound" or not token or not ig_user_id or lead.status != "active":
             continue
 
+        if (tap is not None or ticket_flow.form_open(lead)) and not await bot_limits.take(
+            project, lead, midway=True
+        ):
+            await bot_limits.reached(db, project, lead, now_ms)
+            continue
         if tap is not None:
             await ticket_flow.handle_instagram_tap(db, project, lead, tap, now_ms)
             continue
@@ -291,6 +344,7 @@ async def _process_entry(
             is_story_reply=ev.is_story_reply,
             is_story_mention=ev.is_story_mention,
         )
+        started = False
         if matched_dm is not None:
             cur_src = (lead.metadata_json or {}).get("entry_source") or {}
             if cur_src.get("type") == "ig_dm":
@@ -319,15 +373,18 @@ async def _process_entry(
                 meta["entry_source"] = refined
                 lead.metadata_json = meta
                 await db.commit()
-            await start_flow_for_lead(
+            started = await start_flow_for_lead(
                 db=db,
                 flow=matched_dm,
                 lead=lead,
                 token=token,
                 ig_user_id=ig_user_id,
                 schedule_delay=schedule_delay,
+                to_message=True,
             )
-        else:
+        if started and teammate_is_chatting(lead, now_ms):
+            await person_owes_reply(db, project, lead)  # the automation stayed quiet
+        if not started:  # none, or they already went through it
             # Automations that work on every chat channel, then the project's knowledge bot.
             answered = False
             for trigger in ("first_message", "message_contains") if is_new else (
@@ -337,7 +394,9 @@ async def _process_entry(
                     db, project, lead, trigger=trigger, text=ev.text, now_ms=now_ms,
                     schedule_delay=schedule_delay,
                 )
-            if not answered:
+            if not answered and ask_bot is not None and ev.text.strip():
+                await ask_bot(project.id, lead.subscriber_id, ev.text, now_ms)
+            elif not answered:
                 await run_bot(db, project, lead, ev.text, now_ms)
 
     # 3. Button postbacks
@@ -347,7 +406,12 @@ async def _process_entry(
         lead = await db.scalar(
             select(Lead).where(Lead.project_id == project.id, Lead.subscriber_id == pb.lead_id)
         )
-        if lead is not None:
+        if lead is None:
+            continue
+        # A tap counts as writing to us: Instagram allows answers for 24 hours from now.
+        lead.last_inbound_at = max(int(lead.last_inbound_at or 0), pb.at_ms)
+        await db.commit()
+        if lead.status == "active":
             await _continue_from_button(db, project, lead, pb.payload, schedule_delay)
 
     # 4. Read receipts: blue ticks in the Inbox. Instagram reports reads, not deliveries.
@@ -396,7 +460,10 @@ async def process_webhook_payload(
                 await db.commit()
                 continue
             entry_payload = {"object": payload.get("object"), "entry": [entry]}
-            await _process_entry(db, project, entry_payload, now_ms, schedule_delay)
+            await _process_entry(
+                db, project, entry_payload, now_ms, schedule_delay,
+                ask_bot=_bot_queue(ctx), again=int(ctx.get("job_try") or 1) > 1,
+            )
             # Last, so looking up a photo never delays a reply.
             project_id, token = project.id, project.ig_token
             for sender in {
@@ -428,6 +495,20 @@ async def _refresh_instagram_photo(
     except Exception:  # noqa: BLE001 - a photo must never fail (and repeat) the message's job
         await db.rollback()
         logger.exception("Refreshing an Instagram photo failed (project %s)", project_id)
+
+
+async def _automation_stopped(
+    project_id: int, flow_id: int, subscriber_id: str, started_ms: int, why: str
+) -> None:
+    """Say so in the history, and let a person look: the customer was promised something."""
+    async with AsyncSessionLocal() as db:
+        Trail(db, flow_id, subscriber_id, started_ms).add(None, why, "error")
+        await db.execute(
+            update(Lead)
+            .where(Lead.project_id == project_id, Lead.subscriber_id == subscriber_id)
+            .values(needs_human=True)
+        )
+        await db.commit()
 
 
 MAX_UNANSWERED = 30
@@ -514,19 +595,18 @@ async def run_delayed_flow(ctx: dict[str, Any], flow_run_id: int) -> None:
                 schedule_delay=_scheduler(ctx),
                 in_worker=True,
             )
+        except asyncio.CancelledError:
+            # The server restarts. Doing this step again could send a message twice.
+            await asyncio.shield(
+                _automation_stopped(project_id, flow_id, subscriber_id, run_started_ms,
+                                    "The server restarted during this step, so it stopped here")
+            )
+            raise
         except Exception:
-            # Say so in the history, and let a person look: the customer was promised something.
             logger.exception("Automation %s failed after a Wait", flow_id)
             await db.rollback()
-            Trail(db, flow_id, subscriber_id, run_started_ms).add(
-                None, "Something went wrong, so it stopped here", "error"
-            )
-            await db.execute(
-                update(Lead)
-                .where(Lead.project_id == project_id, Lead.subscriber_id == subscriber_id)
-                .values(needs_human=True)
-            )
-            await db.commit()
+            await _automation_stopped(project_id, flow_id, subscriber_id, run_started_ms,
+                                      "Something went wrong, so it stopped here")
             return
         # Website visitors have usually left by now: what they don't read soon goes to their email.
         pool: ArqRedis | None = ctx.get("redis")
@@ -545,10 +625,13 @@ FLOW_RUN_MAX_LATE_MS = 24 * 60 * 60 * 1000
 
 
 async def prune_flow_history(ctx: dict[str, Any]) -> None:
-    """Cron: forget automation runs older than 30 days."""
+    """Cron: forget old automation runs, activity, bell alerts and bot reply records."""
+    now_ms = int(time.time() * 1000)
     async with AsyncSessionLocal() as db:
         await prune(db)
-        await prune_audit(db, int(time.time() * 1000))
+        await prune_audit(db, now_ms)
+        await prune_notifications(db, now_ms)
+        await prune_bot_replies(db, now_ms)
 
 
 async def run_due_flows(ctx: dict[str, Any]) -> None:
@@ -602,7 +685,6 @@ async def refresh_meta_tokens(ctx: dict[str, Any]) -> None:
 
 async def drain_queued_comments(ctx: dict[str, Any]) -> None:
     """Cron job to retry comments queued during viral hourly rate-limit spikes."""
-    settings = get_settings()
     schedule_delay = _scheduler(ctx)
 
     async with AsyncSessionLocal() as db:
@@ -622,7 +704,8 @@ async def drain_queued_comments(ctx: dict[str, Any]) -> None:
                 ).all()
             )
             for item in queued:
-                if not await acquire_dm_rate_slot(project.id, settings.HOURLY_DM_LIMIT):
+                most = bot_limits.limit(project, "instagram_hour")
+                if not await acquire_dm_rate_slot(project.id, most):
                     break
                 if not item.flow_id:
                     item.status = "ignored"
@@ -928,31 +1011,81 @@ async def test_flow_answer(
     return {"outcome": "missing"}
 
 
+# Together less than the job's own time (arq_settings), so it always ends by itself.
+WAIT_FOR_TURN_SECONDS = 110
+ANSWER_SECONDS = 115
+
+
+async def _ask_person(project_id: int, subscriber_id: str) -> None:
+    """The bot couldn't answer: mark the chat "Needs reply"."""
+    async with AsyncSessionLocal() as db:
+        project = await db.get(Project, project_id)
+        lead = await db.scalar(
+            select(Lead).where(Lead.project_id == project_id, Lead.subscriber_id == subscriber_id)
+        )
+        if project is not None and lead is not None and lead.status != "blocked":
+            await person_owes_reply(db, project, lead)
+
+
 async def widget_bot_reply(
     ctx: dict[str, Any], project_id: int, subscriber_id: str, text: str, now_ms: int
 ) -> None:
     """Let the project's bot answer a website visitor's (or WhatsApp contact's) message.
 
     Replies in one chat run one at a time: two quick messages must not both see "not handed
-    off yet" and send the hand-over line twice (WhatsApp replies take several seconds).
+    off yet" and send the hand-over line twice (WhatsApp replies take several seconds). What they
+    write while the bot is busy is answered together, with one reply.
     """
+    turn = Turn(project_id, subscriber_id)
+    me = await turn.join(text, now_ms)
+    if me is None:
+        return
     lock = get_redis().lock(
-        f"instaflow:{project_id}:botreply:{subscriber_id}", timeout=120, blocking_timeout=110
+        f"instaflow:{project_id}:botreply:{subscriber_id}",
+        timeout=120,
+        blocking_timeout=WAIT_FOR_TURN_SECONDS,
     )
-    async with lock:
-        async with AsyncSessionLocal() as db:
-            project = await db.scalar(select(Project).where(Project.id == project_id))
-            lead = await db.scalar(
-                select(Lead).where(
-                    Lead.project_id == project_id, Lead.subscriber_id == subscriber_id
-                )
-            )
-            # The visitor ended the chat right after asking: they have left, so stay quiet.
-            ended = lead is not None and (lead.metadata_json or {}).get("visitor_ended_at")
-            if ended and lead.conversation_status == "closed" and ended >= now_ms:
+    mine = False
+    try:
+        async with lock:
+            mine = True
+            if await turn.was_cut_off():
+                await _ask_person(project_id, subscriber_id)
+            asked = await turn.take(me)
+            if not asked:
                 return
-            if project is not None and lead is not None:
-                await run_bot(db, project, lead, text, now_ms)
+            try:
+                async with asyncio.timeout(ANSWER_SECONDS):
+                    await _answer_waiting(project_id, subscriber_id, asked, turn)
+            except Exception:
+                logger.exception("The bot couldn't answer (project %s)", project_id)
+                await _ask_person(project_id, subscriber_id)
+            await turn.finish()
+    except LockError:
+        if mine:
+            return  # answered; only the lock had run out
+        logger.warning("The bot was busy too long in one chat (project %s)", project_id)
+        await turn.finish(me)
+        await _ask_person(project_id, subscriber_id)
+
+
+async def _answer_waiting(
+    project_id: int, subscriber_id: str, asked: list[tuple[int, str]], turn: Turn
+) -> None:
+    now_ms, questions = max(at for at, _ in asked), [text for _, text in asked]
+    async with AsyncSessionLocal() as db:
+        project = await db.scalar(select(Project).where(Project.id == project_id))
+        lead = await db.scalar(
+            select(Lead).where(Lead.project_id == project_id, Lead.subscriber_id == subscriber_id)
+        )
+        if project is None or lead is None:
+            return
+        # The visitor ended the chat right after asking: they have left, so stay quiet.
+        ended = (lead.metadata_json or {}).get("visitor_ended_at")
+        if ended and lead.conversation_status == "closed" and ended >= now_ms:
+            return
+        setattr(lead, TURN, turn)
+        await run_bot(db, project, lead, "\n".join(questions), now_ms, questions)
 
 
 async def email_missed_replies_job(
@@ -969,6 +1102,12 @@ async def email_missed_replies_job(
         )
         if project is not None and lead is not None:
             await email_missed_replies(db, project, lead, follow_up=follow_up)
+
+
+async def watch_storage_job(ctx: dict[str, Any]) -> None:
+    """Cron: tell the admins before the file storage is full."""
+    async with AsyncSessionLocal() as db:
+        await watch_storage(db)
 
 
 async def close_resolved_tickets(ctx: dict[str, Any]) -> None:
@@ -1056,10 +1195,25 @@ async def tell_ticket_customers_job(
         return await ticket_flow.tell_customers(db, project, changes, status, at_ms)
 
 
+MEDIA_PER_JOB = 100
+
+
 async def delete_media_job(ctx: dict[str, Any], urls: list[str]) -> int:
     """Delete a deleted chat's / project's files from Cloudinary, if nothing still uses them."""
+    # A part at a time: looking up hundreds can outlast the job, and then none would be deleted.
+    if len(urls) > MEDIA_PER_JOB and ctx.get("redis") is not None:
+        if ctx.get("job_try", 1) == 1:  # a retry already queued the rest
+            await ctx["redis"].enqueue_job("delete_media_job", urls[MEDIA_PER_JOB:])
+        urls = urls[:MEDIA_PER_JOB]
     async with AsyncSessionLocal() as db:
-        return await delete_unused_media(db, urls)
+        failed: list[str] = []
+        deleted = await delete_unused_media(db, urls, failed=failed)
+    if failed and ctx.get("job_try", 1) < 5:
+        from arq import Retry
+
+        # Cloudinary is down or busy: nothing else remembers these files, so try again later.
+        raise Retry(defer=300 * 4 ** (ctx.get("job_try", 1) - 1))  # 5 minutes to 5 hours
+    return deleted
 
 
 async def unlink_phones_job(ctx: dict[str, Any], project_id: int, apps: list[str]) -> None:

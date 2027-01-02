@@ -193,17 +193,27 @@ export function ProjectSettings({
     if (window.location.search) window.history.replaceState(null, '', window.location.pathname);
   }, []);
 
+  const projectNow = useRef(projectId);
+  projectNow.current = projectId;
+
   useEffect(() => {
+    let gone = false; // a slow answer about the project looked at before
     setProject(null);
     const url = role === 'agent' ? `/api/projects/${projectId}/chat-editor` : `/api/projects/${projectId}`;
     api(url)
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error('Forbidden'))))
       .then((d: ProjectDetail) => {
+        if (gone) return;
         setProject(d);
         setAiSystemPrompt(d.ai_system_prompt ?? '');
         setHandoffMessage(d.handoff_message ?? '');
       })
-      .catch(() => setError('Could not load settings'));
+      .catch(() => {
+        if (!gone) setError('Could not load settings');
+      });
+    return () => {
+      gone = true;
+    };
   }, [projectId, role]);
 
   // A teammate's new wording shows here too, unless this person is changing it right now.
@@ -221,10 +231,15 @@ export function ProjectSettings({
     const url = role === 'agent' ? `/api/projects/${projectId}/chat-editor` : `/api/projects/${projectId}`;
     const res = await api(url, { method: 'PATCH', ...jsonBody(data) });
     if (!res.ok) {
-      setError(await problemText(res, 'Could not save'));
+      const problem = await problemText(res, 'Could not save');
+      if (projectNow.current === projectId) setError(problem);
       return false;
     }
     const now = (await res.json()) as ProjectDetail;
+    if (projectNow.current !== projectId) {
+      onProjectChanged();
+      return now; // saved, but another project is on screen by now
+    }
     setProject(now);
     onProjectChanged();
     setSaved(label);
@@ -422,6 +437,7 @@ export function ProjectSettings({
         {/* Right Card: Live Preview */}
         <LivePreview
           widgetKey={project.widget_key}
+          projectName={project.name}
           values={preview}
           topic={editorNav.page}
           phoneOpen={phonePreview}
@@ -539,7 +555,7 @@ export function ProjectSettings({
                     </div>
                   </div>
                   <div className={card}>
-                    <SavedRepliesCard projectId={projectId} />
+                    <SavedRepliesCard key={projectId} projectId={projectId} />
                   </div>
                 </SettingsGroup>
 
@@ -819,12 +835,14 @@ const CARD_LINE = 16;
 
 function LivePreview({
   widgetKey,
+  projectName,
   values,
   topic,
   phoneOpen,
   onPhoneClose,
 }: {
   widgetKey: string;
+  projectName: string;
   values: PreviewValues | null;
   topic: EditorPage | null;
   phoneOpen: boolean;
@@ -1032,6 +1050,38 @@ function LivePreview({
       if (values?.textSize) params.set('text_size', values.textSize);
       if (values?.visitorBubbleColor) params.set('visitor_bubble_color', values.visitorBubbleColor);
       if (values?.botBubbleColor) params.set('bot_bubble_color', values.botBubbleColor);
+      if (values) {
+        // Emptied here but not saved yet: without this the preview goes on showing what is saved.
+        for (const [name, list] of [
+          ['starter_prompts', values.starterPrompts],
+          ['home_links', values.homeLinks],
+          ['proactive_rules', values.proactiveRules],
+        ] as const) {
+          if (!list.length) params.set(name, '[]');
+        }
+        if (!values.title) params.set('title', projectName);
+        if (!values.greeting) params.set('greeting', 'Hi! How can we help you today?');
+        if (!values.launcherLabel) params.set('launcher_label', 'Chat with us');
+        if (!values.proactiveMessage) params.set('proactive_message', 'Need help? Ask us anything!');
+        for (const [name, value] of Object.entries({
+          avatar: values.avatarUrl,
+          launcher_logo: values.launcherLogoUrl,
+          bot_name: values.botName,
+          privacy_url: values.privacyUrl,
+          privacy_text: values.privacyText,
+          away_text: values.awayText,
+          csat_prompt: values.csatPrompt,
+          home_headline_color: values.homeHeadlineColor,
+          home_subtitle_color: values.homeSubtitleColor,
+          response_time_text: values.responseTimeText,
+          heading_font: values.headingFont,
+          visitor_bubble_color: values.visitorBubbleColor,
+          bot_bubble_color: values.botBubbleColor,
+          powered_by_url: values.poweredByUrl,
+        })) {
+          if (!value) params.set(name, '');
+        }
+      }
       if (values?.showPoweredBy !== undefined) params.set('show_powered_by', String(values.showPoweredBy));
       if (values?.poweredByText) params.set('powered_by_text', values.poweredByText);
       if (values?.poweredByUrl) params.set('powered_by_url', values.poweredByUrl);
@@ -1040,6 +1090,7 @@ function LivePreview({
     return () => clearTimeout(timer.current);
   }, [
     widgetKey,
+    projectName,
     hostTheme,
     previewMode,
     values?.title,
@@ -1278,7 +1329,9 @@ $hash = $user ? hash_hmac('sha256', strtolower($user->email), getenv('INSTAFLOW_
   data-user-hash="<?= $hash ?>"
   data-user-pic="<?= htmlspecialchars($user->avatar_url ?? '') ?>"
   <?php endif; ?>
-  async></script>`;
+  async></script>
+<!-- Only on the first page after logout, so the next person on this browser starts a fresh chat:
+<script src="${origin}/widget.js" data-key="${key}" onload="HelpAssistChat.reset()" async></script> -->`;
     case 'python':
       return `# Django / Flask view. Put the secret in your environment as INSTAFLOW_WIDGET_SECRET
 import hashlib, hmac, os
@@ -1292,7 +1345,9 @@ user_hash = hmac.new(
 # In the template, before </body>:
 # <script src="${origin}/widget.js" data-key="${key}"
 #   data-user-name="{{ user.name }}" data-user-email="{{ user.email }}"
-#   data-user-hash="{{ user_hash }}" data-user-pic="{{ user.avatar_url }}" async></script>`;
+#   data-user-hash="{{ user_hash }}" data-user-pic="{{ user.avatar_url }}" async></script>
+# Only on the first page after logout, so the next person on this browser starts a fresh chat:
+# <script src="${origin}/widget.js" data-key="${key}" onload="HelpAssistChat.reset()" async></script>`;
     case 'spa':
       return `<!-- 1. In index.html, before </body>: -->
 <script src="${origin}/widget.js" data-key="${key}" async></script>
@@ -1401,6 +1456,7 @@ function buildAiPrompt(opts: {
       '   - Add these attributes to the script tag when a user is logged in, and leave all three out when nobody is:',
       '     data-user-name="<user\'s name>" data-user-email="<user\'s email>" data-user-hash="<hash>" data-user-pic="<profile picture URL>"',
       '   - Escape the values for HTML.',
+      '   - On the first page shown after logout only (not on every signed-out page), add onload="HelpAssistChat.reset()" to the script tag, so the next person on this browser starts a fresh chat.',
       '',
       'Security rules (important):',
       '- Read the secret only on the server, from the environment variable INSTAFLOW_WIDGET_SECRET.',
@@ -1488,6 +1544,19 @@ const EDITOR_VIEW: Record<EditorPage, PreviewMode> = {
 
 /** A web address or a page of the same site ("/privacy"), as the server accepts it. */
 const PRIVACY_LINK = /^(https?:\/\/\S+|\/(?!\/)\S*)$/i;
+/** A picture's address, as the chatbot accepts it. */
+const PICTURE_LINK = /^https?:\/\/\S+$/i;
+/** "yoursite.com/page" with the https:// people leave out; anything else as it was typed. */
+const withHttps = (typed: string) => {
+  const link = typed.trim();
+  return /^[\w-]+(\.[\w-]+)+([/?#]\S*)?$/.test(link) ? `https://${link}` : typed;
+};
+
+/** Under a link that would be left out on the website. */
+function LinkHint({ value, ok, example }: { value: string; ok: RegExp; example: string }) {
+  if (!value.trim() || ok.test(value.trim())) return null;
+  return <p className="text-[11px] text-rose-400 mt-1">Enter a full link, like {example}</p>;
+}
 
 type EditorValues = Record<string, unknown>;
 /** Chat Editor changes that weren't saved when the page was left, for each project. */
@@ -1543,6 +1612,8 @@ function ChatEditorSettings({
   const [launcherLogoUrl, setLauncherLogoUrl] = useState(start.launcher_logo_url ?? '');
   const [inputPlaceholder, setInputPlaceholder] = useState(start.input_placeholder ?? 'Ask a question…');
   const [showAttachments, setShowAttachments] = useState<boolean>(start.show_attachments ?? true);
+  const [photoLimit, setPhotoLimit] = useState<number>(start.photo_limit ?? 5);
+  const [photoDayLimit, setPhotoDayLimit] = useState<number>(start.photo_day_limit ?? 20);
   const [showEmoji, setShowEmoji] = useState<boolean>(start.show_emoji ?? true);
   const [showVoice, setShowVoice] = useState<boolean>(start.show_voice ?? true);
   const [helpTab, setHelpTab] = useState<boolean>(Boolean(start.help_tab));
@@ -1639,8 +1710,17 @@ function ChatEditorSettings({
   const [launcherLogoError, setLauncherLogoError] = useState<string | null>(null);
   const launcherLogoInputRef = useRef<HTMLInputElement>(null);
 
-  const clampOffset = (v: number) => Math.max(0, Math.min(120, Number.isFinite(v) ? Math.round(v) : 20));
+  /** A typed number, kept inside its limits (an empty box counts as the lowest). */
+const between = (n: number, low: number, high: number) => Math.min(high, Math.max(low, Math.round(n) || low));
 
+const clampOffset = (v: number) => Math.max(0, Math.min(120, Number.isFinite(v) ? Math.round(v) : 20));
+
+  /** Why a link card isn't shown to visitors yet ('' for a good one, or one still empty). */
+  const linkProblem = (link: HomeLink) => {
+    if (cleanHomeLinks([link]).length || !(link.title.trim() || link.url.trim())) return '';
+    if (!link.title.trim()) return 'Not saved yet: give this card a title.';
+    return 'Not saved yet: enter a full link, like https://yoursite.com/pricing';
+  };
   const cleanHomeLinks = (list: HomeLink[]): HomeLink[] =>
     list
       .map((item): HomeLink | null => {
@@ -1825,6 +1905,8 @@ function ChatEditorSettings({
       overrides?.launcher_logo_url !== undefined ? overrides.launcher_logo_url : launcherLogoUrl.trim(),
     input_placeholder: inputPlaceholder.trim() || 'Ask a question…',
     show_attachments: showAttachments,
+    photo_limit: between(photoLimit, 1, 20),
+    photo_day_limit: between(photoDayLimit, 1, 100),
     show_emoji: showEmoji,
     show_voice: showVoice,
     help_tab: helpTab,
@@ -1967,12 +2049,15 @@ function ChatEditorSettings({
       },
     });
 
+  /** A text as it is saved: without spaces around it, and an empty one as its usual wording. */
+  const changedText = (typed: string, saved: string | undefined, usual = '') =>
+    (typed.trim() || usual) !== ((saved ?? '').trim() || usual);
   /** What was typed but not saved yet, topic by topic. */
   const dirty: Record<EditorPage, boolean> = {
     brand:
-      title !== (ws.title ?? '') ||
+      changedText(title, ws.title) ||
       color !== (ws.color ?? '#111827') ||
-      avatarUrl !== (ws.avatar_url ?? '') ||
+      changedText(avatarUrl, ws.avatar_url) ||
       theme !== (ws.theme ?? 'light') ||
       headerStyle !== (ws.header_style ?? 'default') ||
       (headerStyle !== 'default' && headerColor !== (ws.header_color || '#071b3d')) ||
@@ -1984,8 +2069,8 @@ function ChatEditorSettings({
           (headerGradientType === 'custom' &&
             headerGradientAngle !== (ws.header_gradient_angle ?? 135)))) ||
       showPoweredBy !== Boolean(ws.show_powered_by) ||
-      poweredByText !== (ws.powered_by_text && ws.powered_by_text !== LEGACY_POWERED_BY ? ws.powered_by_text : 'Powered by HelpAssist') ||
-      poweredByUrl !== (ws.powered_by_url ?? '') ||
+      changedText(poweredByText, ws.powered_by_text === LEGACY_POWERED_BY ? '' : ws.powered_by_text, 'Powered by HelpAssist') ||
+      changedText(poweredByUrl, ws.powered_by_url) ||
       (PRIVACY_LINK.test(privacyUrl.trim()) ? privacyUrl.trim() : '') !== (ws.privacy_url ?? '') ||
       privacyText.trim() !== (ws.privacy_text ?? ''),
     text:
@@ -1997,8 +2082,8 @@ function ChatEditorSettings({
       botBubbleColor !== (ws.bot_bubble_color ?? ''),
     wallpaper: chatWallpaper !== (ws.chat_wallpaper ?? 'none'),
     home:
-      homeHeadline !== (ws.home_headline ?? 'Hi there 👋') ||
-      homeSubtitle !== (ws.home_subtitle ?? 'How can we help?') ||
+      changedText(homeHeadline, ws.home_headline, 'Hi there 👋') ||
+      changedText(homeSubtitle, ws.home_subtitle, 'How can we help?') ||
       homeHeadlineColor !== (ws.home_headline_color ?? '') ||
       homeSubtitleColor !== (ws.home_subtitle_color ?? '') ||
       homeLogoPosition !== (ws.home_logo_position ?? 'left') ||
@@ -2027,28 +2112,30 @@ function ChatEditorSettings({
       clampOffset(sideOffset) !== (ws.side_offset ?? 20) ||
       clampOffset(bottomOffset) !== (ws.bottom_offset ?? 20) ||
       launcherStyle !== (ws.launcher_style ?? 'circle') ||
-      launcherLabel !== (ws.launcher_label ?? 'Chat with us') ||
+      changedText(launcherLabel, ws.launcher_label, 'Chat with us') ||
       launcherIcon !== (ws.launcher_icon ?? 'robot') ||
-      launcherLogoUrl !== (ws.launcher_logo_url ?? ''),
+      changedText(launcherLogoUrl, ws.launcher_logo_url),
     messages:
-      greeting !== (ws.greeting ?? '') ||
+      changedText(greeting, ws.greeting) ||
       botName.trim() !== (ws.bot_name ?? '') ||
-      inputPlaceholder !== (ws.input_placeholder ?? 'Ask a question…') ||
+      changedText(inputPlaceholder, ws.input_placeholder, 'Ask a question…') ||
       showAttachments !== (ws.show_attachments ?? true) ||
+      between(photoLimit, 1, 20) !== (ws.photo_limit ?? 5) ||
+      between(photoDayLimit, 1, 100) !== (ws.photo_day_limit ?? 20) ||
       showEmoji !== (ws.show_emoji ?? true) ||
       showVoice !== (ws.show_voice ?? true) ||
       soundEnabled !== (ws.sound_enabled ?? true) ||
       springyMessages !== (ws.springy_messages ?? true),
     waiting:
-      responseTimeText !== (ws.response_time_text ?? '') ||
-      awayText !== (ws.away_text ?? '') ||
+      changedText(responseTimeText, ws.response_time_text) ||
+      changedText(awayText, ws.away_text) ||
       emailAsk !== (ws.email_ask ?? true) ||
       backTime !== savedBackTime ||
       endChat !== (ws.end_chat ?? true) ||
-      csatPrompt !== (ws.csat_prompt ?? ''),
+      changedText(csatPrompt, ws.csat_prompt),
     popup:
       proactiveEnabled !== Boolean(ws.proactive_enabled) ||
-      proactiveMessage !== (ws.proactive_message ?? 'Need help? Ask us anything!') ||
+      changedText(proactiveMessage, ws.proactive_message, 'Need help? Ask us anything!') ||
       clampOffset(proactiveDelaySeconds) !== (ws.proactive_delay_seconds ?? 5) ||
       JSON.stringify(cleanProactiveRules(proactiveRules)) !==
       JSON.stringify(cleanProactiveRules(ws.proactive_rules ?? [])),
@@ -2194,6 +2281,7 @@ function ChatEditorSettings({
                 <input
                   value={avatarUrl}
                   onChange={(e) => setAvatarUrl(e.target.value)}
+                  onBlur={() => setAvatarUrl(withHttps(avatarUrl))}
                   placeholder="https://yoursite.com/logo.png or upload"
                   maxLength={1000}
                   className={`${inputCls} flex-1 min-w-[160px]`}
@@ -2229,6 +2317,7 @@ function ChatEditorSettings({
                   </button>
                 )}
               </div>
+              <LinkHint value={avatarUrl} ok={PICTURE_LINK} example="https://yoursite.com/logo.png" />
               {avatarError && <p className="text-[11px] text-rose-400 mt-1">{avatarError}</p>}
             </div>
             <div>
@@ -2385,10 +2474,12 @@ function ChatEditorSettings({
                     <input
                       value={poweredByUrl}
                       onChange={(e) => setPoweredByUrl(e.target.value)}
+                      onBlur={() => setPoweredByUrl(withHttps(poweredByUrl))}
                       placeholder="https://yoursite.com"
                       maxLength={300}
                       className={inputCls}
                     />
+                    <LinkHint value={poweredByUrl} ok={PRIVACY_LINK} example="https://yoursite.com" />
                   </div>
                 </div>
               )}
@@ -2401,17 +2492,12 @@ function ChatEditorSettings({
                   id="privacy-link"
                   value={privacyUrl}
                   onChange={(e) => setPrivacyUrl(e.target.value)}
-                  onBlur={() => {
-                    const link = privacyUrl.trim();
-                    if (/^[\w-]+(\.[\w-]+)+([/?#]\S*)?$/.test(link)) setPrivacyUrl(`https://${link}`);
-                  }}
+                  onBlur={() => setPrivacyUrl(withHttps(privacyUrl))}
                   placeholder="https://yoursite.com/privacy"
                   maxLength={300}
                   className={inputCls}
                 />
-                {privacyUrl.trim() && !PRIVACY_LINK.test(privacyUrl.trim()) && (
-                  <p className="text-[11px] text-rose-400 mt-1">Enter a full link, like https://yoursite.com/privacy</p>
-                )}
+                <LinkHint value={privacyUrl} ok={PRIVACY_LINK} example="https://yoursite.com/privacy" />
                 {PRIVACY_LINK.test(privacyUrl.trim()) && (
                   <div className="mt-2">
                     <label htmlFor="privacy-text" className="block text-xs text-zinc-400 mb-1">Privacy line</label>
@@ -2615,6 +2701,7 @@ function ChatEditorSettings({
                     <input
                       value={homeCoverUrl}
                       onChange={(e) => setHomeCoverUrl(e.target.value)}
+                      onBlur={() => setHomeCoverUrl(withHttps(homeCoverUrl))}
                       placeholder="https://yoursite.com/cover.jpg or upload"
                       aria-label="Cover picture link"
                       maxLength={1000}
@@ -2639,6 +2726,7 @@ function ChatEditorSettings({
                       {uploadingCover ? 'Uploading…' : 'Upload'}
                     </button>
                   </div>
+                  <LinkHint value={homeCoverUrl} ok={PICTURE_LINK} example="https://yoursite.com/cover.jpg" />
                   {coverError ? (
                     <p className="text-[11px] text-rose-400 mt-1">{coverError}</p>
                   ) : (
@@ -2981,6 +3069,7 @@ function ChatEditorSettings({
                             Open in new tab
                           </label>
                         </div>
+                        {linkProblem(link) && <p className="text-[11px] text-rose-400">{linkProblem(link)}</p>}
                       </div>
                     );
                   })}
@@ -3190,6 +3279,7 @@ function ChatEditorSettings({
                   <input
                     value={launcherLogoUrl}
                     onChange={(e) => setLauncherLogoUrl(e.target.value)}
+                    onBlur={() => setLauncherLogoUrl(withHttps(launcherLogoUrl))}
                     placeholder="https://yoursite.com/launcher.png or upload"
                     maxLength={1000}
                     className={`${inputCls} flex-1 min-w-[160px]`}
@@ -3225,6 +3315,7 @@ function ChatEditorSettings({
                     </button>
                   )}
                 </div>
+                <LinkHint value={launcherLogoUrl} ok={PICTURE_LINK} example="https://yoursite.com/launcher.png" />
                 {launcherLogoError && <p className="text-[11px] text-rose-400 mt-1">{launcherLogoError}</p>}
               </div>
             )}
@@ -3270,10 +3361,47 @@ function ChatEditorSettings({
               />
             </div>
             <div className="space-y-3 pt-1 border-t border-white/[0.06]">
-              <div className="flex items-center justify-between gap-4 text-xs text-zinc-300 pt-2">
-                <span>File & image attachments</span>
-                <Switch checked={showAttachments} onChange={setShowAttachments} label="File and image attachments" />
+              <div className="flex items-start justify-between gap-4 pt-2">
+                <div>
+                  <div className="text-xs text-zinc-300">Photos from visitors</div>
+                  <p className="text-[11px] text-zinc-500 mt-0.5 leading-relaxed">
+                    Visitors can send photos up to 10 MB. A PDF or video only when your team asks for it in the Live Inbox.
+                    Off: they can’t send any file.
+                  </p>
+                </div>
+                <Switch checked={showAttachments} onChange={setShowAttachments} label="Photos from visitors" />
               </div>
+              {showAttachments && (
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="block text-xs text-zinc-400">
+                    Photos until your team replies
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={photoLimit}
+                      onChange={(e) => setPhotoLimit(Number(e.target.value))}
+                      onBlur={() => setPhotoLimit((n) => between(n, 1, 20))}
+                      className={`${inputCls} mt-1`}
+                    />
+                  </label>
+                  <label className="block text-xs text-zinc-400">
+                    Most photos in a day
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={photoDayLimit}
+                      onChange={(e) => setPhotoDayLimit(Number(e.target.value))}
+                      onBlur={() => setPhotoDayLimit((n) => between(n, 1, 100))}
+                      className={`${inputCls} mt-1`}
+                    />
+                  </label>
+                  <p className="col-span-2 text-[11px] text-zinc-500 leading-relaxed">
+                    Counted per person, also when they start new chats. You can allow more in one chat from its details card.
+                  </p>
+                </div>
+              )}
               <div className="flex items-center justify-between gap-4 text-xs text-zinc-300">
                 <span>Emoji picker</span>
                 <Switch checked={showEmoji} onChange={setShowEmoji} label="Emoji picker" />
@@ -3457,6 +3585,11 @@ function ChatEditorSettings({
                                 className={`${inputCls} sm:col-span-2`}
                               />
                             </div>
+                            {!rule.match.trim() !== !rule.message.trim() && (
+                              <p className="text-[11px] text-rose-400">
+                                {rule.match.trim() ? 'Not saved yet: write the message.' : 'Not saved yet: add the page, like /pricing'}
+                              </p>
+                            )}
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex items-center gap-2">
                                 <span className="text-[11px] text-zinc-500">Delay override (sec)</span>
@@ -3693,8 +3826,9 @@ function WebsiteChatSetup({
     }
   };
 
+  const websites = origins.split('\n').map((s) => s.trim()).filter(Boolean);
   const setupDirty =
-    origins !== project.widget_origins.join('\n') ||
+    websites.join('\n') !== savedOrigins ||
     mode !== savedMode ||
     (mode === 'login' && askLoggedOut !== Boolean(project.widget_settings.ask_contact)) ||
     alwaysAskTicketContact !== Boolean(project.widget_settings.always_ask_ticket_contact) ||
@@ -3705,8 +3839,8 @@ function WebsiteChatSetup({
     onSave(
       {
         // Only what was changed here, so a teammate's change to something else stays.
-        ...(origins !== savedOrigins && {
-          widget_origins: origins.split('\n').map((s) => s.trim()).filter(Boolean),
+        ...(websites.join('\n') !== savedOrigins && {
+          widget_origins: websites,
           widget_origins_seen: project.widget_origins,
         }),
         widget_settings: {

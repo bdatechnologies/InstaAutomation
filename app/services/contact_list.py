@@ -1,6 +1,7 @@
 """Which contacts a search, channel, tag and period mean. The Contacts page's list, its counts
 and the download all ask here, so they always agree."""
 
+import re
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
@@ -18,6 +19,29 @@ Moment = Annotated[int | None, Query(ge=0, le=4_102_444_800_000)]  # ms, up to t
 last_active: ColumnElement[Any] = func.coalesce(
     Lead.last_inbound_at, extract("epoch", Lead.created_at) * 1000
 )
+
+
+_LOOKS_LIKE_A_PHONE = re.compile(r"\+?[0-9\s().\-]+")
+
+
+def phone_digits(q: str) -> str:
+    """The digits to look for when a search is a phone number, however it was typed, else "".
+    Only the last ten of a long one: the country code or the 0 in front is often left out."""
+    if not _LOOKS_LIKE_A_PHONE.fullmatch(q.strip()):
+        return ""
+    digits = re.sub(r"[^0-9]", "", q).lstrip("0")
+    return digits[-10:] if len(digits) >= 3 else ""
+
+
+def phone_matches(q: str) -> list[ColumnElement[bool]]:
+    """A condition on Lead's phone number, or none when the search isn't one."""
+    digits = phone_digits(q)
+    if not digits:
+        return []
+    saved: ColumnElement[Any] = Lead.metadata_json["phone"].as_string()
+    for mark in (" ", "-", "(", ")", "."):
+        saved = func.replace(saved, mark, "")
+    return [saved.like(f"%{digits}%")]
 
 
 def matching(
@@ -38,7 +62,8 @@ def matching(
                 *(
                     column.ilike(pattern, escape="\\")
                     for column in (Lead.username, Lead.first_name, Lead.email)
-                )
+                ),
+                *phone_matches(search),
             )
         )
     if channel == "web":  # anything unknown counts as a website chat, as on the page

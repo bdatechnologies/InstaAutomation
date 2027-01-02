@@ -13,25 +13,25 @@ from sqlalchemy import and_, delete, desc, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_project
+from app.api.deps import get_current_admin, get_project
 from app.api.routes.inbox_teams import given_to_team, project_teams
 from app.core.config import get_settings
 from app.core.database import get_db, room_to_count
-from app.core.live import tell_after_commit
 from app.models.flow import Flow, FlowSend
 from app.models.lead import Lead, LeadTag
 from app.models.link import LinkClick, TrackedLink
 from app.models.message import Message
-from app.models.notification import Notification
 from app.models.project import Project
 from app.models.setting import AppSetting
 from app.models.team import ProjectMember, TeamUser
-from app.models.ticket import Ticket
+from app.models.ticket import Ticket, TicketEvent
 from app.services import custom_fields as cf
 from app.services.audit import audited
 from app.services.chat_rounds import load_rounds, only_these, period_start_ms
 from app.services.contact_list import NAMED, Channel, Moment, last_active, matching
-from app.services.conversations import delete_conversation, schedule_media_cleanup
+from app.services.conversations import delete_conversation
+from app.services.media.cleanup import schedule_media_cleanup
+from app.services.media.cloudinary_svc import storage_usage
 from app.services.shared_result import in_turns, shared_result
 from app.services.tickets import ACTIVE
 
@@ -333,14 +333,7 @@ async def delete_contacts(
         )
     ).all()
     for subscriber_id in found:
-        await db.execute(
-            delete(Notification).where(
-                Notification.project_id == project_id,
-                Notification.subscriber_id == subscriber_id,
-            )
-        )
-        tell_after_commit(db, "bell.read")
-        media = await delete_conversation(db, project_id, subscriber_id)
+        media = await delete_conversation(db, project_id, subscriber_id, with_merged=True)
         await schedule_media_cleanup(getattr(request.app.state, "arq", None), media)
     return {"deleted": len(found)}
 
@@ -383,6 +376,12 @@ async def tag_contacts(
     return {"changed": changed}
 
 
+@router.get("/storage", dependencies=[Depends(get_current_admin)])
+async def file_storage() -> dict[str, Any]:
+    """How full the file storage is. One account for all projects, so for admins only."""
+    return {"usage": await storage_usage()}
+
+
 @router.get("/reports")
 async def get_reports(
     days: int = Query(default=7, ge=1, le=90),
@@ -421,14 +420,24 @@ async def _count_report(
     in_report: list[Any] = [Lead.project_id == pid, Lead.is_test.is_(False)]
     if team is not None:
         in_report.append(given_to_team(team, team_names))
+    chats_in_report = tuple(in_report)
 
     lately = select(Message.subscriber_id).where(
         Message.project_id == pid, Message.created_at_ms >= since_ms
     )
-    rated_at = func.coalesce(Ticket.resolved_at_ms, Ticket.updated_at_ms, Ticket.created_at_ms)
+    # When the customer rated: the ticket's own times move on when it is reopened or changed.
+    rated_at = func.coalesce(
+        select(func.max(TicketEvent.created_at_ms))
+        .where(TicketEvent.ticket_id == Ticket.id, TicketEvent.kind == "rated")
+        .correlate(Ticket)
+        .scalar_subquery(),
+        Ticket.resolved_at_ms,
+        Ticket.created_at_ms,
+    )
     rated = (
         Ticket.project_id == pid,
         Ticket.rating.between(1, 5),
+        Ticket.updated_at_ms >= since_ms,  # rating it counts as an update: skips the old ones
         rated_at >= since_ms,
     )
     # Only the chats this period is about, and only the columns the report reads: with years of
@@ -796,7 +805,7 @@ async def _count_report(
     teams_out.sort(key=lambda r: (r["team_id"] is None, -r["conversations"], r["name"].lower()))
 
     return {
-        "fields": await _field_breakdown(db, project, set(per_sub), since_ms),
+        "fields": await _field_breakdown(db, project, set(per_sub), chats_in_report, since_ms),
         "days": days,
         "summary": {
             "conversations": len(per_sub),
@@ -835,6 +844,7 @@ async def _field_breakdown(
     db: AsyncSession,
     project: Project,
     active_subs: set[str],
+    chats_in_report: tuple[Any, ...],
     since_ms: int,
 ) -> list[dict[str, Any]]:
     """How often each answer was picked for dropdown and yes/no fields, in the period.
@@ -866,8 +876,18 @@ async def _field_breakdown(
             dict(v or {})
             for v in (
                 await db.scalars(
-                    select(Ticket.fields).where(
-                        Ticket.project_id == project.id, Ticket.created_at_ms >= since_ms
+                    select(Ticket.fields)
+                    .join(
+                        Lead,
+                        and_(
+                            Lead.project_id == Ticket.project_id,
+                            Lead.subscriber_id == Ticket.subscriber_id,
+                        ),
+                    )
+                    .where(
+                        Ticket.project_id == project.id,
+                        Ticket.created_at_ms >= since_ms,
+                        *chats_in_report,
                     )
                 )
             ).all()

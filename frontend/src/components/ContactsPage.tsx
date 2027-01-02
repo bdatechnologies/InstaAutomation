@@ -72,8 +72,7 @@ function formatContactDate(iso: string): string {
 }
 
 /** When the period begins, and when it is over, in this person's own time zone. */
-function dateRange(f: DateFilterState): [number, number] | null {
-  const now = new Date();
+function dateRange(f: DateFilterState, now: Date): [number, number] | null {
   const [y, m, d] = [now.getFullYear(), now.getMonth(), now.getDate()];
   const span = (from: Date, to: Date): [number, number] => [from.getTime(), to.getTime()];
   switch (f.mode) {
@@ -94,6 +93,25 @@ function dateRange(f: DateFilterState): [number, number] | null {
     case 'year':
       return span(new Date(f.year, 0, 1), new Date(f.year + 1, 0, 1));
   }
+}
+
+/** Today. The page can stay open past midnight, and then "Today" must be the new day. */
+function useToday(): Date {
+  const [today, setToday] = useState(() => new Date());
+  useEffect(() => {
+    const look = () => setToday((was) => (was.toDateString() === new Date().toDateString() ? was : new Date()));
+    const midnight = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1).getTime();
+    const timer = window.setTimeout(look, midnight - Date.now() + 1000);
+    // A laptop that slept through midnight.
+    document.addEventListener('visibilitychange', look);
+    window.addEventListener('focus', look);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', look);
+      window.removeEventListener('focus', look);
+    };
+  }, [today]);
+  return today;
 }
 
 function dateFilterLabel(f: DateFilterState): string {
@@ -299,7 +317,7 @@ interface Overview {
   first_at: string | null;
 }
 
-const SEARCH_HINTS = ['Names', 'Email addresses', 'Usernames'];
+const SEARCH_HINTS = ['Names', 'Email addresses', 'Phone numbers', 'Usernames'];
 
 const contactId = (c: ContactItem) => c.subscriber_id;
 
@@ -344,7 +362,7 @@ export function ContactsPage({
   failed: boolean;
   onRetry: () => void;
 }) {
-  const now = useMemo(() => new Date(), []);
+  const now = useToday();
   const [was] = useState(() => (isComingBack() && left?.projectId === projectId ? left : null));
   const [channel, setChannel] = useKeptState<ChannelId>('contacts.channel', was?.channel ?? 'all');
   const [tag, setTag] = useKeptState('contacts.tag', was?.tag ?? '');
@@ -360,7 +378,7 @@ export function ContactsPage({
   const [pickerTab, setPickerTab] = useState<PickerTab>('day');
   const [viewYear, setViewYear] = useState(now.getFullYear());
   const [viewMonth, setViewMonth] = useState(now.getMonth());
-  const period = useMemo(() => dateRange(dateFilter), [dateFilter]);
+  const period = useMemo(() => dateRange(dateFilter, now), [dateFilter, now]);
   // More contacts than fit in the list: then the server filters and counts, or someone from three
   // years ago would seem not to be there at all.
   const [big, setBig] = useState(() => narrow !== '' || contacts.length >= MOST_LISTED);
@@ -1047,7 +1065,7 @@ export function ContactsPage({
       <ConfirmDialog
         open={confirming}
         title={`Delete ${people(chosen.length)}?`}
-        message={`Their chats, files and tickets are deleted too. This can't be undone.${
+        message={`Their chats, files and tickets are deleted too, also those of chats merged into them. This can't be undone.${
           blockedChosen > 0
             ? ` ${blockedChosen} of them ${blockedChosen === 1 ? 'is' : 'are'} blocked, and could write to you again.`
             : ''

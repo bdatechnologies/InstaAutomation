@@ -9,10 +9,10 @@ const ZONES = [
   { label: 'India (IST, UTC+5:30)', value: 330 },
   { label: 'UTC', value: 0 },
   { label: 'UAE (UTC+4)', value: 240 },
-  { label: 'UK (UTC+0/+1)', value: 60 },
+  { label: 'UK (UTC+0, summer +1)', value: 60 },
   { label: 'Singapore (UTC+8)', value: 480 },
-  { label: 'US Eastern (UTC−5)', value: -300 },
-  { label: 'US Pacific (UTC−8)', value: -480 },
+  { label: 'US Eastern (UTC−5, summer −4)', value: -300 },
+  { label: 'US Pacific (UTC−8, summer −7)', value: -480 },
 ];
 
 const REPLY_TARGETS = [0, 5, 10, 15, 30, 60, 120, 240];

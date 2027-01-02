@@ -1,9 +1,10 @@
 // Loaded before server.mjs in the tests: a pretend WhatsApp engine, so no Chrome and no phone.
-// The test drives it with messages: { pid, do: 'ready' | 'crash', number }.
+// The test drives it with messages: { pid, do: 'ready' | 'crash' | 'message', number, msg }.
 const { EventEmitter } = require('node:events');
 const Module = require('node:module');
 
 const clients = new Map();
+const phones = new Map(); // hidden-number chat -> its real number, once WhatsApp says
 
 class Client extends EventEmitter {
   constructor(options) {
@@ -30,6 +31,13 @@ class Client extends EventEmitter {
   async destroy() {
     this.close();
   }
+  async getContactLidAndPhone([lid]) {
+    if (!phones.has(lid)) throw new Error('page is reloading');
+    return [{ lid, pn: phones.get(lid) }];
+  }
+  async getProfilePicUrl() {
+    return null;
+  }
 }
 class LocalAuth {
   constructor({ clientId }) {
@@ -44,9 +52,9 @@ Module._load = function (name, ...rest) {
   return load.call(this, name, ...rest);
 };
 
-// The 15 s wait before reconnecting, sped up.
+// The waits before trying again (2 s and longer), sped up.
 const realSetTimeout = global.setTimeout;
-global.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms === 15_000 ? 150 : ms, ...args);
+global.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms >= 2_000 ? ms / 100 : ms, ...args);
 
 process.on('message', (m) => {
   const client = clients.get(`p${m.pid}`);
@@ -54,5 +62,14 @@ process.on('message', (m) => {
   if (m.do === 'ready') {
     client.info = { wid: { user: m.number }, pushname: 'Test' };
     client.emit('ready');
+  }
+  if (m.do === 'message') {
+    if (m.number) phones.set(m.msg.from, `${m.number}@c.us`);
+    const user = m.msg.from.split('@')[0];
+    client.emit('message', {
+      type: 'chat', timestamp: 1_800_000_000, _data: {}, ...m.msg,
+      id: { _serialized: m.msg.id },
+      getContact: async () => ({ number: user, pushname: 'Asha' }),
+    });
   }
 });

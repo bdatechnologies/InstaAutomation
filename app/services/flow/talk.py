@@ -93,11 +93,6 @@ async def say(
 ) -> bool:
     from app.services.bot.respond import deliver_bot_message
 
-    if lead.channel == "email":
-        from app.services.email_inbox import bot_reply_allowed
-
-        if not await bot_reply_allowed(project.id, lead.email or lead.subscriber_id):
-            return False
     return await deliver_bot_message(
         db, project, lead, text, int(time.time() * 1000), sources=sources
     )
@@ -286,7 +281,7 @@ async def answer_from_knowledge(
     flow: Flow,
     node_id: str,
     data: dict[str, Any],
-) -> Literal["answered", "suggested", "missing", "failed"]:
+) -> Literal["answered", "suggested", "missing", "failed", "quiet"]:
     """Answer with a saved answer; else Gemini if switched on; else offer the closest questions."""
     from app.services.bot.citations import cite
     from app.services.bot.misses import new_miss
@@ -297,7 +292,11 @@ async def answer_from_knowledge(
     if not question.strip():
         return "missing"
     verified = lead.channel == "web" and bool(lead.identity_verified)
+    paused_before = lead.bot_paused_at
     reply = await find_answer(db, project, question, bool(data.get("use_ai")), verified)
+    await db.refresh(lead)  # that took a while: did a teammate step in?
+    if lead.status != "active" or (lead.bot_paused_at and lead.bot_paused_at != paused_before):
+        return "quiet"
     now_ms = int(time.time() * 1000)
     if reply is not None and reply.kind == "answer":
         text, sources = await cite(db, reply)

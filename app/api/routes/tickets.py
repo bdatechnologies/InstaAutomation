@@ -24,7 +24,7 @@ from app.models.lead import Lead
 from app.models.notification import Notification
 from app.models.project import Project
 from app.models.setting import AppSetting
-from app.models.team import ProjectMember, TeamUser
+from app.models.team import TeamUser
 from app.models.ticket import Ticket, TicketEvent
 from app.services import custom_fields as cf
 from app.services import ticket_ai
@@ -542,18 +542,7 @@ async def create_ticket(
 
 
 async def _check_assignee(db: AsyncSession, project: Project, username: str) -> None:
-    if username == get_settings().ADMIN_USERNAME:
-        return
-    member = await db.scalar(
-        select(TeamUser.id)
-        .join(ProjectMember, ProjectMember.user_id == TeamUser.id)
-        .where(
-            TeamUser.username == username,
-            TeamUser.is_active.is_(True),
-            ProjectMember.project_id == project.id,
-        )
-    )
-    if member is None:
+    if username not in await project_usernames(db, project.id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown or unassigned teammate"
         )

@@ -15,7 +15,8 @@ import path from 'node:path';
 import {
   digits,
   isPersonalChat,
-  mediaPlaceholder,
+  messageText,
+  Outbox,
   projectIdFrom,
   sameSecret,
   typingDelayMs,
@@ -50,14 +51,24 @@ const log = (...args) => console.log(new Date().toISOString(), ...args);
 
 // --- Talking to the HelpAssist API -------------------------------------------------------------
 
+const post = (event, timeoutMs) =>
+  fetch(`${API_URL}/api/internal/whatsapp/event`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-whatsapp-secret': SECRET },
+    body: JSON.stringify(event),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+// What people write is never dropped after a few tries, unlike the other events.
+const outbox = new Outbox({
+  file: path.join(DATA_DIR, 'outbox.json'),
+  post: async (event) => (await post(event, 60_000)).status, // an automation may answer first
+  log,
+});
+
 async function notify(event, attempt = 0) {
   try {
-    const res = await fetch(`${API_URL}/api/internal/whatsapp/event`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-whatsapp-secret': SECRET },
-      body: JSON.stringify(event),
-      signal: AbortSignal.timeout(15_000),
-    });
+    const res = await post(event, 15_000);
     if (res.status >= 500 && attempt < 4) throw new Error(`api ${res.status}`);
     if (!res.ok) log('api refused event', event.type, res.status);
   } catch (err) {
@@ -182,15 +193,18 @@ async function contactOf(s, msg, chatJid, fromMe) {
 }
 
 async function contactInfo(s, msg, chatJid, fromMe) {
+  const inside = digits(chatJid.split('@')[0]);
+  const known = chatJid.endsWith('@lid') ? '' : inside; // a hidden-number id is no phone number
   try {
     // Our own message: the other person is the chat, not the sender.
     const contact = fromMe ? await s.client.getContactById(chatJid) : await msg.getContact();
+    const number = digits(contact?.number);
     return {
-      number: digits(contact?.number) || digits(chatJid.split('@')[0]),
+      number: number && number !== inside ? number : known,
       name: String(contact?.pushname || contact?.name || msg._data?.notifyName || '').trim(),
     };
   } catch {
-    return { number: digits(chatJid.split('@')[0]), name: String(msg._data?.notifyName || '').trim() };
+    return { number: known, name: String(msg._data?.notifyName || '').trim() };
   }
 }
 
@@ -240,19 +254,19 @@ async function relay(s, msg, fromMe) {
   const text = String(msg.body ?? '').trim();
   // WhatsApp announces our own send before sendMessage() returns its id: match it by text.
   if (fromMe && s.sending.get(`${chatJid}\n${text}`)) return;
-  const body = text || (msg.hasMedia || msg.type !== 'chat' ? mediaPlaceholder(msg.type) : '');
+  const body = messageText({ type: msg.type, hasMedia: msg.hasMedia, body: text });
   if (!body) return skip('empty');
   const { number, name } = await contactOf(s, msg, chatJid, fromMe);
   if (!fromMe && number && number === s.selfNumber) return skip('from this number');
   log('message project', s.pid, fromMe ? '(sent from phone)' : '(received)', kind, msg.type);
-  await notify({
+  await outbox.add({
     type: 'message',
     project_id: Number(s.pid),
     id: msg.id?._serialized ? String(msg.id._serialized).slice(0, 250) : null,
     chat: chatJid.slice(0, 128),
     number: number.slice(0, 20),
     name: fromMe ? '' : name.slice(0, 200),
-    text: body.slice(0, 4000),
+    text: body,
     from_me: fromMe,
     at_ms: Number(msg.timestamp) ? Number(msg.timestamp) * 1000 : Date.now(),
   });
@@ -560,6 +574,7 @@ const server = createServer(async (req, res) => {
 
 server.listen(PORT, '0.0.0.0', () => {
   log(`whatsapp service on :${PORT}`);
+  outbox.load();
   restoreSessions();
 });
 

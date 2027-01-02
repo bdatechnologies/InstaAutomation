@@ -13,6 +13,7 @@ spaces messages out before each send.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -61,6 +62,19 @@ class WhatsAppError(Exception):
     """The WhatsApp service is unreachable or refused (message is safe to show to the team)."""
 
 
+class WhatsAppUnsure(WhatsAppError):
+    """No answer came back: the message may have gone out or not."""
+
+
+MAX_TEXT = 4000  # one message sent from here
+MAX_TEXT_IN = 8000
+
+
+def shortened(text: str) -> str:
+    """An automatic message that fits. What the Inbox shows is then what they really got."""
+    return text if len(text) <= MAX_TEXT else text[: MAX_TEXT - 1].rstrip() + "…"
+
+
 # --- Settings stored on the project -------------------------------------------------------------
 
 
@@ -75,6 +89,11 @@ def is_linked(project: Project) -> bool:
 def bot_enabled(project: Project) -> bool:
     s = wa_settings(project)
     return bool(s.get("bot_enabled", True)) and not s.get("paused")
+
+
+def paused(project: Project) -> bool:
+    """"Pause automatic replies": the bot, the rules and the automations send nothing."""
+    return bool(wa_settings(project).get("paused"))
 
 
 def limit_on_day(day: int) -> int:
@@ -253,8 +272,14 @@ async def _call(
     try:
         async with _client() as client:
             res = await client.request(method, path, json=json, timeout=timeout)
-    except httpx.HTTPError as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
         raise WhatsAppError("The WhatsApp service isn't reachable right now. Try again.") from exc
+    except httpx.HTTPError as exc:
+        raise WhatsAppUnsure(
+            "WhatsApp didn't answer in time. Look at the chat on the phone before trying again."
+            if path.endswith("/send")
+            else "The WhatsApp service isn't reachable right now. Try again."
+        ) from exc
     if res.status_code != 200:
         raise WhatsAppError(f"The WhatsApp service answered {res.status_code}.")
     data: dict[str, Any] = res.json()
@@ -292,15 +317,23 @@ async def send_text(
         raise WhatsAppError("This contact has no WhatsApp chat to reply to.")
     if not is_linked(project):
         raise WhatsAppError("WhatsApp is not connected. Connect it in Settings → Channels.")
+    if len(text) > MAX_TEXT:
+        raise WhatsAppError(
+            f"A WhatsApp message can have up to {MAX_TEXT:,} characters. Send it in parts."
+        )
     if not await take_send_slot(db, project, now_ms):
         raise WhatsAppError(
             f"Today's WhatsApp limit ({await daily_limit(db, project, now_ms)} messages) is reached. It "
             "protects your number from being flagged as spam. Reply from the phone, or wait "
             "until tomorrow."
         )
-    data = await _call(
-        "POST", f"/sessions/{project.id}/send", {"chat": chat, "text": text[:4000]}
-    )
+    try:
+        data = await _call("POST", f"/sessions/{project.id}/send", {"chat": chat, "text": text})
+    except WhatsAppUnsure:
+        raise  # it may have gone out, so it counts
+    except WhatsAppError:
+        await get_redis().decr(_day_key(project.id, now_ms))
+        raise
     if not data.get("ok"):
         await get_redis().decr(_day_key(project.id, now_ms))  # not sent: give the slot back
         raise WhatsAppError(str(data.get("reason") or "WhatsApp didn't send the message."))
@@ -396,6 +429,36 @@ def subscriber_id_for(number: str, chat: str) -> str:
     return f"{SUBSCRIBER_PREFIX}{key}"[:128]
 
 
+async def find_contact(
+    db: AsyncSession, project: Project, number: str, chat: str
+) -> Lead | None:
+    """The contact of this WhatsApp chat. A chat with a hidden number ("...@lid") sometimes comes
+    without the real one: then it is found by the chat, or one person would become two."""
+    lead = await db.scalar(
+        select(Lead).where(
+            Lead.project_id == project.id, Lead.subscriber_id == subscriber_id_for(number, chat)
+        )
+    )
+    if lead is None and chat.endswith("@lid"):
+        lead = await db.scalar(
+            select(Lead)
+            .where(
+                Lead.project_id == project.id,
+                Lead.channel == "whatsapp",
+                Lead.metadata_json["wa_chat"].as_string() == chat,
+            )
+            .order_by(Lead.created_at)
+            .limit(1)
+        )
+    return lead
+
+
+def real_number(number: str, chat: str) -> str:
+    """The phone number, unless it is only the inside id of a hidden-number chat."""
+    clean = "".join(ch for ch in number if ch.isdigit())[:20]
+    return "" if chat.endswith("@lid") and clean == chat.split("@", 1)[0] else clean
+
+
 # --- Profile photos -------------------------------------------------------------------------
 
 PHOTO_BATCH = 50
@@ -403,11 +466,8 @@ PHOTO_BATCH = 50
 
 async def save_photo(db: AsyncSession, project: Project, event: dict[str, Any]) -> bool:
     """A contact's WhatsApp photo arrived. Returns True if the chat's photo changed."""
-    number = "".join(ch for ch in str(event.get("number") or "") if ch.isdigit())[:20]
-    subscriber_id = subscriber_id_for(number, str(event.get("chat") or ""))
-    lead = await db.scalar(
-        select(Lead).where(Lead.project_id == project.id, Lead.subscriber_id == subscriber_id)
-    )
+    chat = str(event.get("chat") or "")
+    lead = await find_contact(db, project, real_number(str(event.get("number") or ""), chat), chat)
     if lead is None:
         return False
     return await contact_photo.save_contact_photo(
@@ -442,28 +502,33 @@ async def request_missing_photos(db: AsyncSession, project: Project) -> int:
     return len(chats)
 
 
+# How the service names what it can't pass on (whatsapp/lib.mjs), before any caption.
+_MEDIA = re.compile(r"^\(Sent [^()\n]{1,60} on WhatsApp\. [^()\n]{1,80} to see it\.\)")
+
+
 async def import_message(
     db: AsyncSession, project: Project, event: dict[str, Any]
 ) -> tuple[Lead, str] | None:
     """Save one WhatsApp message. Returns (lead, text) when the bot may answer it."""
+    from app.services.bot.respond import flag_if_unanswered
+
     mid = str(event.get("id") or "")[:256] or None
     if mid:
         dup = await db.scalar(
             select(Message.id).where(Message.project_id == project.id, Message.mid == mid)
         )
         if dup is not None:
+            await flag_if_unanswered(db, project, str(mid))
             return None
     chat = str(event.get("chat") or "")
-    number = "".join(ch for ch in str(event.get("number") or "") if ch.isdigit())[:20]
-    text = str(event.get("text") or "").strip()[:4000]
+    number = real_number(str(event.get("number") or ""), chat)
+    text = str(event.get("text") or "").strip()[:MAX_TEXT_IN]
     if not chat or not text:
         return None
     from_me = bool(event.get("from_me"))
     now_ms = int(time.time() * 1000)
-    subscriber_id = subscriber_id_for(number, chat)
-    lead = await db.scalar(
-        select(Lead).where(Lead.project_id == project.id, Lead.subscriber_id == subscriber_id)
-    )
+    lead = await find_contact(db, project, number, chat)
+    subscriber_id = lead.subscriber_id if lead else subscriber_id_for(number, chat)
     if from_me:
         # Typed on the phone itself. Only kept for chats a customer started here (never for
         # friends and family the owner messages first), and it pauses the bot like any reply.
@@ -539,9 +604,9 @@ async def import_message(
             created_at_ms=now_ms,
         )
     )
-    is_media_only = text.startswith("(Sent ") and text.endswith("to see it.)")
-    if is_media_only or lead.status == "paused":
-        lead.needs_human = True  # a photo or voice note, or the bot is paused here
+    has_media = _MEDIA.match(text) is not None
+    if has_media or lead.status == "paused":
+        lead.needs_human = True  # a photo or voice note (we can't see it), or the bot is paused
     await db.commit()
     await publish_inbox_event(
         project.id,
@@ -553,7 +618,7 @@ async def import_message(
         await publish_status(lead)
     if ticket_changed is not None:
         await ticket_svc.publish(ticket_changed)
-    if is_media_only or lead.status != "active" or meta.get("wa_known"):
+    if has_media or lead.status != "active" or meta.get("wa_known"):
         return None
 
     from app.services.chatbot_rules import apply_chatbot_rules

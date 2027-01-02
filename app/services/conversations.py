@@ -4,16 +4,19 @@ Like Intercom: a conversation is Open until someone closes or snoozes it. A new 
 the contact reopens it, and a snooze ends on its own when its time is up.
 """
 
+import uuid
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import case, delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.live import tell_after_commit
 from app.core.redis import publish_inbox_event
 from app.models.lead import Lead, LeadTag
 from app.models.message import Message
+from app.models.notification import Notification
 
 OPEN = "open"
 SNOOZED = "snoozed"
@@ -200,18 +203,177 @@ async def wake_snoozed(db: AsyncSession, now_ms: int) -> int:
     return len(due)
 
 
-async def delete_conversation(db: AsyncSession, project_id: int, subscriber_id: str) -> list[str]:
-    """Permanently delete a contact's conversation: the contact, messages and tags.
+async def _forget_person(db: AsyncSession, project_id: int, lead: Lead) -> None:
+    """Take a person out of the records that have to stay, so nothing leads back to them.
+
+    The rows are kept on purpose: without its row a short link they were sent stops working, an
+    Instagram comment counts as new (and the bot writes to them again), and reports lose numbers.
+    """
+    from app.models.comment import CommentEvent
+    from app.models.flow import Flow, FlowSend
+    from app.models.knowledge import BotReplyLog
+    from app.models.link import LinkClick, TrackedLink
+
+    sid = lead.subscriber_id
+    nobody = f"deleted:{uuid.uuid4().hex}"
+    codes = list(
+        (
+            await db.scalars(
+                select(TrackedLink.code).where(
+                    TrackedLink.project_id == project_id, TrackedLink.subscriber_id == sid
+                )
+            )
+        ).all()
+    )
+    if codes:  # clicks can only be there with a link
+        await db.execute(
+            update(LinkClick)
+            .where(LinkClick.code.in_(codes))
+            .values(subscriber_id=nobody, user_agent=None)
+        )
+        await db.execute(
+            update(TrackedLink).where(TrackedLink.code.in_(codes)).values(subscriber_id=nobody)
+        )
+    if lead.channel == "instagram":
+        await db.execute(
+            update(CommentEvent)
+            .where(CommentEvent.project_id == project_id, CommentEvent.subscriber_id == sid)
+            .values(
+                subscriber_id=nobody,
+                username=None,
+                text="",
+                error=None,
+                # One still waiting for its turn must not be answered any more.
+                status=case(
+                    (CommentEvent.status == "queued", "ignored"), else_=CommentEvent.status
+                ),
+            )
+        )
+    await db.execute(
+        update(FlowSend)
+        .where(
+            FlowSend.subscriber_id == sid,
+            FlowSend.flow_id.in_(select(Flow.id).where(Flow.project_id == project_id)),
+        )
+        .values(subscriber_id=nobody, mid=None)
+        .execution_options(synchronize_session=False)
+    )
+    await db.execute(
+        update(BotReplyLog)
+        .where(BotReplyLog.project_id == project_id, BotReplyLog.subscriber_id == sid)
+        .values(subscriber_id=nobody)
+    )
+
+
+async def _unmerge(db: AsyncSession, project_id: int, lead: Lead) -> None:
+    """This chat goes away: no other chat may still say it is merged with it."""
+    meta = lead.metadata_json or {}
+    others = [*(meta.get("merged_from") or []), meta.get("merged_into")]
+    for other in (
+        await db.scalars(
+            select(Lead).where(
+                Lead.project_id == project_id,
+                Lead.subscriber_id.in_([s for s in others if isinstance(s, str)]),
+            )
+        )
+    ).all():
+        kept = dict(other.metadata_json or {})
+        if kept.get("merged_into") == lead.subscriber_id:
+            kept.pop("merged_into")
+        if lead.subscriber_id in (kept.get("merged_from") or []):
+            kept["merged_from"] = [s for s in kept["merged_from"] if s != lead.subscriber_id]
+        other.metadata_json = kept
+
+
+# What an attachment can be besides a file: these stay when the files of a message go.
+_NOT_FILES = {"source", "actions", "article", "ticket", "ask_file"}
+
+
+async def delete_files(db: AsyncSession, lead: Lead, message: Message) -> list[str] | None:
+    """Permanently delete the photos and files of one message. Its words stay; a message that was
+    only a file goes completely, also from the pins and stars. Both sides see it at once.
+    The caller has locked the contact.
+
+    Returns the Cloudinary links for schedule_media_cleanup, or None if it holds no file."""
+    from app.services.media.cleanup import files_of_message, forget_cached
+
+    files = [
+        a
+        for a in message.attachments or []
+        if isinstance(a, dict)
+        and a.get("type") not in _NOT_FILES
+        and (a.get("url") or (a.get("payload") or {}).get("url"))
+    ]
+    if not files:
+        return None
+    media_urls = await files_of_message(db, message)
+    if message.mid:
+        await forget_cached(db, [message.mid])
+    left = [a for a in message.attachments if a not in files]
+    gone = not (message.text or "").strip() and not left
+    data = {
+        "message_id": message.id,
+        "gone": gone,
+        "attachments": left,
+        "at_ms": message.created_at_ms,
+        "files": [
+            {
+                "type": a.get("type"),
+                "url": a.get("url") or (a.get("payload") or {}).get("url"),
+                "ask": a.get("ask"),
+            }
+            for a in files
+        ],
+    }
+    if gone:
+        await db.delete(message)
+        meta = dict(lead.metadata_json or {})
+        for kept in ("pinned_messages", "starred_messages"):
+            if meta.get(kept):
+                meta[kept] = [k for k in meta[kept] if k.get("message_id") != data["message_id"]]
+        lead.metadata_json = meta
+    else:
+        message.attachments = left
+    chats = {lead.subscriber_id, message.subscriber_id}  # a merged chat: its visitor sees it too
+    project_id = lead.project_id
+    await db.commit()
+    for chat in chats:
+        # In merged chats the other visitor must never get this one's links.
+        shown = data if chat == message.subscriber_id else {**data, "files": []}
+        await publish_inbox_event(project_id, chat, "files.deleted", shown)
+    return media_urls
+
+
+async def delete_conversation(
+    db: AsyncSession, project_id: int, subscriber_id: str, *, with_merged: bool = False
+) -> list[str]:
+    """Permanently delete a contact's conversation: the contact, messages, tickets, tags and the
+    team's notifications about it. `with_merged` (for the team) also deletes the chats merged
+    into it, as they show as one. A visitor deleting their own chat never deletes another one.
 
     Returns the chat's Cloudinary file links: pass them to schedule_media_cleanup, which
     deletes the ones nothing else uses any more.
     """
     from app.services.media.cleanup import conversation_media, forget_cached
 
-    media_urls, mids = await conversation_media(db, project_id, subscriber_id)
     lead = await db.scalar(
         select(Lead).where(Lead.project_id == project_id, Lead.subscriber_id == subscriber_id)
     )
+    merged_urls: list[str] = []
+    if lead is not None and with_merged:
+        for other in list((lead.metadata_json or {}).get("merged_from") or []):
+            merged_urls += await delete_conversation(db, project_id, str(other))
+    media_urls, mids = await conversation_media(db, project_id, subscriber_id)
+    media_urls += merged_urls
+    if lead is not None:
+        await _unmerge(db, project_id, lead)
+        await _forget_person(db, project_id, lead)
+    await db.execute(
+        delete(Notification).where(
+            Notification.project_id == project_id, Notification.subscriber_id == subscriber_id
+        )
+    )
+    tell_after_commit(db, "bell.read")
     photo_copy = (lead.metadata_json or {}).get("photo_copy_url") if lead is not None else None
     if photo_copy:
         media_urls.append(str(photo_copy))  # our copy of their profile photo
@@ -253,7 +415,3 @@ async def delete_conversation(db: AsyncSession, project_id: int, subscriber_id: 
     return media_urls
 
 
-async def schedule_media_cleanup(pool: Any, urls: list[str]) -> None:
-    """Delete unused files from Cloudinary in the background (the worker re-checks usage)."""
-    if pool is not None and urls:
-        await pool.enqueue_job("delete_media_job", urls)

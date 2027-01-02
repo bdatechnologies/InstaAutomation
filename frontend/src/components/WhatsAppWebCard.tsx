@@ -56,10 +56,13 @@ const WORKING = new Set(['starting', 'qr', 'code', 'connecting']);
 export function WhatsAppWebCard({
   onLinkedChange,
   activity,
+  limits,
 }: {
   onLinkedChange?: (linked: boolean) => void;
   /** The live graph shown while a number is linked. */
   activity?: ReactNode;
+  /** How often the bot answers, shown under the daily limit. */
+  limits?: ReactNode;
 }) {
   const [state, setState] = useState<WhatsAppState | null>(null);
   const [open, setOpen] = useState(false);
@@ -194,6 +197,7 @@ export function WhatsAppWebCard({
       {linked && state && (
         <div className="space-y-3.5 pt-4 border-t border-white/[0.06]">
           <DailyLimit state={state} onChange={setState} />
+          {limits}
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-[13px] text-zinc-100">Bot answers first</div>

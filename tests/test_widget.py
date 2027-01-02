@@ -1236,3 +1236,49 @@ def test_privacy_link_is_cleaned(raw: Any, clean: str) -> None:
     from app.services.chat_settings import clean_privacy_url
 
     assert clean_privacy_url(raw) == clean
+
+
+async def test_unread_replies_in_the_visitors_other_chats(
+    api_client: AsyncClient, site_project: Project, db_session: AsyncSession,
+    fake_redis: fakeredis.aioredis.FakeRedis,
+) -> None:
+    async def _write(token: str, text: str) -> None:
+        r = await api_client.post(
+            "/api/widget/messages", json={"token": token, "text": text}, headers={"Origin": SITE}
+        )
+        assert r.status_code == 200
+
+    async def _unread(*tokens: str) -> dict[str, Any]:
+        r = await api_client.post(
+            "/api/widget/unread", json={"tokens": list(tokens)}, headers={"Origin": SITE}
+        )
+        assert r.status_code == 200
+        return {c["token"]: [m["text"] for m in c["replies"]] for c in r.json()["chats"]}
+
+    first, second = await _session(api_client), await _session(api_client)
+    a, b = first["token"], second["token"]
+    assert first["seen_at_ms"] == 0
+    assert await _unread(a, b) == {}  # nothing written yet
+    await _write(a, "hello")
+    await _write(b, "hi")
+    leads = (await db_session.scalars(select(Lead).order_by(Lead.subscriber_id))).all()
+    at = max(lead.last_inbound_at or 0 for lead in leads)
+    who = f"web:{first['visitor_id']}"
+    db_session.add_all([
+        Message(project_id=site_project.id, subscriber_id=who, role=role, text=text, created_at_ms=at + i)
+        for i, (role, text) in enumerate([("bot", "one"), ("lead", "mine"), ("agent", "two")], 1)
+    ])
+    await db_session.commit()
+    assert await _unread(a, b) == {a: ["one", "two"], b: []}
+    # Read up to the first: only the second is left, here and when the chat itself loads.
+    await api_client.post(
+        "/api/widget/seen", json={"token": a, "at_ms": at + 1}, headers={"Origin": SITE}
+    )
+    assert await _unread(a) == {a: ["two"]}
+    assert (await _session(api_client, a))["seen_at_ms"] == at + 1
+    # Only with the chat's own token, and only from the project's website.
+    assert await _unread(a, "made-up") == {a: ["two"]}
+    bad = await api_client.post(
+        "/api/widget/unread", json={"tokens": [a]}, headers={"Origin": "https://evil.example"}
+    )
+    assert bad.status_code == 403

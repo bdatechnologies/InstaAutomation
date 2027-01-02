@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useAi } from '../aiSwitches';
 import { tryApi as api, jsonBody, problemText as errorText } from '../api';
+import { readWork, useKeepOnLeave, workKey } from '../keptWork';
 import { FormattedText } from './FormattedText';
 import { HoverTips } from './HoverTips';
 import OverlayScrollbar from './OverlayScrollbar';
@@ -79,13 +80,27 @@ const MAX_RULE = 300;
 
 /* ------------------------------------------------------------------------------------------- */
 
-export function BotRulesCard({ onReady }: { /** The rules are in, or won't come. */ onReady: () => void }) {
+/** Rules typed but not saved: a new one, and the change of one that is there. */
+interface KeptRules {
+  draft: string;
+  editingId: string | null;
+  editText: string;
+}
+
+export function BotRulesCard({ projectId, onReady }: { projectId: number; /** The rules are in, or won't come. */ onReady: () => void }) {
   const ai = useAi();
   const [rules, setRules] = useState<Rule[] | null>(null);
   const [maxRules, setMaxRules] = useState(30);
-  const [draft, setDraft] = useState('');
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editText, setEditText] = useState('');
+  const [kept] = useState(() => readWork<KeptRules>(workKey('rules', projectId)));
+  const [draft, setDraft] = useState(kept?.draft ?? '');
+  const [editingId, setEditingId] = useState<string | null>(kept?.editingId ?? null);
+  const [editText, setEditText] = useState(kept?.editText ?? '');
+  const whileSaving = useKeepOnLeave<KeptRules>(workKey('rules', projectId), () => {
+    const was = latest.current?.find((r) => r.id === editingId)?.text;
+    const editing = editingId !== null && editText.trim() !== '' && editText.trim() !== was;
+    if (!draft.trim() && !editing) return null;
+    return { draft, editingId: editing ? editingId : null, editText: editing ? editText : '' };
+  });
   const [checks, setChecks] = useState<Record<string, RuleCheck>>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -100,10 +115,15 @@ export function BotRulesCard({ onReady }: { /** The rules are in, or won't come.
     if (res.ok) {
       const data = await res.json();
       setRules(data.rules);
+      // The rule being changed was deleted meanwhile: its text goes to the box for a new one.
+      if (kept?.editingId && !data.rules.some((r: Rule) => r.id === kept.editingId)) {
+        setEditingId(null);
+        setDraft((d) => d || kept.editText);
+      }
       setMaxRules(data.max_rules ?? 30);
     }
     onReady();
-  }, [onReady]);
+  }, [onReady, kept]);
   useEffect(() => {
     void load();
   }, [load]);
@@ -144,26 +164,28 @@ export function BotRulesCard({ onReady }: { /** The rules are in, or won't come.
     }
   };
 
-  const add = async (text: string) => {
+  const add = async (text: string): Promise<boolean> => {
     const clean = text.trim();
-    if (!clean || !rules) return;
+    if (!clean || !rules) return false;
     const saved = await save([...rules, { id: '', text: clean, enabled: true }]);
-    if (!saved) return;
+    if (!saved) return false;
     setDraft('');
     void check(saved[saved.length - 1]);
     // It joins at the end: bring that into view.
     window.setTimeout(() => listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: 'smooth' }), 50);
+    return true;
   };
 
-  const saveEdit = async () => {
-    if (!rules || !editingId) return;
+  const saveEdit = async (): Promise<boolean> => {
+    if (!rules || !editingId) return false;
     const clean = editText.trim();
-    if (!clean) return;
+    if (!clean) return false;
     const saved = await save(rules.map((r) => (r.id === editingId ? { ...r, text: clean } : r)));
-    if (!saved) return;
+    if (!saved) return false;
     const rule = saved.find((r) => r.id === editingId);
     setEditingId(null);
     if (rule) void check(rule);
+    return true;
   };
 
   const remove = async (id: string) => {
@@ -258,7 +280,7 @@ export function BotRulesCard({ onReady }: { /** The rules are in, or won't come.
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' && !e.shiftKey) {
                               e.preventDefault();
-                              void saveEdit();
+                              void whileSaving(saveEdit);
                             }
                             if (e.key === 'Escape') setEditingId(null);
                           }}
@@ -269,7 +291,7 @@ export function BotRulesCard({ onReady }: { /** The rules are in, or won't come.
                           </button>
                           <button
                             type="button"
-                            onClick={() => void saveEdit()}
+                            onClick={() => void whileSaving(saveEdit)}
                             disabled={saving || !editText.trim()}
                             className={primaryBtn}
                           >
@@ -377,7 +399,7 @@ export function BotRulesCard({ onReady }: { /** The rules are in, or won't come.
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                void add(draft);
+                void whileSaving(() => add(draft));
               }}
               className="flex flex-col sm:flex-row gap-2"
             >
@@ -396,7 +418,7 @@ export function BotRulesCard({ onReady }: { /** The rules are in, or won't come.
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
-                    void add(draft);
+                    void whileSaving(() => add(draft));
                   }
                 }}
               />
@@ -493,9 +515,14 @@ type Filter = 'all' | 'answered' | 'handoff';
 
 const answered = (r: BatchResult) => r.kind === 'answer' || r.kind === 'greeting';
 
-export function BatchTestCard() {
+export function BatchTestCard({ projectId }: { projectId: number }) {
   const ai = useAi();
-  const [text, setText] = useState('');
+  const [kept] = useState(() => readWork<string>(workKey('test-list', projectId)));
+  const [text, setText] = useState(kept ?? '');
+  const saved = useRef<string | null>(null); // the list as the server has it; null: not loaded yet
+  useKeepOnLeave<string>(workKey('test-list', projectId), () =>
+    text.trim() && text !== saved.current && (saved.current !== null || kept !== null) ? text : null,
+  );
   const [maxQuestions, setMaxQuestions] = useState(30);
   const [run, setRun] = useState<BatchRun | null>(null);
   const [starting, setStarting] = useState(false);
@@ -531,7 +558,8 @@ export function BatchTestCard() {
       const res = await api('/api/knowledge/guidance');
       if (res.ok) {
         const data = await res.json();
-        setText((data.test_questions ?? []).join('\n'));
+        saved.current = (data.test_questions ?? []).join('\n');
+        if (kept === null) setText(saved.current ?? '');
         setMaxQuestions(data.max_questions ?? 30);
       }
     })();
@@ -539,7 +567,7 @@ export function BatchTestCard() {
     return () => {
       if (timer.current) window.clearTimeout(timer.current);
     };
-  }, [poll]);
+  }, [poll, kept]);
 
   const start = async () => {
     if (!unique.length || tooMany) return;
@@ -553,6 +581,7 @@ export function BatchTestCard() {
       setError(await errorText(res));
       return;
     }
+    saved.current = text;
     setRun((await res.json()).run);
     if (timer.current) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => void poll(), 1500);

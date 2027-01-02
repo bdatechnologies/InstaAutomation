@@ -22,6 +22,7 @@ from tests.test_bot import (  # noqa: F401 - fixtures
     NOW_MS,
     _project,
     _qa,
+    arq_pool,
     fake_embedder,
     gemini_key,
 )
@@ -273,7 +274,7 @@ async def test_only_a_page_that_opens_is_shown_as_the_source(
 
 
 async def test_paused_chat_shows_no_dots_and_waits_for_a_person(
-    api_client: AsyncClient, db_session: AsyncSession
+    api_client: AsyncClient, db_session: AsyncSession, arq_pool: Any  # noqa: F811
 ) -> None:
     site = {"Origin": "https://shop.in"}
     await _project(db_session, widget_key="k1", widget_origins=["https://shop.in"])

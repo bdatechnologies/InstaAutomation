@@ -248,7 +248,10 @@ async function sendSelfPhoto(s) {
   s.selfPhotoAt = Date.now();
   try {
     const url = await s.client.getProfilePicUrl(own);
-    if (url) await notify({ type: 'self_photo', project_id: Number(s.pid), url: String(url) });
+    const me = await s.client.getContactById(own).catch(() => null);
+    const name = String(me?.pushname || s.client.info?.pushname || '').trim();
+    log('own photo project', s.pid, url ? 'found' : 'none');
+    await notify({ type: 'self_photo', project_id: Number(s.pid), url: String(url || ''), name: name.slice(0, 120) });
   } catch (err) {
     s.selfPhotoAt = 0; // a hiccup: again with the next message from the phone
     log('own photo lookup failed project', s.pid, String(err?.message || err).slice(0, 120));
@@ -267,7 +270,8 @@ async function sendPhotos(s, chats) {
 
 // --- Photos, videos, voice notes and files -------------------------------------------------------
 
-const MEDIA_TRIES = 4;
+const MEDIA_TRIES = 2; // in a row; then again after each of these waits
+const MEDIA_LATER_MS = [15_000, 60_000, 5 * 60_000, 30 * 60_000, 2 * 3_600_000];
 
 async function mediaApi(s, id, query = {}, body = undefined) {
   const q = new URLSearchParams({ project_id: s.pid, id, ...query });
@@ -290,10 +294,11 @@ const within = (promise, ms) => {
 };
 
 /** The file of a message the API has saved. If it can't be had, the note in the chat stays. */
-async function sendFile(s, msg) {
+async function sendFile(s, msg, round = 0) {
   const id = String(msg.id?._serialized || '').slice(0, 250);
   if (!id || !isFile(msg.type)) return;
-  if (msg._data?.isViewOnce) return; // meant to be seen once, on the phone: never kept
+  // Meant to be seen once, on the phone: never kept.
+  if (msg._data?.isViewOnce) return log('view once, not fetched project', s.pid);
   const tooBig = (size) => {
     if (!(size > MAX_MEDIA_BYTES)) return false;
     log('file too big, not fetched project', s.pid, msg.type, Math.round(size / 1024 / 1024), 'MB');
@@ -302,39 +307,51 @@ async function sendFile(s, msg) {
   if (tooBig(Number(msg._data?.size))) return;
   const client = s.client;
   let file = null;
+  let why = '';
   for (let attempt = 0; attempt < MEDIA_TRIES; attempt += 1) {
     // One just sent from the phone may still be on its way to WhatsApp's servers.
     if (attempt) await new Promise((r) => setTimeout(r, 2000 * 2 ** attempt));
     if (!client || s.client !== client) return;
     try {
       // Asked first: chats that aren't in the Inbox (family, friends) are never downloaded.
-      if (!file && !(await mediaApi(s, id)).wanted) return;
+      if (!file && !(await mediaApi(s, id)).wanted) return log('file not wanted project', s.pid, msg.type);
       if (!file && !msg.hasMedia) msg = (await within(client.getMessageById(id), 30_000)) || msg;
       file ||= await within(msg.downloadMedia(), 60_000);
       if (!file?.data) {
         file = null;
+        why = `WhatsApp gave nothing (${msg.hasMedia ? 'has a file' : 'no file yet'})`;
         continue;
       }
       const bytes = Buffer.from(file.data, 'base64');
       if (tooBig(bytes.length)) return;
       const { saved } = await mediaApi(
-        s, id, { mime: String(file.mimetype || ''), name: String(file.filename || '').slice(0, 200) }, bytes,
+        s, id, { mime: String(file.mimetype || ''), name: String(file.filename || msg._data?.filename || '').slice(0, 200) }, bytes,
       );
       log('file project', s.pid, msg.type, saved ? 'saved' : 'not kept');
       return;
     } catch (err) {
-      log('file failed project', s.pid, msg.type, String(err?.message || err).slice(0, 120));
-      if (err?.status >= 400 && err.status < 500) return; // asking again can't help
+      why = String(err?.message || err).slice(0, 120);
+      if (err?.status >= 400 && err.status < 500) return log('file refused project', s.pid, msg.type, why);
     }
+  }
+  const wait = MEDIA_LATER_MS[round];
+  log('file failed project', s.pid, msg.type, why, wait ? `again in ${wait / 1000} s` : 'given up');
+  // Not in the queue meanwhile: the next photos don't wait for this one.
+  if (wait) {
+    setTimeout(() => {
+      if (s.client !== client) return;
+      // No answer: the message we have, so the later tries still come.
+      queueFile(s, async () => (await within(client.getMessageById(id), 30_000).catch(() => null)) || msg, round + 1);
+    }, wait);
   }
 }
 
 /** One after the other, so ten photos at once don't fill this small server's memory. */
-function queueFile(s, get) {
+function queueFile(s, get, round = 0) {
   s.files = s.files
     .then(async () => {
       const msg = await get();
-      if (msg) await sendFile(s, msg);
+      if (msg) await sendFile(s, msg, round);
     })
     .catch((e) => log('file failed', String(e?.message || e).slice(0, 120)));
 }
@@ -350,7 +367,7 @@ async function relay(s, msg, fromMe) {
   const text = String(msg.body ?? '').trim();
   // WhatsApp announces our own send before sendMessage() returns its id: match it by text.
   if (fromMe && s.sending.get(`${chatJid}\n${text}`)) return;
-  const body = messageText({ type: msg.type, hasMedia: msg.hasMedia, body: text });
+  const body = messageText({ type: msg.type, hasMedia: msg.hasMedia, body: text, location: { ...msg._data, place: msg.location?.description }, cards: msg.vCards });
   if (!body) return skip('empty');
   const { number, name } = await contactOf(s, msg, chatJid, fromMe);
   if (!fromMe && number && number === s.selfNumber) return skip('from this number');

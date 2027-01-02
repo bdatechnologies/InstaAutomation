@@ -68,7 +68,7 @@ before(async () => {
         return res.end(JSON.stringify(req.method === 'POST' ? { saved: true } : { wanted: wanted(q.id) }));
       }
       const event = JSON.parse(raw);
-      if (event.type === 'self_photo') selfPhotos.push(event.url);
+      if (event.type === 'self_photo') selfPhotos.push(event);
       const code = event.type === 'message' ? answer(event) : 200;
       if (event.type === 'message' && code === 200) events.push(event);
       res.writeHead(code).end('{}');
@@ -126,6 +126,7 @@ test('a message the API can never accept does not hold up the next one', async (
 });
 
 test('a photo with words under it says there is a photo', async () => {
+  wanted = () => false; // only the words matter here
   receive({ id: 'd1', type: 'image', hasMedia: true, body: 'this one is broken' });
   await until(() => events.length === 1, 'arrived');
   assert.match(texts()[0], /^\(Sent a photo on WhatsApp\..*to see it\.\)\n\nthis one is broken$/);
@@ -213,9 +214,9 @@ test('a photo from the Inbox goes out as a photo, and is not reported back', asy
     sendFile({ url: `${STORE}/raw/upload/v1/b.pdf`, name: 'Bill.pdf', text: '' }),
   ]);
   assert.ok(a.ok && b.ok && a.id && b.id);
-  assert.deepEqual(sent.map((m) => [m.mimetype, m.text, m.filename, m.document]), [
-    ['image/jpeg', 'look', 'a.jpg', false],
+  assert.deepEqual(sent.map((m) => [m.mimetype, m.text, m.filename, m.document]).sort(), [
     ['application/pdf', '', 'Bill.pdf', true],
+    ['image/jpeg', 'look', 'a.jpg', false],
   ]);
   // One taken on the phone right then is still news.
   receive({ id: 'l1', type: 'image', hasMedia: true, file: jpeg('x'), fromMe: true, to: '919811112222@c.us' });
@@ -238,6 +239,14 @@ test('the photo of the linked number itself is passed on, once', async () => {
   receive({ id: 'm1', body: 'hi', fromMe: true, to: '919811112222@c.us' });
   await until(() => events.length === 1, 'arrived');
   await wait(150);
-  assert.equal(selfPhotos[0], 'https://pps.whatsapp.net/me.jpg');
+  assert.equal(selfPhotos[0].url, 'https://pps.whatsapp.net/me.jpg');
+  assert.equal(selfPhotos[0].name, 'Me Myself');
   assert.equal(selfPhotos.length, before);
+});
+
+test('a photo WhatsApp can not give for minutes still comes, and holds up no other', async () => {
+  receive({ id: 'n1', type: 'image', hasMedia: true, slow: 7, file: jpeg('much later') });
+  receive({ id: 'n2', type: 'image', hasMedia: true, file: jpeg('now') });
+  await until(() => files.length === 2, 'both photos');
+  assert.deepEqual(files.map((f) => f.id), ['n2', 'n1']);
 });

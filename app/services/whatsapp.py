@@ -38,7 +38,7 @@ from app.services.conversations import (
     reopen_on_message,
 )
 from app.services.media import contact_photo
-from app.services.media.attachments import AttachmentError, store_attachment
+from app.services.media.attachments import DOCUMENT_TYPES, AttachmentError, store_attachment
 from app.services.media.cleanup import delete_unused_media
 from app.services.project_lock import lock_project
 
@@ -379,17 +379,18 @@ async def apply_status(db: AsyncSession, project: Project, event: dict[str, Any]
             s["linked_at_ms"] = now_ms  # a new number starts its warm-up again
             s.pop("warm_shift", None)
             s.pop("max_per_day", None)
-        if s.get("self_number") != number:
-            s.pop("self_photo", None)  # someone else's face
-            s.pop("self_photo_key", None)
+        if s.get("phone_number", s.get("self_number")) != number:
+            for key in ("self_photo", "self_photo_key", "phone_name"):
+                s.pop(key, None)  # someone else's face
+        s["phone_number"] = number
         s["self_number"] = number
         s["self_name"] = str(event.get("self_name") or "")[:120]
+        if s["self_name"]:
+            s["phone_name"] = s["self_name"]
         s["error"] = ""
     elif status == "off":
         s.pop("self_number", None)
-        s.pop("self_name", None)
-        s.pop("self_photo", None)
-        s.pop("self_photo_key", None)
+        s.pop("self_name", None)  # phone_name and self_photo stay: old messages still show them
         s.pop("linked_at_ms", None)
         s.pop("warm_shift", None)
         s.pop("max_per_day", None)
@@ -404,6 +405,16 @@ async def apply_status(db: AsyncSession, project: Project, event: dict[str, Any]
     await db.commit()
     if old_photo and not s.get("self_photo"):
         await delete_unused_media(db, [old_photo])
+
+
+async def save_self_name(db: AsyncSession, project: Project, name: str) -> None:
+    """Right after linking WhatsApp may not know the account's own name yet: it comes later."""
+    await lock_project(db, project)
+    s = wa_settings(project)
+    if name and s.get("self_number") and s.get("phone_name") != name:
+        s["self_name"] = s["phone_name"] = name
+        project.whatsapp_settings = s
+    await db.commit()
 
 
 async def save_self_photo(db: AsyncSession, project: Project, url: str) -> bool:
@@ -432,7 +443,7 @@ def phone_sender(project: Project) -> dict[str, Any]:
     """Who sent a message typed on the phone itself: the linked WhatsApp account. Which teammate
     held the phone, WhatsApp doesn't say."""
     s = wa_settings(project)
-    name = str(s.get("self_name") or "").strip()
+    name = str(s.get("phone_name") or s.get("self_name") or "").strip()
     initials = "".join(part[0] for part in name.split()[:2]).upper()
     return {
         "name": f"{name} · Phone" if name else "Phone",
@@ -573,6 +584,10 @@ async def request_missing_photos(db: AsyncSession, project: Project) -> int:
 _MEDIA = re.compile(r"^\(Sent [^()\n]{1,60} on WhatsApp\. [^()\n]{1,80} to see it\.\)")
 
 
+# A location or contact, as whatsapp/lib.mjs writes it: for a person to answer, not the bot.
+_CARD = re.compile(r"^📍 (Live location \(where it started\)|Location)\n|^👤 Contacts?\n")
+
+
 # What can be fetched: a location or contact card has no file.
 _HAS_FILE = re.compile(r"^\(Sent a (photo|video|voice note|file|sticker) on WhatsApp\. ")
 MAX_MEDIA_BYTES = 15 * 1024 * 1024  # the same as in whatsapp/lib.mjs
@@ -580,6 +595,32 @@ CHAT_FILES_PER_DAY = 100  # one person can't fill the free storage
 PROJECT_FILES_PER_DAY = 500
 MEDIA_BATCH = 30
 MEDIA_DAYS = 7
+
+
+_DOCUMENT_MIMES = {
+    "application/pdf": "pdf",
+    "application/msword": "doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.ms-excel": "xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    "application/vnd.ms-powerpoint": "ppt",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+    "text/csv": "csv",
+    "text/plain": "txt",
+    "application/zip": "zip",
+    "application/x-zip-compressed": "zip",
+}
+
+
+def _document_name(name: str, words: str, mime: str) -> str:
+    """WhatsApp can hand over a PDF without its name. The words of such a message are the name;
+    otherwise what kind of file it is gives the ending, without which it would be refused."""
+    for known in (name, words if "\n" not in words else ""):
+        if "." in known and known.rsplit(".", 1)[-1].lower() in DOCUMENT_TYPES:
+            return known
+    ending = _DOCUMENT_MIMES.get(mime)
+    # A name with another ending (.exe) keeps it, and is refused.
+    return f"{name or 'Document'}.{ending}" if ending and "." not in name else name
 
 
 def _files_key(project_id: int, who: str) -> str:
@@ -612,6 +653,8 @@ async def save_media(
     if message is None or not content or "svg" in mime or "html" in mime:
         return False, []
     subscriber_id = message.subscriber_id
+    if not mime.startswith(("image/", "video/", "audio/")):
+        name = _document_name(name, _MEDIA.sub("", message.text).strip(), mime)
     await db.commit()  # the upload takes a while: hold nothing meanwhile
     try:
         stored = await store_attachment(
@@ -639,7 +682,8 @@ async def save_media(
     if name:
         file["name"] = stored["name"]
     message.attachments = [file]
-    message.text = _MEDIA.sub("", message.text).strip()
+    words = _MEDIA.sub("", message.text).strip()
+    message.text = "" if words == name else words  # the file shows its own name
     await db.commit()
     r = get_redis()
     for who in (subscriber_id, ""):
@@ -777,7 +821,7 @@ async def import_message(
             created_at_ms=now_ms,
         )
     )
-    has_media = _MEDIA.match(text) is not None
+    has_media = _MEDIA.match(text) is not None or _CARD.match(text) is not None
     if has_media or lead.status == "paused":
         lead.needs_human = True  # a photo or voice note (we can't see it), or the bot is paused
     await db.commit()

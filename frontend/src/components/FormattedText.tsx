@@ -5,8 +5,21 @@ import { FileText, Link2 } from 'lucide-react';
 // *italic*, `code`, [links](https://...) and bare https:// URLs. Built from React elements
 // (never raw HTML), so message text can't inject markup; links only allow http(s).
 
-const INLINE =
-  /(\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\[\d{1,2}\](?!\()|https?:\/\/[^\s<>()]+|\*[^*\s][^*\n]*\*|_[^_\s][^_\n]*_)/g;
+// "funnels.co.in" typed without https://. Only well-known endings, so "file.txt" or "ok.Thanks"
+// stay words; never the part of an email address. Limited lengths: a huge message can't freeze it.
+const BARE =
+  '(?:[a-z0-9][a-z0-9-]{0,50}\\.){1,5}(?:com|in|org|net|io|ai|co|app|dev|me|info|biz|shop|store|online|site|xyz|tech|cloud|page|link|live|edu|gov|uk|us|ca|au|ae|sg|eu|de)(?![\\w@-]|\\.\\w)(?:[\\/?#][^\\s<>"]*)?';
+
+/** Not the end of something longer, like the "shop.com" of an email address. */
+const standsAlone = (text: string, start: number) => start === 0 || !/[\w@./-]/.test(text[start - 1]);
+
+/** The address to open for a link as it was typed. */
+const hrefOf = (typed: string) => (/^https?:\/\//i.test(typed) ? typed : `https://${typed}`);
+
+const INLINE = new RegExp(
+  `(${/\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\[\d{1,2}\](?!\()|https?:\/\/[^\s<>()]+|\*[^*\s][^*\n]*\*|_[^_\s][^_\n]*_/.source}|${BARE})`,
+  'gi',
+);
 
 /** A help page the bot's answer came from; "[n]" in the text points at it. */
 export interface CitedSource {
@@ -95,6 +108,7 @@ function renderInline(text: string, keyPrefix: string, sources?: Map<number, Cit
   for (const match of text.matchAll(INLINE)) {
     const token = match[0];
     const start = match.index ?? 0;
+    if (/^[a-z0-9]/i.test(token) && !standsAlone(text, start)) continue;
     if (start > last) out.push(text.slice(last, start));
     const key = `${keyPrefix}-${i++}`;
     if (token.startsWith('**')) {
@@ -117,10 +131,10 @@ function renderInline(text: string, keyPrefix: string, sources?: Map<number, Cit
           {label}
         </a>,
       );
-    } else if (token.startsWith('http')) {
+    } else if (/^[a-z0-9]/i.test(token)) {
       const href = token.replace(/[.,!?;:]+$/, '');
       out.push(
-        <a key={key} href={href} target="_blank" rel="noopener noreferrer" className="underline text-sky-300 break-all">
+        <a key={key} href={hrefOf(href)} target="_blank" rel="noopener noreferrer" className="underline text-sky-300 break-all">
           {href}
         </a>,
       );
@@ -196,7 +210,7 @@ export function FormattedText({ text, sources }: { text: string; sources?: Cited
   return <>{blocks}</>;
 }
 
-const LINK = /\b(?:https?:\/\/|www\.)[^\s<>"]+/gi;
+const LINK = new RegExp(`\\b(?:https?:\\/\\/|www\\.)[^\\s<>"]+|${BARE}`, 'gi');
 
 /** A customer's own words, exactly as typed, with only the web addresses made clickable. */
 export function LinkedText({ text }: { text: string }) {
@@ -204,10 +218,11 @@ export function LinkedText({ text }: { text: string }) {
   let last = 0;
   for (const match of text.matchAll(LINK)) {
     const start = match.index ?? 0;
+    if (!standsAlone(text, start)) continue;
     let shown = match[0].replace(/[.,!?;:'*_~]+$/, '');
     // "(see https://a.com/x)": the bracket belongs to the sentence, unless the link opened it.
     while (shown.endsWith(')') && shown.split(')').length > shown.split('(').length) shown = shown.slice(0, -1);
-    const href = /^www\./i.test(shown) ? `https://${shown}` : shown;
+    const href = hrefOf(shown);
     if (!URL.canParse(href)) continue;
     out.push(
       text.slice(last, start),

@@ -71,6 +71,11 @@ async def test_the_old_photo_goes_when_it_changes_or_the_phone_does(
     assert storage["delete"].await_args.args[1] == ["https://cdn.test/1.jpg"]
     await db_session.refresh(wa_project)
     assert await cleanup.still_used(db_session, "https://cdn.test/2.jpg")
+    await _event(api_client, wa_project, type="self_photo", url="", name="Rudra")
+    await _event(api_client, wa_project, type="status", status="off")
+    await db_session.refresh(wa_project)
+    shown = wa.phone_sender(wa_project)  # disconnected: what was sent before keeps its face
+    assert (shown["name"], shown["avatar_url"]) == ("Rudra · Phone", "https://cdn.test/2.jpg")
     await _event(
         api_client, wa_project, type="status", status="linked", self_number="917700000000"
     )

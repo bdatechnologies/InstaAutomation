@@ -12,6 +12,7 @@ import {
   Workflow,
   type LucideIcon,
 } from 'lucide-react';
+import { FaceImg } from './FaceImg';
 import { BoneRows } from './Skeleton';
 import { api, TZ_OFFSET_MIN } from '../api';
 import { useLiveReload } from '../live';
@@ -42,6 +43,7 @@ interface OverviewThread {
   subscriber_id: string;
   username: string | null;
   first_name: string | null;
+  profile_pic_url?: string | null;
   channel?: string;
   /** A website chat that now goes on by email. */
   on_email?: boolean;
@@ -441,6 +443,7 @@ export function OverviewDashboard({
                       className={`relative w-9 h-9 rounded-full border flex items-center justify-center text-[12px] font-semibold shrink-0 ${avatarTint(t.subscriber_id)}`}
                     >
                       {initialsOf(t.username || t.first_name)}
+                      <FaceImg url={t.profile_pic_url} />
                       <ChannelDot channel={t.on_email && channelId(t.channel) === 'web' ? 'email' : channelId(t.channel)} />
                     </div>
                     <div className="flex-1 min-w-0">

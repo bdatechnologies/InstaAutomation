@@ -40,7 +40,9 @@ export function mediaPlaceholder(type) {
     document: 'a file',
     sticker: 'a sticker',
     location: 'a location',
+    live_location: 'a live location',
     vcard: 'a contact card',
+    multi_vcard: 'some contact cards',
   };
   return `(Sent ${kinds[type] || 'something'} on WhatsApp. Open WhatsApp on the phone to see it.)`;
 }
@@ -98,10 +100,38 @@ export function outgoingFile(rawUrl, name = '') {
 const CUT = '\n\n(Cut here. Open WhatsApp on the phone to read the rest.)';
 const MAX_TEXT = 7_900; // the API keeps 8,000
 
+/** A location as a map link. The API knows it by its first line: the bot doesn't answer it. */
+function locationText(type, { lat, lng, isLive, place } = {}) {
+  const known = typeof lat === 'number' && typeof lng === 'number' && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+  if (!known) return '';
+  const live = type === 'live_location' || Boolean(isLive);
+  const where = String(place ?? '').trim().slice(0, 300);
+  const link = `https://www.google.com/maps?q=${lat.toFixed(6)},${lng.toFixed(6)}`;
+  return [live ? '📍 Live location (where it started)' : '📍 Location', where, link].filter(Boolean).join('\n');
+}
+
+/** The names and numbers on contact cards. Like a location, for a person and not for the bot. */
+function contactsText(cards) {
+  const people = (Array.isArray(cards) ? cards : []).map((card) => {
+    const lines = String(card ?? '').replace(/\r?\n[ \t]/g, '').split(/\r?\n/); // long lines are folded
+    const all = (key) =>
+      lines
+        .filter((line) => new RegExp(`^(?:item\\d+\\.)?${key}[;:]`, 'i').test(line))
+        .map((line) => line.slice(line.indexOf(':') + 1).replace(/\\n/gi, ' ').replace(/\\(.)/g, '$1').trim().slice(0, 150))
+        .filter(Boolean);
+    return [...new Set([all('FN')[0] || all('N')[0]?.replace(/;+/g, ' ').trim(), ...all('TEL').slice(0, 5)])].filter(Boolean).join('\n');
+  }).filter(Boolean);
+  if (!people.length) return '';
+  const more = people.length > 20 ? [`and ${people.length - 20} more`] : [];
+  return `👤 ${people.length > 1 ? 'Contacts' : 'Contact'}\n${[...people.slice(0, 20), ...more].join('\n\n')}`;
+}
+
 /** What the team reads for one message. A photo with words under it says there is a photo. */
-export function messageText({ type, hasMedia, body }) {
+export function messageText({ type, hasMedia, body, location, cards }) {
+  // A location's body is the code of its small map picture.
+  if (type === 'location' || type === 'live_location') return locationText(type, location) || mediaPlaceholder(type);
   let text = String(body ?? '').trim();
-  if (type === 'vcard') text = mediaPlaceholder(type); // its body is code
+  if (type === 'vcard' || type === 'multi_vcard') text = contactsText(cards) || mediaPlaceholder(type); // its body is code
   else if (!text && (hasMedia || type !== 'chat')) text = mediaPlaceholder(type);
   else if (hasMedia && type !== 'chat') text = `${mediaPlaceholder(type)}\n\n${text}`;
   if (text.length <= MAX_TEXT) return text;

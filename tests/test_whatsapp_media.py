@@ -81,6 +81,35 @@ async def test_other_kinds(
     assert m.attachments[0].get("name", "") == name
 
 
+@pytest.mark.parametrize(
+    ("words", "mime", "name", "shown", "text"),
+    [
+        ("@99@BDG_1520.PDF", "application/pdf", "", "@99@BDG_1520.PDF", ""),
+        ("@99@BDG_1520.PDF", "application/pdf", "@99@BDG_1520.PDF", "@99@BDG_1520.PDF", ""),
+        ("@99@BDG_1520.PDF", "application/octet-stream", "", "@99@BDG_1520.PDF", ""),
+        ("please check", "application/pdf", "", "Document.pdf", "please check"),
+        ("please check", "application/pdf", "Bill.pdf", "Bill.pdf", "please check"),
+        ("", "application/pdf", "Bill", "Bill.pdf", ""),
+        ("virus.exe", "application/x-msdownload", "", None, "virus.exe"),
+        ("", "application/pdf", "virus.exe", None, ""),
+    ],
+)
+async def test_a_file_without_its_name_is_kept_and_named_once(
+    api_client: AsyncClient, db_session: AsyncSession, wa_project: Project, arq_pool: Any,  # noqa: F811
+    words: str, mime: str, name: str, shown: str | None, text: str,
+) -> None:
+    sent = f"{note('file')}\n\n{words}".strip()
+    await api_client.post(EVENT, json=_msg(wa_project, id="d", text=sent), headers=H)
+    got = await _send(api_client, wa_project, "d", mime, name=name)
+    assert got.json() == {"saved": shown is not None}
+    row = await _message(db_session, "d")
+    assert row is not None
+    if shown is None:
+        assert (row.text, row.attachments or []) == (sent, [])
+    else:
+        assert (row.text, row.attachments[0]["name"]) == (text, shown)
+
+
 async def test_private_chats_and_strangers_get_nothing(
     api_client: AsyncClient, wa_project: Project, arq_pool: Any, storage: AsyncMock  # noqa: F811
 ) -> None:
@@ -175,3 +204,19 @@ async def test_inbox_photos_go_out_as_photos(
         await api_client.post(url, json={"text": "", "attachment_url": "https://shop.test/a.jpg"})
         assert call.await_args.args[1].endswith("/send")
         assert "https://shop.test/a.jpg" in call.await_args.args[2]["text"]
+
+
+@pytest.mark.parametrize(
+    "first", ["📍 Location", "📍 Live location (where it started)", "👤 Contact", "👤 Contacts"]
+)
+async def test_a_location_or_contact_is_for_a_person_not_the_bot(
+    api_client: AsyncClient, db_session: AsyncSession, wa_project: Project, arq_pool: Any,  # noqa: F811
+    first: str,
+) -> None:
+    text = f"{first}\nhttps://www.google.com/maps?q=23.250000,87.071235"
+    await api_client.post(EVENT, json=_msg(wa_project, id="loc", text=text), headers=H)
+    row = await _message(db_session, "loc")
+    lead = await db_session.scalar(select(Lead))
+    assert row is not None and row.text == text
+    assert lead is not None and lead.needs_human is True
+    assert not [c for c in arq_pool.enqueue_job.call_args_list if "bot" in str(c.args[0])]

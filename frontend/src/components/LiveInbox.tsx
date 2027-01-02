@@ -37,6 +37,7 @@ import { EmptyIcon, EmptyState } from './EmptyState';
 import { TeamIcon } from './teamIcons';
 import type { PersonRef } from './TeammateCard';
 import { EMPTY_FILTERS, ViewEditor, describeFilters, matchesView, type InboxViewItem, type ViewDraft, type ViewFilters } from './InboxViews';
+import { FaceImg } from './FaceImg';
 import { FormattedText, LinkedText, plainPreview } from './FormattedText';
 import { PageTour, TourButton, useTour, type TourStep } from './PageTour';
 import {
@@ -148,7 +149,6 @@ import {
   saveChatList,
   type ChatTotals,
 } from '../chatListCache';
-import { smallPhoto } from '../smallPhoto';
 import { deviceName } from '../device';
 import { ASK_KINDS, AskedCard, askedFor, BotLimitRow, ChatFileRows, type AskKind, type BotLimit, type PhotoState } from './ChatFiles';
 import { DropHere, MAX_WAITING, WaitingFiles, letGo, sortFiles, waitingFile, type WaitingFile } from './WaitingFiles';
@@ -673,6 +673,10 @@ function getMessageAttachments(m: MessageItem): { type: string; url: string; nam
   }
   return out;
 }
+
+/** A WhatsApp sticker: those come as a nameless WebP, its photos always as JPEG. */
+const isSticker = (att: { type: string; url: string; name?: string }) =>
+  att.type === 'image' && !att.name && /\/whatsapp\/.*\.webp(\?|$)/i.test(att.url);
 
 /** "photo", "2 photos", "video" or "file": what Delete would delete. */
 function fileWord(m: MessageItem): string {
@@ -6744,8 +6748,8 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                               data-item-body={isLead ? 'them' : 'me'}
                               className={
                                 mediaOnly
-                                  ? `text-[13.5px] break-words ${activeChatMatchId === m.id ? 'ring-2 ring-amber-400/70 rounded-xl' : ''}`
-                                  : `px-3.5 py-2 text-[14px] leading-[1.45] break-words ${bubbleTone} rounded-[18px] ${
+                                  ? `text-[13.5px] [overflow-wrap:anywhere] ${activeChatMatchId === m.id ? 'ring-2 ring-amber-400/70 rounded-xl' : ''}`
+                                  : `px-3.5 py-2 text-[14px] leading-[1.45] [overflow-wrap:anywhere] ${bubbleTone} rounded-[18px] ${
                                     activeChatMatchId === m.id || pinHighlightId === m.id
                                       ? 'ring-2 ring-amber-400/70 ring-offset-1 ring-offset-transparent'
                                       : ''
@@ -6814,7 +6818,19 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                                     {atts.map((att, aIdx) => {
                                       // One you just sent keeps showing from memory, at its own size.
                                       const photo = out?.media ?? localPhoto(att.url);
-                                      return att.type === 'image' ? (
+                                      return isSticker(att) ? (
+                                        <a
+                                          key={aIdx}
+                                          href={att.url}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          onClick={(e) => viewPhoto(e, att.url, att.name)}
+                                          title="View sticker"
+                                          className="block w-32 h-32 cursor-zoom-in"
+                                        >
+                                          <img src={att.url} alt="Sticker" loading="lazy" className="w-full h-full object-contain" />
+                                        </a>
+                                      ) : att.type === 'image' ? (
                                         <a
                                           key={aIdx}
                                           href={att.url}
@@ -9755,21 +9771,6 @@ export function avatarTint(subscriberId: string): string {
 
 export function tagDot(tag: string): string {
   return TAG_DOTS[hashOf(tag.toLowerCase()) % TAG_DOTS.length];
-}
-
-function FaceImg({ url }: { url?: string | null }) {
-  const [broken, setBroken] = useState(false);
-  useEffect(() => setBroken(false), [url]);
-  if (!url || broken) return null;
-  return (
-    <img
-      src={smallPhoto(url)}
-      alt=""
-      referrerPolicy="no-referrer"
-      onError={() => setBroken(true)}
-      className="absolute inset-0 w-full h-full rounded-full object-cover"
-    />
-  );
 }
 
 /** Tapping the red "!" (or the clock of a reply that waits for the network), like WhatsApp. */

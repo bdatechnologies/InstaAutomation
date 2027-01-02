@@ -52,7 +52,11 @@ class Client extends EventEmitter {
       },
     };
   }
+  async getContactById() {
+    return { pushname: 'Me Myself' };
+  }
   async getMessageById(id) {
+    if (kept.has(id)) return kept.get(id);
     return message({ id, from: 'a@c.us', type: 'image', hasMedia: true, file: { mimetype: 'image/jpeg', data: 'b2xk' } });
   }
   async getProfilePicUrl(jid) {
@@ -61,6 +65,7 @@ class Client extends EventEmitter {
   }
 }
 let sends = 0;
+const kept = new Map(); // what the phone still has
 class MessageMedia {
   constructor(mimetype, data, filename) {
     Object.assign(this, { mimetype, data, filename });
@@ -113,6 +118,8 @@ process.on('message', (m) => {
   }
   if (m.do === 'message') {
     if (m.number) phones.set(m.msg.from, `${m.number}@c.us`);
-    client.emit(m.msg.fromMe ? 'message_create' : 'message', message(m.msg));
+    const msg = message(m.msg);
+    if (m.msg.slow) kept.set(m.msg.id, msg);
+    client.emit(m.msg.fromMe ? 'message_create' : 'message', msg);
   }
 });

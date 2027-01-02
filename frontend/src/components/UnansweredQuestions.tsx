@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BookOpen, EyeOff, Loader2, MoreHorizontal, Pencil, Search, Sparkles, X } from 'lucide-react';
+import { BookOpen, ChevronDown, EyeOff, Loader2, MoreHorizontal, Pencil, Search, Sparkles, X } from 'lucide-react';
 import { useAi } from '../aiSwitches';
 import { tryApi as api, jsonBody, problemText } from '../api';
 import { readWork, useKeepOnLeave, workKey } from '../keptWork';
+import { useKeptState } from '../reloadMemory';
 import { useLiveReload } from '../live';
 import { MobileBottomSheet, SheetGroup, SheetRow } from './MobileBottomSheet';
 import { ListBlocks, useNearEnd } from './ListBlocks';
@@ -123,6 +124,7 @@ export function UnansweredQuestions({
   const [groups, setGroups] = useState<MissGroup[]>([]);
   /** All there are, and how many the search found. null: not loaded yet. */
   const [counts, setCounts] = useState<{ total: number; found: number } | null>(null);
+  const [expanded, setExpanded] = useKeptState('knowledge.unansweredOpen', false);
   const [want, setWant] = useState(PAGE);
   const [articleKey, setArticleKey] = useState<string | null>(null);
   const storeKey = workKey('unanswered', projectId);
@@ -330,19 +332,39 @@ export function UnansweredQuestions({
     return true;
   };
 
+  const isOpen = expanded || draft !== null;
+
   return (
     <section className={card}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2.5 md:min-h-[34px]">
-        <div className="flex-1 flex items-center gap-1.5 whitespace-nowrap">
-        <div className="text-[15px] font-semibold tracking-[-0.015em] text-white">Unanswered questions{counts && ` (${counts.total.toLocaleString()})`}</div>
-        <InfoTip text="Questions the bot handed to your team, most-asked first. Answer them once and the bot knows them next time." />
+        <div className="flex-1 flex items-center gap-1.5 whitespace-nowrap min-w-0">
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            aria-expanded={isOpen}
+            className="flex items-center gap-1.5 text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 text-left group"
+          >
+            <span className="truncate" aria-live="polite">
+              Unanswered questions{counts && ` (${counts.total.toLocaleString()})`}
+            </span>
+            <span className="w-6 h-6 rounded-full bg-white/[0.06] group-hover:bg-white/[0.12] flex items-center justify-center shrink-0 transition-colors">
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-zinc-300 transition-transform duration-200 motion-reduce:transition-none ${isOpen ? 'rotate-180' : ''}`}
+                aria-hidden="true"
+              />
+            </span>
+          </button>
+          <InfoTip text="Questions the bot handed to your team, most-asked first. Answer them once and the bot knows them next time." />
         </div>
         {((counts?.total ?? 0) >= SEARCH_FROM || query) && (
           <div className="relative max-md:w-full">
             <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
             <input
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                if (e.target.value.trim()) setExpanded(true);
+              }}
               aria-label="Search unanswered questions"
               className="w-48 max-md:w-full bg-black/20 border border-white/[0.08] rounded-full pl-8 pr-3 py-1.5 text-base md:text-sm text-white focus:outline-none focus:border-white/[0.2]"
             />
@@ -350,6 +372,15 @@ export function UnansweredQuestions({
           </div>
         )}
       </div>
+      <div
+        ref={(el) => el?.toggleAttribute('inert', !isOpen)}
+        style={{ transitionTimingFunction: 'var(--fold)' }}
+        className={`grid -mt-4 transition-[grid-template-rows,opacity] duration-300 motion-reduce:transition-none ${
+          isOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+        }`}
+      >
+        <div className="overflow-hidden min-h-0">
+          <div className="pt-4 space-y-4">
       {error && (
         <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 p-2.5 rounded-lg">{error}</div>
       )}
@@ -530,6 +561,9 @@ export function UnansweredQuestions({
         <div ref={endRef} />
         <OverlayScrollbar topInset={2} bottomInset={2} />
         <HoverTips within={listRef} />
+      </div>
+          </div>
+        </div>
       </div>
       <MobileBottomSheet open={menuKey !== null} onClose={() => setMenuKey(null)} title={menuGroup?.question}>
         {menuGroup && (

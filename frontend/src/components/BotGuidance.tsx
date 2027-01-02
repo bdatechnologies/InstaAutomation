@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
   CircleSlash,
   Hand,
   ListChecks,
@@ -18,6 +19,7 @@ import {
 import { useAi } from '../aiSwitches';
 import { tryApi as api, jsonBody, problemText as errorText } from '../api';
 import { readWork, useKeepOnLeave, workKey } from '../keptWork';
+import { useKeptState } from '../reloadMemory';
 import { FormattedText } from './FormattedText';
 import { HoverTips } from './HoverTips';
 import OverlayScrollbar from './OverlayScrollbar';
@@ -90,6 +92,7 @@ interface KeptRules {
 export function BotRulesCard({ projectId, onReady }: { projectId: number; /** The rules are in, or won't come. */ onReady: () => void }) {
   const ai = useAi();
   const [rules, setRules] = useState<Rule[] | null>(null);
+  const [expanded, setExpanded] = useKeptState('knowledge.rulesOpen', false);
   const [maxRules, setMaxRules] = useState(30);
   const [kept] = useState(() => readWork<KeptRules>(workKey('rules', projectId)));
   const [draft, setDraft] = useState(kept?.draft ?? '');
@@ -220,6 +223,7 @@ export function BotRulesCard({ projectId, onReady }: { projectId: number; /** Th
   };
 
   const full = (rules?.length ?? 0) >= maxRules;
+  const isOpen = expanded || editingId !== null || Boolean(draft.trim());
 
   return (
     <section className={card}>
@@ -229,7 +233,22 @@ export function BotRulesCard({ projectId, onReady }: { projectId: number; /** Th
             <ScrollText className="w-[18px] h-[18px]" />
           </div>
           <div className="flex items-center gap-1.5 min-w-0">
-            <div className="text-[15px] font-semibold tracking-[-0.015em] text-white">Bot rules</div>
+            <button
+              type="button"
+              onClick={() => setExpanded((v) => !v)}
+              aria-expanded={isOpen}
+              className="flex items-center gap-1.5 text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 text-left group"
+            >
+              <span className="truncate" aria-live="polite">
+                Bot rules{rules !== null && ` (${rules.length})`}
+              </span>
+              <span className="w-6 h-6 rounded-full bg-white/[0.06] group-hover:bg-white/[0.12] flex items-center justify-center shrink-0 transition-colors">
+                <ChevronDown
+                  className={`w-3.5 h-3.5 text-zinc-300 transition-transform duration-200 motion-reduce:transition-none ${isOpen ? 'rotate-180' : ''}`}
+                  aria-hidden="true"
+                />
+              </span>
+            </button>
             <InfoTip text="Tell the bot how to behave, like you’d brief a new teammate. Facts (prices, policies, times) still come only from your knowledge." />
           </div>
         </div>
@@ -239,6 +258,16 @@ export function BotRulesCard({ projectId, onReady }: { projectId: number; /** Th
           </span>
         )}
       </div>
+
+      <div
+        ref={(el) => el?.toggleAttribute('inert', !isOpen)}
+        style={{ transitionTimingFunction: 'var(--fold)' }}
+        className={`grid -mt-4 transition-[grid-template-rows,opacity] duration-300 motion-reduce:transition-none ${
+          isOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+        }`}
+      >
+        <div className="overflow-hidden min-h-0">
+          <div className="pt-4 space-y-4">
 
       {error && (
         <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 p-2.5 rounded-lg flex justify-between gap-3">
@@ -431,6 +460,9 @@ export function BotRulesCard({ projectId, onReady }: { projectId: number; /** Th
           {full && <p className="text-xs text-zinc-500">You’ve reached {maxRules} rules. Delete one to add another.</p>}
         </>
       )}
+          </div>
+        </div>
+      </div>
     </section>
   );
 }
@@ -525,6 +557,7 @@ export function BatchTestCard({ projectId }: { projectId: number }) {
   );
   const [maxQuestions, setMaxQuestions] = useState(30);
   const [run, setRun] = useState<BatchRun | null>(null);
+  const [expanded, setExpanded] = useKeptState('knowledge.batchOpen', false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>('all');
@@ -638,18 +671,51 @@ export function BatchTestCard({ projectId }: { projectId: number }) {
     filter === 'all' ? true : filter === 'answered' ? answered(r) : !answered(r),
   );
   const remaining = running ? (run?.total ?? 0) - results.length : 0;
+  const isOpen = expanded || running || Boolean(error);
 
   return (
     <section className={card}>
-      <div className="flex items-center gap-3">
-        <div className="w-9 h-9 shrink-0 rounded-xl bg-sky-500/15 text-sky-300 flex items-center justify-center">
-          <ListChecks className="w-[18px] h-[18px]" />
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-9 h-9 shrink-0 rounded-xl bg-sky-500/15 text-sky-300 flex items-center justify-center">
+            <ListChecks className="w-[18px] h-[18px]" />
+          </div>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => setExpanded((v) => !v)}
+              aria-expanded={isOpen}
+              className="flex items-center gap-1.5 text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 text-left group"
+            >
+              <span className="truncate" aria-live="polite">
+                Test many questions{unique.length > 0 && ` (${unique.length})`}
+              </span>
+              <span className="w-6 h-6 rounded-full bg-white/[0.06] group-hover:bg-white/[0.12] flex items-center justify-center shrink-0 transition-colors">
+                <ChevronDown
+                  className={`w-3.5 h-3.5 text-zinc-300 transition-transform duration-200 motion-reduce:transition-none ${isOpen ? 'rotate-180' : ''}`}
+                  aria-hidden="true"
+                />
+              </span>
+            </button>
+            <InfoTip text="Paste questions customers ask, one per line, and see how the bot answers each. Nothing is sent to customers." />
+          </div>
         </div>
-        <div className="flex items-center gap-1.5 min-w-0">
-          <div className="text-[15px] font-semibold tracking-[-0.015em] text-white">Test many questions</div>
-          <InfoTip text="Paste questions customers ask, one per line, and see how the bot answers each. Nothing is sent to customers." />
-        </div>
+        {running && (
+          <span className="inline-flex items-center gap-1.5 text-[11px] text-sky-300 shrink-0">
+            <Loader2 className="w-3 h-3 animate-spin" /> Running
+          </span>
+        )}
       </div>
+
+      <div
+        ref={(el) => el?.toggleAttribute('inert', !isOpen)}
+        style={{ transitionTimingFunction: 'var(--fold)' }}
+        className={`grid -mt-4 transition-[grid-template-rows,opacity] duration-300 motion-reduce:transition-none ${
+          isOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+        }`}
+      >
+        <div className="overflow-hidden min-h-0">
+          <div className="pt-4 space-y-4">
 
       {error && (
         <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/50 p-2.5 rounded-lg flex justify-between gap-3">
@@ -766,6 +832,9 @@ export function BatchTestCard({ projectId }: { projectId: number }) {
           )}
         </div>
       )}
+          </div>
+        </div>
+      </div>
     </section>
   );
 }

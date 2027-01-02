@@ -201,6 +201,7 @@ export function KnowledgePage({
   const [project, setProject] = useState<ProjectDetail | null>(null);
   const [templatesOpen, setTemplatesOpen] = useState(() => readWork<KeptAnswers>(workKey('template', projectId))?.open ?? false);
   const [qasExpanded, setQasExpanded] = useKeptState('knowledge.open', false);
+  const [docsExpanded, setDocsExpanded] = useKeptState('knowledge.docsOpen', false);
   const [qas, setQas] = useState<QA[]>([]);
   const tour = useTour('knowledge', project != null);
   const [docs, setDocs] = useState<Doc[]>([]);
@@ -1108,30 +1109,59 @@ export function KnowledgePage({
       </section>
 
       <section ref={docsRef} className={card} data-tour="docs">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <div className="text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 truncate">Documents &amp; URLs{loaded && ` (${docs.length.toLocaleString()})`}</div>
-            <InfoTip text="Upload PDF, Word, Excel, PowerPoint, CSV, text or web page files (.pdf, .docx, .xlsx, .pptx, .csv, .txt, .md, .html), up to 10 MB each, or add a public URL. Use Update file or Sync now whenever you edit them." />
-          </div>
-          <label
-            data-tip="Add files for the bot to read, or drop them on this page"
-            className={`relative inline-flex items-center justify-center gap-1.5 text-xs min-w-[36px] min-h-[36px] px-2.5 sm:px-3 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100 cursor-pointer shrink-0 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-white/40 ${uploading ? 'opacity-50 pointer-events-none' : ''}`}
-          >
-            {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-            <span className="hidden sm:inline">Upload</span>
-            <input
-              type="file"
-              multiple
-              accept={FILE_TYPES}
-              aria-label="Upload files"
-              className="sr-only"
-              onChange={(e) => {
-                void upload(Array.from(e.target.files ?? []));
-                e.target.value = '';
-              }}
-            />
-          </label>
-        </div>
+        {(() => {
+          const docsOpen = docsExpanded || Boolean(uploading) || addingUrl || Boolean(urlInput.trim()) || openSites.size > 0;
+          return (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setDocsExpanded((v) => !v)}
+                    aria-expanded={docsOpen}
+                    className="flex items-center gap-1.5 text-[15px] font-semibold tracking-[-0.015em] text-white min-w-0 text-left group"
+                  >
+                    <span className="truncate" aria-live="polite">
+                      Documents &amp; URLs{loaded && ` (${docs.length.toLocaleString()})`}
+                    </span>
+                    <span className="w-6 h-6 rounded-full bg-white/[0.06] group-hover:bg-white/[0.12] flex items-center justify-center shrink-0 transition-colors">
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 text-zinc-300 transition-transform duration-200 motion-reduce:transition-none ${docsOpen ? 'rotate-180' : ''}`}
+                        aria-hidden="true"
+                      />
+                    </span>
+                  </button>
+                  <InfoTip text="Upload PDF, Word, Excel, PowerPoint, CSV, text or web page files (.pdf, .docx, .xlsx, .pptx, .csv, .txt, .md, .html), up to 10 MB each, or add a public URL. Use Update file or Sync now whenever you edit them." />
+                </div>
+                <label
+                  data-tip="Add files for the bot to read, or drop them on this page"
+                  className={`relative inline-flex items-center justify-center gap-1.5 text-xs min-w-[36px] min-h-[36px] px-2.5 sm:px-3 py-1.5 apple-press rounded-full bg-white/[0.06] hover:bg-white/[0.11] text-zinc-100 cursor-pointer shrink-0 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-white/40 ${uploading ? 'opacity-50 pointer-events-none' : ''}`}
+                >
+                  {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                  <span className="hidden sm:inline">Upload</span>
+                  <input
+                    type="file"
+                    multiple
+                    accept={FILE_TYPES}
+                    aria-label="Upload files"
+                    className="sr-only"
+                    onChange={(e) => {
+                      setDocsExpanded(true);
+                      void upload(Array.from(e.target.files ?? []));
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              </div>
+              <div
+                ref={(el) => el?.toggleAttribute('inert', !docsOpen)}
+                style={{ transitionTimingFunction: 'var(--fold)' }}
+                className={`grid -mt-4 transition-[grid-template-rows,opacity] duration-300 motion-reduce:transition-none ${
+                  docsOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                }`}
+              >
+                <div className="overflow-hidden min-h-0">
+                  <div className="pt-4 space-y-4">
         <form onSubmit={addUrl} className="space-y-1.5">
           <div className="flex items-center gap-2">
             <input
@@ -1258,7 +1288,13 @@ export function KnowledgePage({
           )} />
           <OverlayScrollbar keep="knowledge.docs" />
         </div>
+                  </div>
+                </div>
+              </div>
         <HoverTips within={docsRef} />
+            </>
+          );
+        })()}
       </section>
           <div data-tour="unanswered">
             <UnansweredQuestions key={`unanswered-${projectId}`} projectId={projectId} onReady={missesReady} learned={project === null ? null : qas.length - learning} onAdded={load} onOpenHelpArticle={onOpenHelpArticle} />

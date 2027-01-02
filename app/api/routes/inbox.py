@@ -89,7 +89,7 @@ from app.services.email import email_configured
 from app.services.flow.engine import WINDOW_24H_MS, is_within_24h_window
 from app.services.geo import locate_ip
 from app.services.handover import chat_owner
-from app.services.media.cleanup import schedule_media_cleanup
+from app.services.media.cleanup import asset_of, schedule_media_cleanup
 from app.services.meta.client import MetaAPIError, send_dm
 from app.services.notifications import add_notifications, contact_name, project_usernames
 from app.services.push import send_mention_push
@@ -282,6 +282,10 @@ def _preview(message: Any) -> str:
             return ASKED_FOR.get(str(item.get("kind")), "Asked for a file")
         if isinstance(item, dict) and item.get("type") == "image":
             return "📷 Photo"
+        if isinstance(item, dict) and item.get("type") == "audio":
+            return "🎤 Voice note"
+        if isinstance(item, dict) and item.get("type") == "video" and not item.get("name"):
+            return "🎥 Video"
         if isinstance(item, dict) and item.get("type") in ("file", "video"):
             return f"📄 {item.get('name') or 'File'}"
     return message.text or ""
@@ -1849,13 +1853,14 @@ async def send_manual_reply(
         from app.services import whatsapp as wa
 
         wa_text = sent_text
-        if attachment is not None:
-            # Files go as a link for now (sending media comes later).
+        ours = attachment if asset_of(body.attachment_url or "") else None
+        if attachment is not None and ours is None:
+            # Not a file from our storage: the customer gets its address.
             label = body.attachment_name or "Attachment"
             link = f"{label}: {body.attachment_url}"
             wa_text = f"{sent_text}\n{link}" if sent_text else link
         try:
-            mid = await wa.send_text(db, project, lead, wa_text, now_ms)
+            mid = await wa.send_text(db, project, lead, wa_text, now_ms, file=ours)
         except wa.WhatsAppError as exc:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     elif lead.channel == "telegram":

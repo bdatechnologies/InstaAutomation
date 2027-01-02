@@ -35,10 +35,44 @@ class Client extends EventEmitter {
     if (!phones.has(lid)) throw new Error('page is reloading');
     return [{ lid, pn: phones.get(lid) }];
   }
+  async getChatById(chat) {
+    return {
+      sendStateTyping: async () => {},
+      // Like the real one: our own send is announced first, its id comes back a moment later.
+      sendMessage: async (content, options = {}) => {
+        const media = content instanceof MessageMedia;
+        const id = `sent-${++sends}`;
+        const text = media ? options.caption || '' : content;
+        process.send({ sent: { id, text, ...(media && { ...content, document: options.sendMediaAsDocument }) } });
+        this.emit('message_create', message({
+          id, fromMe: true, from: 'me@c.us', to: chat, body: text, type: media ? 'image' : 'chat',
+        }));
+        await new Promise((r) => setTimeout(r, 50));
+        return { id: { _serialized: id } };
+      },
+    };
+  }
+  async getMessageById(id) {
+    return message({ id, from: 'a@c.us', type: 'image', hasMedia: true, file: { mimetype: 'image/jpeg', data: 'b2xk' } });
+  }
   async getProfilePicUrl() {
     return null;
   }
 }
+let sends = 0;
+class MessageMedia {
+  constructor(mimetype, data, filename) {
+    Object.assign(this, { mimetype, data, filename });
+  }
+}
+// The file storage, without the internet.
+const realFetch = global.fetch;
+global.fetch = async (url, ...rest) =>
+  String(url).startsWith('https://res.cloudinary.com/')
+    ? String(url).includes('gone')
+      ? new Response('', { status: 404 })
+      : new Response(`bytes of ${url}`, { headers: { 'content-type': 'video/mp4' } })
+    : realFetch(url, ...rest);
 class LocalAuth {
   constructor({ clientId }) {
     this.clientId = clientId;
@@ -47,7 +81,7 @@ class LocalAuth {
 
 const load = Module._load;
 Module._load = function (name, ...rest) {
-  if (name === 'whatsapp-web.js') return { Client, LocalAuth };
+  if (name === 'whatsapp-web.js') return { Client, LocalAuth, MessageMedia };
   if (name === 'qrcode') return { toDataURL: async () => 'data:image/png;base64,' };
   return load.call(this, name, ...rest);
 };
@@ -55,6 +89,19 @@ Module._load = function (name, ...rest) {
 // The waits before trying again (2 s and longer), sped up.
 const realSetTimeout = global.setTimeout;
 global.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms >= 2_000 ? ms / 100 : ms, ...args);
+
+/** `file`: what the download gives, `slow`: how many times it gives nothing first. */
+function message({ file, slow = 0, ...msg }) {
+  return {
+    type: 'chat', timestamp: 1_800_000_000, _data: {}, ...msg,
+    id: { _serialized: msg.id },
+    getContact: async () => ({ number: msg.from.split('@')[0], pushname: 'Asha' }),
+    downloadMedia: async () => {
+      process.send({ downloaded: msg.id });
+      return slow-- > 0 ? undefined : file;
+    },
+  };
+}
 
 process.on('message', (m) => {
   const client = clients.get(`p${m.pid}`);
@@ -65,11 +112,6 @@ process.on('message', (m) => {
   }
   if (m.do === 'message') {
     if (m.number) phones.set(m.msg.from, `${m.number}@c.us`);
-    const user = m.msg.from.split('@')[0];
-    client.emit('message', {
-      type: 'chat', timestamp: 1_800_000_000, _data: {}, ...m.msg,
-      id: { _serialized: m.msg.id },
-      getContact: async () => ({ number: user, pushname: 'Asha' }),
-    });
+    client.emit(m.msg.fromMe ? 'message_create' : 'message', message(m.msg));
   }
 });

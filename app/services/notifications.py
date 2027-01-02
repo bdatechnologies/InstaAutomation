@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import time
 
 from sqlalchemy import and_, delete, or_, select
@@ -156,6 +157,10 @@ async def add_notifications(
             )
 
 
+# The note under a WhatsApp photo until the photo itself is here (whatsapp/lib.mjs).
+_WHATSAPP_NOTE = re.compile(r"^\((Sent [^()\n]{1,60}) on WhatsApp\. [^()\n]{1,80} to see it\.\)")
+
+
 async def notify_new_message(project_id: int, subscriber_id: str, text: str) -> None:
     """Background task: a customer wrote, so everyone on the project gets a bell entry."""
     if os.getenv("PYTEST_CURRENT_TEST"):
@@ -178,7 +183,7 @@ async def notify_new_message(project_id: int, subscriber_id: str, text: str) -> 
                 "message",
                 subscriber_id,
                 f"New message from {contact_name(lead)}",
-                text.strip() or "Sent a photo or file",
+                _WHATSAPP_NOTE.sub(r"\1", text.strip()) or "Sent a photo or file",
             )
             await db.commit()
     except Exception as exc:

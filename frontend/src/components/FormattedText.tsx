@@ -196,6 +196,30 @@ export function FormattedText({ text, sources }: { text: string; sources?: Cited
   return <>{blocks}</>;
 }
 
+const LINK = /\b(?:https?:\/\/|www\.)[^\s<>"]+/gi;
+
+/** A customer's own words, exactly as typed, with only the web addresses made clickable. */
+export function LinkedText({ text }: { text: string }) {
+  const out: ReactNode[] = [];
+  let last = 0;
+  for (const match of text.matchAll(LINK)) {
+    const start = match.index ?? 0;
+    let shown = match[0].replace(/[.,!?;:'*_~]+$/, '');
+    // "(see https://a.com/x)": the bracket belongs to the sentence, unless the link opened it.
+    while (shown.endsWith(')') && shown.split(')').length > shown.split('(').length) shown = shown.slice(0, -1);
+    const href = /^www\./i.test(shown) ? `https://${shown}` : shown;
+    if (!URL.canParse(href)) continue;
+    out.push(
+      text.slice(last, start),
+      <a key={start} href={href} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 text-sky-300 break-all">
+        {shown}
+      </a>,
+    );
+    last = start + shown.length;
+  }
+  return <>{[...out, text.slice(last)]}</>;
+}
+
 /** Plain one-line text for previews: drops Markdown symbols and joins lines. */
 export function plainPreview(text: string): string {
   return text

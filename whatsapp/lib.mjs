@@ -34,6 +34,7 @@ export function mediaPlaceholder(type) {
   const kinds = {
     image: 'a photo',
     video: 'a video',
+    ptv: 'a video',
     audio: 'a voice note',
     ptt: 'a voice note',
     document: 'a file',
@@ -42,6 +43,56 @@ export function mediaPlaceholder(type) {
     vcard: 'a contact card',
   };
   return `(Sent ${kinds[type] || 'something'} on WhatsApp. Open WhatsApp on the phone to see it.)`;
+}
+
+/** Messages with something to download. WhatsApp can announce one before its file is ready. */
+export function isFile(type) {
+  return ['image', 'video', 'ptv', 'audio', 'ptt', 'document', 'sticker'].includes(type);
+}
+
+/** Bigger files stay on the phone: they would fill the free storage. The API says the same. */
+export const MAX_MEDIA_BYTES = 15 * 1024 * 1024;
+
+const DOCUMENTS = {
+  pdf: 'application/pdf',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  csv: 'text/csv',
+  txt: 'text/plain',
+  zip: 'application/zip',
+};
+
+/**
+ * How a file from our storage goes out: where to fetch it and as what. Null for any other
+ * address, so this service can't be made to open pages for someone.
+ */
+export function outgoingFile(rawUrl, name = '') {
+  let url;
+  try {
+    url = new URL(String(rawUrl));
+  } catch {
+    return null;
+  }
+  if (url.origin !== 'https://res.cloudinary.com') return null;
+  const kind = url.pathname.match(/^\/[^/]+\/(image|video|raw)\/upload\//)?.[1];
+  if (!kind) return null;
+  const ext = url.pathname.match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase() || '';
+  const filename = String(name || url.pathname.split('/').pop()).slice(0, 200);
+  if (kind === 'raw') {
+    return { url: url.href, mime: DOCUMENTS[ext] || 'application/octet-stream', filename, document: true };
+  }
+  if (kind === 'image') {
+    // WhatsApp shows JPG and PNG everywhere; the storage turns the others (WebP, HEIC) into JPG.
+    const plain = ['jpg', 'jpeg', 'png'].includes(ext);
+    const href = plain ? url.href : url.href.replace('/image/upload/', '/image/upload/f_jpg/');
+    return { url: href, mime: ext === 'png' ? 'image/png' : 'image/jpeg', filename, document: false };
+  }
+  // Other kinds of video may not play on every phone: as a file they always arrive.
+  return { url: url.href, mime: '', filename, document: !['mp4', 'mp3', 'm4a', 'ogg'].includes(ext) };
 }
 
 const CUT = '\n\n(Cut here. Open WhatsApp on the phone to read the rest.)';

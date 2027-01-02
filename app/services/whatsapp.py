@@ -38,6 +38,7 @@ from app.services.conversations import (
     reopen_on_message,
 )
 from app.services.media import contact_photo
+from app.services.media.attachments import AttachmentError, store_attachment
 from app.services.project_lock import lock_project
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,7 @@ class WhatsAppUnsure(WhatsAppError):
 
 MAX_TEXT = 4000  # one message sent from here
 MAX_TEXT_IN = 8000
+MAX_CAPTION = 1024  # the words under a photo or file
 
 
 def shortened(text: str) -> str:
@@ -277,7 +279,7 @@ async def _call(
     except httpx.HTTPError as exc:
         raise WhatsAppUnsure(
             "WhatsApp didn't answer in time. Look at the chat on the phone before trying again."
-            if path.endswith("/send")
+            if "/send" in path
             else "The WhatsApp service isn't reachable right now. Try again."
         ) from exc
     if res.status_code != 200:
@@ -309,9 +311,17 @@ async def service_logout(project_id: int) -> dict[str, Any]:
 
 
 async def send_text(
-    db: AsyncSession, project: Project, lead: Lead, text: str, now_ms: int
+    db: AsyncSession,
+    project: Project,
+    lead: Lead,
+    text: str,
+    now_ms: int,
+    file: dict[str, Any] | None = None,
 ) -> str | None:
-    """Send a reply to this chat. Returns WhatsApp's message id. Raises WhatsAppError."""
+    """Send a reply to this chat. Returns WhatsApp's message id. Raises WhatsAppError.
+
+    `file`: a photo, video or document from our own storage, sent as itself with `text` under
+    it."""
     chat = str((lead.metadata_json or {}).get("wa_chat") or "")
     if not chat:
         raise WhatsAppError("This contact has no WhatsApp chat to reply to.")
@@ -321,6 +331,11 @@ async def send_text(
         raise WhatsAppError(
             f"A WhatsApp message can have up to {MAX_TEXT:,} characters. Send it in parts."
         )
+    if file is not None and len(text) > MAX_CAPTION:
+        raise WhatsAppError(
+            f"The words under a photo or file can have up to {MAX_CAPTION:,} characters. "
+            "Send the file first, then the text."
+        )
     if not await take_send_slot(db, project, now_ms):
         raise WhatsAppError(
             f"Today's WhatsApp limit ({await daily_limit(db, project, now_ms)} messages) is reached. It "
@@ -328,7 +343,15 @@ async def send_text(
             "until tomorrow."
         )
     try:
-        data = await _call("POST", f"/sessions/{project.id}/send", {"chat": chat, "text": text})
+        if file is None:
+            data = await _call("POST", f"/sessions/{project.id}/send", {"chat": chat, "text": text})
+        else:
+            data = await _call(
+                "POST",
+                f"/sessions/{project.id}/sendfile",
+                {"chat": chat, "text": text, "url": file["url"], "name": file.get("name") or ""},
+                timeout=120,  # fetched from the storage, then put on WhatsApp
+            )
     except WhatsAppUnsure:
         raise  # it may have gone out, so it counts
     except WhatsAppError:
@@ -504,6 +527,112 @@ async def request_missing_photos(db: AsyncSession, project: Project) -> int:
 
 # How the service names what it can't pass on (whatsapp/lib.mjs), before any caption.
 _MEDIA = re.compile(r"^\(Sent [^()\n]{1,60} on WhatsApp\. [^()\n]{1,80} to see it\.\)")
+
+
+# What can be fetched: a location or contact card has no file.
+_HAS_FILE = re.compile(r"^\(Sent a (photo|video|voice note|file|sticker) on WhatsApp\. ")
+MAX_MEDIA_BYTES = 15 * 1024 * 1024  # the same as in whatsapp/lib.mjs
+CHAT_FILES_PER_DAY = 100  # one person can't fill the free storage
+PROJECT_FILES_PER_DAY = 500
+MEDIA_BATCH = 30
+MEDIA_DAYS = 7
+
+
+def _files_key(project_id: int, who: str) -> str:
+    return f"instaflow:{project_id}:wa:files:{who}:{int(time.time() * 1000) // DAY_MS}"
+
+
+async def message_without_file(db: AsyncSession, project: Project, mid: str) -> Message | None:
+    """The saved message whose photo, video or file isn't here yet. None for chats that aren't
+    kept (family and friends), so nothing of theirs is ever downloaded."""
+    message = await db.scalar(
+        select(Message).where(Message.project_id == project.id, Message.mid == mid)
+    )
+    if message is None or message.attachments or not _HAS_FILE.match(message.text or ""):
+        return None
+    r = get_redis()
+    for who, most in ((message.subscriber_id, CHAT_FILES_PER_DAY), ("", PROJECT_FILES_PER_DAY)):
+        if int(await r.get(_files_key(project.id, who)) or 0) >= most:
+            return None
+    return message
+
+
+async def save_media(
+    db: AsyncSession, project: Project, mid: str, content: bytes, mime: str, name: str
+) -> tuple[bool, list[str]]:
+    """Put the photo, video, voice note or file in its message, in place of the note.
+
+    Returns (saved, files to delete again). Anything we can't keep leaves the note as it is."""
+    message = await message_without_file(db, project, mid)
+    mime = mime.split(";")[0].strip().lower()
+    if message is None or not content or "svg" in mime or "html" in mime:
+        return False, []
+    subscriber_id = message.subscriber_id
+    await db.commit()  # the upload takes a while: hold nothing meanwhile
+    try:
+        stored = await store_attachment(
+            content, name, mime, folder=f"instaflow/whatsapp/{project.id}",
+            max_bytes=MAX_MEDIA_BYTES, allow_video=True,
+        )
+    except AttachmentError as exc:
+        logger.info("WhatsApp file not kept (project %s): %s", project.id, exc)
+        return False, []
+    lead = await db.scalar(
+        select(Lead).where(Lead.project_id == project.id, Lead.subscriber_id == subscriber_id)
+    )
+    if lead is not None:
+        await lock_lead(db, lead)
+    message = await db.scalar(
+        select(Message)
+        .where(Message.project_id == project.id, Message.mid == mid)
+        .execution_options(populate_existing=True)
+    )
+    if lead is None or message is None or message.attachments:
+        await db.commit()
+        return False, [str(stored["url"])]  # deleted, or sent twice, during the upload
+    kind = "audio" if mime.startswith("audio/") else str(stored["media_type"])
+    file: dict[str, Any] = {"type": kind, "url": stored["url"], "size": stored["size"]}
+    if name:
+        file["name"] = stored["name"]
+    message.attachments = [file]
+    message.text = _MEDIA.sub("", message.text).strip()
+    await db.commit()
+    r = get_redis()
+    for who in (subscriber_id, ""):
+        await r.incr(_files_key(project.id, who))
+        await r.expire(_files_key(project.id, who), 2 * DAY_MS // 1000)
+    await publish_inbox_event(project.id, subscriber_id, "message.file", {"mid": mid})
+    return True, []
+
+
+async def request_missing_media(db: AsyncSession, project: Project) -> int:
+    """Ask the service for recent photos and files that never came (it was restarting)."""
+    rows = await db.execute(
+        select(Message.mid, Message.text)
+        .join(
+            Lead,
+            (Lead.project_id == Message.project_id)
+            & (Lead.subscriber_id == Message.subscriber_id),
+        )
+        .where(
+            Message.project_id == project.id,
+            Lead.channel == "whatsapp",
+            Message.mid.is_not(None),
+            Message.created_at_ms > int(time.time() * 1000) - MEDIA_DAYS * DAY_MS,
+            Message.text.like("(Sent a % on WhatsApp.%"),
+        )
+        .order_by(Message.created_at_ms.desc())
+        .limit(MEDIA_BATCH * 2)
+    )
+    ids = [str(mid) for mid, text in rows if _HAS_FILE.match(text)][:MEDIA_BATCH]
+    if not ids:
+        return 0
+    try:
+        await _call("POST", f"/sessions/{project.id}/media", {"ids": ids})
+    except WhatsAppError as exc:
+        logger.info("Could not ask for WhatsApp files: %s", exc)
+        return 0
+    return len(ids)
 
 
 async def import_message(

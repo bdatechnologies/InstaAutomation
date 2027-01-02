@@ -12,6 +12,10 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let events = []; // the messages the API accepted
 let answer = () => 200; // what the API says to a message
+let files = []; // the photos and files it was given
+let wanted = () => true; // does the API keep this chat?
+let downloads = [];
+let sent = []; // what went out on WhatsApp
 let api, service, port, dir;
 
 async function until(check, what) {
@@ -34,6 +38,8 @@ async function startService() {
     },
     silent: true,
   });
+  service.on('message', (m) => m.downloaded && downloads.push(m.downloaded));
+  service.on('message', (m) => m.sent && sent.push(m.sent));
   const base = `http://127.0.0.1:${port}`;
   await until(() => fetch(`${base}/health`).then((r) => r.ok, () => false), 'service up');
   const headers = { 'x-whatsapp-secret': 'test' };
@@ -50,9 +56,16 @@ const texts = () => events.map((e) => e.text);
 before(async () => {
   dir = await mkdtemp(path.join(os.tmpdir(), 'wa-test-'));
   api = createServer((req, res) => {
-    let raw = '';
-    req.on('data', (d) => (raw += d));
+    const parts = [];
+    req.on('data', (d) => parts.push(d));
     req.on('end', () => {
+      const raw = Buffer.concat(parts);
+      const url = new URL(req.url, 'http://api');
+      if (url.pathname.endsWith('/media')) {
+        const q = Object.fromEntries(url.searchParams);
+        if (req.method === 'POST') files.push({ ...q, body: raw.toString() });
+        return res.end(JSON.stringify(req.method === 'POST' ? { saved: true } : { wanted: wanted(q.id) }));
+      }
       const event = JSON.parse(raw);
       const code = event.type === 'message' ? answer(event) : 200;
       if (event.type === 'message' && code === 200) events.push(event);
@@ -68,6 +81,10 @@ before(async () => {
 });
 afterEach(() => {
   events = [];
+  files = [];
+  downloads = [];
+  sent = [];
+  wanted = () => true;
   answer = () => 200;
 });
 after(async () => {
@@ -134,4 +151,81 @@ test('the inside id of a hidden-number chat is never given as a phone number', a
   receive({ id: 'g2', from, body: 'hello?' }, '919811112222');
   await until(() => events.length === 2, 'arrived');
   assert.deepEqual(events.map((e) => e.number), ['', '919811112222']);
+});
+
+const jpeg = (text) => ({ mimetype: 'image/jpeg', data: Buffer.from(text).toString('base64') });
+
+test('photos follow their message, from the customer and from the phone itself', async () => {
+  receive({ id: 'h1', type: 'image', hasMedia: true, body: '', file: jpeg('theirs') });
+  receive({ id: 'h2', type: 'image', hasMedia: true, body: '', file: jpeg('mine'), fromMe: true, to: '919811112222@c.us' });
+  await until(() => files.length === 2, 'both photos');
+  assert.deepEqual(files.map((f) => [f.id, f.mime, f.body, f.project_id]).sort(), [
+    ['h1', 'image/jpeg', 'theirs', '1'],
+    ['h2', 'image/jpeg', 'mine', '1'],
+  ]);
+});
+
+test('a photo still on its way is asked for again', async () => {
+  receive({ id: 'i1', type: 'image', hasMedia: true, slow: 2, file: jpeg('late') });
+  await until(() => files.length === 1, 'the photo');
+  assert.equal(downloads.length, 3);
+});
+
+test('private chats, view-once photos and huge files are never downloaded', async () => {
+  wanted = (id) => id !== 'j1';
+  receive({ id: 'j1', type: 'image', hasMedia: true, file: jpeg('family') });
+  receive({ id: 'j2', type: 'image', hasMedia: true, file: jpeg('once'), _data: { isViewOnce: true } });
+  receive({ id: 'j3', type: 'video', hasMedia: true, file: jpeg('big'), _data: { size: 90_000_000 } });
+  receive({ id: 'j4', type: 'image', hasMedia: true, file: jpeg('fine') });
+  await until(() => files.length === 1, 'the normal one');
+  assert.deepEqual(downloads, ['j4']);
+});
+
+test('the API can ask for a photo that never came', async () => {
+  await fetch(`http://127.0.0.1:${port}/sessions/1/media`, {
+    method: 'POST',
+    headers: { 'x-whatsapp-secret': 'test', 'content-type': 'application/json' },
+    body: JSON.stringify({ ids: ['old1'] }),
+  });
+  await until(() => files.length === 1, 'the old photo');
+  assert.deepEqual([files[0].id, files[0].body], ['old1', 'old']);
+});
+
+test('a photo announced before its file is ready still comes', async () => {
+  receive({ id: 'k1', type: 'image', hasMedia: false });
+  await until(() => files.length === 1, 'the photo');
+  assert.equal(files[0].id, 'k1');
+});
+
+const sendFile = (body) =>
+  fetch(`http://127.0.0.1:${port}/sessions/1/sendfile`, {
+    method: 'POST',
+    headers: { 'x-whatsapp-secret': 'test', 'content-type': 'application/json' },
+    body: JSON.stringify({ chat: '919811112222@c.us', ...body }),
+  }).then((r) => r.json());
+const STORE = 'https://res.cloudinary.com/x';
+
+test('a photo from the Inbox goes out as a photo, and is not reported back', async () => {
+  const [a, b] = await Promise.all([
+    sendFile({ url: `${STORE}/image/upload/v1/a.jpg`, text: 'look' }),
+    sendFile({ url: `${STORE}/raw/upload/v1/b.pdf`, name: 'Bill.pdf', text: '' }),
+  ]);
+  assert.ok(a.ok && b.ok && a.id && b.id);
+  assert.deepEqual(sent.map((m) => [m.mimetype, m.text, m.filename, m.document]), [
+    ['image/jpeg', 'look', 'a.jpg', false],
+    ['application/pdf', '', 'Bill.pdf', true],
+  ]);
+  // One taken on the phone right then is still news.
+  receive({ id: 'l1', type: 'image', hasMedia: true, file: jpeg('x'), fromMe: true, to: '919811112222@c.us' });
+  await until(() => events.length === 1, 'the phone photo');
+  await wait(200);
+  assert.deepEqual(events.map((e) => e.id), ['l1']);
+});
+
+test('a missing file or a strange address is not sent', async () => {
+  assert.match((await sendFile({ url: `${STORE}/image/upload/v1/gone.jpg` })).reason, /could not be opened/);
+  for (const url of ['http://api:8000/x', 'https://res.cloudinary.com.evil.test/x/image/upload/a.jpg', 'nope']) {
+    assert.equal((await sendFile({ url })).ok, false);
+  }
+  assert.deepEqual(sent, []);
 });

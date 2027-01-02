@@ -37,7 +37,7 @@ import { EmptyIcon, EmptyState } from './EmptyState';
 import { TeamIcon } from './teamIcons';
 import type { PersonRef } from './TeammateCard';
 import { EMPTY_FILTERS, ViewEditor, describeFilters, matchesView, type InboxViewItem, type ViewDraft, type ViewFilters } from './InboxViews';
-import { FormattedText, plainPreview } from './FormattedText';
+import { FormattedText, LinkedText, plainPreview } from './FormattedText';
 import { PageTour, TourButton, useTour, type TourStep } from './PageTour';
 import {
   BarChart3,
@@ -6794,7 +6794,7 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                                   {chatSearchOpen && chatSearchQuery.trim() ? (
                                     <Highlight text={m.text} query={chatSearchQuery} />
                                   ) : (
-                                    m.text
+                                    <LinkedText text={m.text} />
                                   )}
                                 </span>
                               ) : (
@@ -6850,6 +6850,22 @@ export function LiveInbox({ projectId, initialSubscriberId = null, startList = n
                                             </span>
                                           )}
                                         </a>
+                                      ) : att.type === 'audio' ? (
+                                        <audio key={aIdx} controls preload="metadata" aria-label="Voice note" className="block w-[250px] max-w-full h-10">
+                                          <source src={att.url} />
+                                          {/* Older iPhones can't play WhatsApp's voice notes: they get an MP3. */}
+                                          <source src={att.url.replace(/\.(ogg|oga|opus)$/i, '.mp3')} type="audio/mpeg" />
+                                        </audio>
+                                      ) : att.type === 'video' && !out && /\.(mp4|webm|mov|3gp)(\?|$)/i.test(att.url) ? (
+                                        <video
+                                          key={aIdx}
+                                          src={att.url}
+                                          controls
+                                          playsInline
+                                          preload="metadata"
+                                          aria-label={att.name || 'Video'}
+                                          className={`block w-[240px] max-w-full max-h-72 bg-black ${mediaOnly ? 'rounded-[18px]' : 'rounded-xl'}`}
+                                        />
                                       ) : (
                                         <a
                                           key={aIdx}

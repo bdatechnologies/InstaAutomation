@@ -14,8 +14,11 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import {
   digits,
+  isFile,
   isPersonalChat,
+  MAX_MEDIA_BYTES,
   messageText,
+  outgoingFile,
   Outbox,
   projectIdFrom,
   sameSecret,
@@ -25,7 +28,7 @@ import {
 } from './lib.mjs';
 
 const require = createRequire(import.meta.url);
-const { Client, LocalAuth } = require('whatsapp-web.js');
+const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 const QRCode = require('qrcode');
 
 // Its own name: a shared PORT (e.g. the api's PORT=8000 in Coolify) must not move it.
@@ -119,6 +122,8 @@ function session(pid) {
       sentIds: new Set(), // our own sends, so they aren't reported back as "sent from the phone"
       sending: new Map(), // "chat\ntext" -> count: sends in flight (WhatsApp echoes them first)
       expectNumber: '', // the number typed in the Connect dialog: a scan by another phone is refused
+      sendingFile: Promise.resolve(), // settles once the files being sent have their ids
+      files: Promise.resolve(), // photos and files on their way to the API, one at a time
       photoAt: new Map(), // chat -> when its profile photo was last looked up
       saved: false, // has a saved login: a failed start is tried again without anyone asking
       retries: 0,
@@ -245,11 +250,87 @@ async function sendPhotos(s, chats) {
   }
 }
 
+// --- Photos, videos, voice notes and files -------------------------------------------------------
+
+const MEDIA_TRIES = 4;
+
+async function mediaApi(s, id, query = {}, body = undefined) {
+  const q = new URLSearchParams({ project_id: s.pid, id, ...query });
+  const res = await fetch(`${API_URL}/api/internal/whatsapp/media?${q}`, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'x-whatsapp-secret': SECRET, 'content-type': 'application/octet-stream' },
+    body,
+    signal: AbortSignal.timeout(90_000), // the API puts it in the file storage meanwhile
+  });
+  if (!res.ok) throw Object.assign(new Error(`api ${res.status}`), { status: res.status });
+  return res.json();
+}
+
+const within = (promise, ms) => {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('timed out')), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+};
+
+/** The file of a message the API has saved. If it can't be had, the note in the chat stays. */
+async function sendFile(s, msg) {
+  const id = String(msg.id?._serialized || '').slice(0, 250);
+  if (!id || !isFile(msg.type)) return;
+  if (msg._data?.isViewOnce) return; // meant to be seen once, on the phone: never kept
+  const tooBig = (size) => {
+    if (!(size > MAX_MEDIA_BYTES)) return false;
+    log('file too big, not fetched project', s.pid, msg.type, Math.round(size / 1024 / 1024), 'MB');
+    return true;
+  };
+  if (tooBig(Number(msg._data?.size))) return;
+  const client = s.client;
+  let file = null;
+  for (let attempt = 0; attempt < MEDIA_TRIES; attempt += 1) {
+    // One just sent from the phone may still be on its way to WhatsApp's servers.
+    if (attempt) await new Promise((r) => setTimeout(r, 2000 * 2 ** attempt));
+    if (!client || s.client !== client) return;
+    try {
+      // Asked first: chats that aren't in the Inbox (family, friends) are never downloaded.
+      if (!file && !(await mediaApi(s, id)).wanted) return;
+      if (!file && !msg.hasMedia) msg = (await within(client.getMessageById(id), 30_000)) || msg;
+      file ||= await within(msg.downloadMedia(), 60_000);
+      if (!file?.data) {
+        file = null;
+        continue;
+      }
+      const bytes = Buffer.from(file.data, 'base64');
+      if (tooBig(bytes.length)) return;
+      const { saved } = await mediaApi(
+        s, id, { mime: String(file.mimetype || ''), name: String(file.filename || '').slice(0, 200) }, bytes,
+      );
+      log('file project', s.pid, msg.type, saved ? 'saved' : 'not kept');
+      return;
+    } catch (err) {
+      log('file failed project', s.pid, msg.type, String(err?.message || err).slice(0, 120));
+      if (err?.status >= 400 && err.status < 500) return; // asking again can't help
+    }
+  }
+}
+
+/** One after the other, so ten photos at once don't fill this small server's memory. */
+function queueFile(s, get) {
+  s.files = s.files
+    .then(async () => {
+      const msg = await get();
+      if (msg) await sendFile(s, msg);
+    })
+    .catch((e) => log('file failed', String(e?.message || e).slice(0, 120)));
+}
+
 async function relay(s, msg, fromMe) {
   const chatJid = String(fromMe ? msg.to : msg.from);
   const kind = chatJid.split('@')[1] || '?';
   const skip = (why) => log('skipped message project', s.pid, `(${why}, ${kind}, ${msg.type})`);
   if (!isPersonalChat(chatJid)) return skip('not a personal chat');
+  // A file we are sending is announced before we know its id, and has no words to know it by.
+  if (fromMe && isFile(msg.type)) await s.sendingFile;
   if (fromMe && s.sentIds.has(msg.id?._serialized)) return; // a reply we sent ourselves
   const text = String(msg.body ?? '').trim();
   // WhatsApp announces our own send before sendMessage() returns its id: match it by text.
@@ -259,7 +340,7 @@ async function relay(s, msg, fromMe) {
   const { number, name } = await contactOf(s, msg, chatJid, fromMe);
   if (!fromMe && number && number === s.selfNumber) return skip('from this number');
   log('message project', s.pid, fromMe ? '(sent from phone)' : '(received)', kind, msg.type);
-  await outbox.add({
+  const delivered = await outbox.add({
     type: 'message',
     project_id: Number(s.pid),
     id: msg.id?._serialized ? String(msg.id._serialized).slice(0, 250) : null,
@@ -271,6 +352,7 @@ async function relay(s, msg, fromMe) {
     at_ms: Number(msg.timestamp) ? Number(msg.timestamp) * 1000 : Date.now(),
   });
   // After the message, so a slow photo never holds it up.
+  if (delivered && isFile(msg.type)) queueFile(s, () => msg);
   if (!fromMe) await sendPhoto(s, chatJid, number);
 }
 
@@ -457,33 +539,59 @@ async function logout(pid) {
   return view(s);
 }
 
-async function send(pid, chat, text) {
+/** A photo, video or document out of our storage, ready to send. */
+async function fetchFile({ url, mime, filename, document }) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(30_000), redirect: 'error' });
+  if (!res.ok) throw new Error('The file could not be opened. Add it again.');
+  if (Number(res.headers.get('content-length')) > MAX_MEDIA_BYTES) throw new Error('The file is too big for WhatsApp.');
+  const bytes = Buffer.from(await res.arrayBuffer());
+  if (bytes.length > MAX_MEDIA_BYTES) throw new Error('The file is too big for WhatsApp.');
+  const type = mime || String(res.headers.get('content-type') || 'video/mp4').split(';')[0];
+  return { media: new MessageMedia(type, bytes.toString('base64'), filename, bytes.length), document };
+}
+
+async function send(pid, chat, text, file = null) {
   const s = sessions.get(pid);
   if (!s?.client || s.status !== 'linked') return { ok: false, reason: 'WhatsApp is not connected.' };
   const body = String(text ?? '').trim();
-  if (!body) return { ok: false, reason: 'Message is empty.' };
+  if (!body && !file) return { ok: false, reason: 'Message is empty.' };
   if (!isPersonalChat(chat)) return { ok: false, reason: 'Only personal chats can be answered.' };
   const key = `${chat}\n${body}`;
   const wait = s.lastSendAt + MIN_SEND_GAP_MS - Date.now();
   s.lastSendAt = Math.max(Date.now(), s.lastSendAt + MIN_SEND_GAP_MS);
   if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  let known = () => {}; // called once the file's id is known, or it wasn't sent
+  let marked = false;
+  const mark = () => {
+    marked = true;
+    s.sending.set(key, (s.sending.get(key) || 0) + 1);
+  };
   try {
+    const ready = file ? await fetchFile(file) : null;
     const waChat = await s.client.getChatById(chat);
     await waChat.sendStateTyping();
     await new Promise((r) => setTimeout(r, typingDelayMs(body)));
-    s.sending.set(key, (s.sending.get(key) || 0) + 1);
-    const sent = await waChat.sendMessage(body);
+    if (ready) {
+      const before = s.sendingFile;
+      const sentOne = new Promise((r) => (known = r));
+      s.sendingFile = before.then(() => sentOne);
+    } else mark();
+    const sent = ready
+      ? await waChat.sendMessage(ready.media, { caption: body || undefined, sendMediaAsDocument: ready.document })
+      : await waChat.sendMessage(body);
     const id = sent?.id?._serialized || null;
     if (id) {
       s.sentIds.add(id);
       if (s.sentIds.size > 500) s.sentIds.delete(s.sentIds.values().next().value);
     }
+    if (ready && !id) mark(); // no id to know it by: the next best thing
     return { ok: true, id };
   } catch (err) {
     return { ok: false, reason: String(err.message || err).slice(0, 200) };
   } finally {
+    known();
     // Keep the marker a little longer: the echo can arrive just after the send returns.
-    setTimeout(() => {
+    if (marked) setTimeout(() => {
       const n = (s.sending.get(key) || 1) - 1;
       if (n > 0) s.sending.set(key, n);
       else s.sending.delete(key);
@@ -531,7 +639,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/health') return reply(res, 200, { ok: true });
     if (!sameSecret(req.headers['x-whatsapp-secret'], SECRET)) return reply(res, 401, { ok: false });
 
-    const m = url.pathname.match(/^\/sessions\/([^/]+)(?:\/(start|logout|send|photos))?$/);
+    const m = url.pathname.match(/^\/sessions\/([^/]+)(?:\/(start|logout|send|sendfile|photos|media))?$/);
     const pid = m ? projectIdFrom(m[1]) : null;
     if (!pid) return reply(res, 404, { ok: false, reason: 'Not found.' });
     const action = m[2] || '';
@@ -558,12 +666,28 @@ const server = createServer(async (req, res) => {
       const body = await readJson(req);
       return reply(res, 200, await send(pid, String(body.chat || ''), body.text));
     }
+    if (req.method === 'POST' && action === 'sendfile') {
+      const body = await readJson(req);
+      const file = outgoingFile(body.url, body.name);
+      if (!file) return reply(res, 200, { ok: false, reason: 'Only files added in the Inbox can be sent.' });
+      return reply(res, 200, await send(pid, String(body.chat || ''), body.text, file));
+    }
     if (req.method === 'POST' && action === 'photos') {
       const body = await readJson(req);
       const s = sessions.get(pid);
       if (!s?.client || s.status !== 'linked') return reply(res, 200, { ok: false });
       const chats = Array.isArray(body.chats) ? body.chats.slice(0, 50) : [];
       void sendPhotos(s, chats).catch((e) => log('photos failed', String(e?.message || e)));
+      return reply(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && action === 'media') {
+      const body = await readJson(req);
+      const s = sessions.get(pid);
+      if (!s?.client || s.status !== 'linked') return reply(res, 200, { ok: false });
+      const client = s.client;
+      for (const id of Array.isArray(body.ids) ? body.ids.slice(0, 30) : []) {
+        queueFile(s, () => (s.client === client ? within(client.getMessageById(String(id)), 30_000) : null));
+      }
       return reply(res, 200, { ok: true });
     }
     return reply(res, 404, { ok: false, reason: 'Not found.' });

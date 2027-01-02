@@ -5,9 +5,9 @@ from __future__ import annotations
 import hmac
 import logging
 import time
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,6 +19,7 @@ from app.models.project import Project
 from app.services import whatsapp as wa
 from app.services.audit import audited
 from app.services.bot.respond import handled, person_owes_reply
+from app.services.media.cleanup import schedule_media_cleanup
 from app.services.project_lock import lock_project
 
 logger = logging.getLogger(__name__)
@@ -230,16 +231,51 @@ class EventIn(BaseModel):
     url: str | None = Field(default=None, max_length=2048)  # a contact's profile photo
 
 
-@router.post("/api/internal/whatsapp/event")
+def from_service(x_whatsapp_secret: str = Header(default="")) -> None:
+    secret = get_settings().WHATSAPP_SERVICE_SECRET
+    if not secret or not hmac.compare_digest(x_whatsapp_secret.encode(), secret.encode()):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
+
+
+@router.get("/api/internal/whatsapp/media", dependencies=[Depends(from_service)])
+async def whatsapp_media_wanted(
+    project_id: int,
+    id: Annotated[str, Query(max_length=256)],
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, bool]:
+    """Asked before the service downloads anything from the phone's chats."""
+    project = await db.get(Project, project_id)
+    wanted = project is not None and await wa.message_without_file(db, project, id) is not None
+    return {"wanted": wanted}
+
+
+@router.post("/api/internal/whatsapp/media", dependencies=[Depends(from_service)])
+async def whatsapp_media(
+    request: Request,
+    project_id: int,
+    id: Annotated[str, Query(max_length=256)],
+    mime: Annotated[str, Query(max_length=200)],
+    name: Annotated[str, Query(max_length=300)] = "",
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, bool]:
+    """The photo, video, voice note or file of a message saved a moment ago."""
+    project = await db.get(Project, project_id)
+    if project is None:
+        return {"saved": False}
+    try:
+        saved, unused = await wa.save_media(db, project, id, await request.body(), mime, name)
+    except RuntimeError as exc:  # the storage didn't answer: the service tries again
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    await schedule_media_cleanup(getattr(request.app.state, "arq", None), unused)
+    return {"saved": saved}
+
+
+@router.post("/api/internal/whatsapp/event", dependencies=[Depends(from_service)])
 async def whatsapp_event(
     body: EventIn,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    x_whatsapp_secret: str = Header(default=""),
 ) -> dict[str, str]:
-    secret = get_settings().WHATSAPP_SERVICE_SECRET
-    if not secret or not hmac.compare_digest(x_whatsapp_secret.encode(), secret.encode()):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
     project = await db.scalar(select(Project).where(Project.id == body.project_id))
     if project is None:
         return {"status": "ignored"}
@@ -248,6 +284,7 @@ async def whatsapp_event(
         await wa.apply_status(db, project, event)
         if body.status == "linked":
             await wa.request_missing_photos(db, project)
+            await wa.request_missing_media(db, project)
         return {"status": "ok"}
     if body.type == "contacts":
         await wa.save_known_contacts(db, project, body.numbers or [])

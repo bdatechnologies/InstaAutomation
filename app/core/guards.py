@@ -19,6 +19,7 @@ BODY_LIMITS: tuple[tuple[str, int], ...] = (
     ("/api/widget/upload/video/", 51 * MB),
     ("/api/widget/upload", 11 * MB),
     ("/api/media/upload", 16 * MB),
+    ("/api/internal/whatsapp/media", 16 * MB),
     ("/api/knowledge/docs", 11 * MB),
     ("/api/auth/me/chat-theme", 2 * MB),
     ("/api/auth/", 32 * KB),

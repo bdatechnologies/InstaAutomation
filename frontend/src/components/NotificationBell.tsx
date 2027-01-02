@@ -273,7 +273,8 @@ export function NotificationBell({
       ...data.items.filter((n) => !n.is_read && n.subscriber_id !== reading).map((n) => n.created_at_ms),
     );
     const isNews = newestRef.current !== null && newest > newestRef.current;
-    newestRef.current = Math.max(newestRef.current ?? 0, newest);
+    // Read ones count as seen too: a chat marked as unread again is no news.
+    newestRef.current = Math.max(newestRef.current ?? 0, ...data.items.map((n) => n.created_at_ms));
     if (isNews && Date.now() - rangAtRef.current > 4000) ring();
   }, [ring, only, projectId]);
 

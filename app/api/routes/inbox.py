@@ -447,7 +447,8 @@ async def _reads_start_ms(db: AsyncSession) -> int:
 async def _mark_read(
     db: AsyncSession, project_id: int, subscriber_id: str, username: str, at_ms: int
 ) -> None:
-    """Remember that this teammate has read the chat up to now (the caller commits)."""
+    """Remember that this teammate has read the chat up to now (the caller commits). Its news in
+    their bell is read with it: the red number on Inbox counts those."""
     if not username:
         return
     row = await db.get(InboxRead, (project_id, subscriber_id, username))
@@ -458,6 +459,20 @@ async def _mark_read(
         ))
     elif row.read_at_ms < at_ms:
         row.read_at_ms = at_ms
+    seen = await db.execute(
+        update(Notification)
+        .where(
+            Notification.username == username,
+            Notification.project_id == project_id,
+            Notification.subscriber_id == subscriber_id,
+            Notification.kind == "message",
+            Notification.is_read.is_(False),
+            Notification.created_at_ms <= at_ms,
+        )
+        .values(is_read=True)
+    )
+    if seen.rowcount:
+        tell_after_commit(db, "bell.read", [username])
 
 
 async def _unread_counts(
@@ -3049,6 +3064,22 @@ async def set_unread(
         row = await db.get(InboxRead, (project.id, subscriber_id, username))
         if row is not None and last:
             row.read_at_ms = last - 1
+            bell = await db.scalar(
+                select(Notification.id)
+                .where(
+                    Notification.username == username,
+                    Notification.project_id == project.id,
+                    Notification.subscriber_id == subscriber_id,
+                    Notification.kind == "message",
+                )
+                .order_by(desc(Notification.created_at_ms))
+                .limit(1)
+            )
+            if bell is not None:
+                await db.execute(
+                    update(Notification).where(Notification.id == bell).values(is_read=False)
+                )
+                tell_after_commit(db, "bell.read", [username])
     await db.commit()
     counts = await _unread_counts(db, project.id, [subscriber_id], username)
     return {"unread_count": min(counts.get(subscriber_id, 0), 99)}
@@ -3064,8 +3095,8 @@ async def mark_agent_seen(
     """Record that a teammate has read the visitor's latest messages."""
     lead = await _get_lead(db, project, subscriber_id)
     now_ms = int(time.time() * 1000)
+    await lock_lead(db, lead)  # first, like a new message does: they never wait for each other
     await _mark_read(db, project.id, subscriber_id, str(user.get("sub") or ""), now_ms)
-    await lock_lead(db, lead)
     meta = dict(lead.metadata_json or {})
     meta["agent_seen_at_ms"] = now_ms
     lead.metadata_json = meta

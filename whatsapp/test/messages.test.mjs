@@ -15,6 +15,7 @@ let answer = () => 200; // what the API says to a message
 let files = []; // the photos and files it was given
 let wanted = () => true; // does the API keep this chat?
 let downloads = [];
+let selfPhotos = [];
 let sent = []; // what went out on WhatsApp
 let api, service, port, dir;
 
@@ -67,6 +68,7 @@ before(async () => {
         return res.end(JSON.stringify(req.method === 'POST' ? { saved: true } : { wanted: wanted(q.id) }));
       }
       const event = JSON.parse(raw);
+      if (event.type === 'self_photo') selfPhotos.push(event.url);
       const code = event.type === 'message' ? answer(event) : 200;
       if (event.type === 'message' && code === 200) events.push(event);
       res.writeHead(code).end('{}');
@@ -228,4 +230,14 @@ test('a missing file or a strange address is not sent', async () => {
     assert.equal((await sendFile({ url })).ok, false);
   }
   assert.deepEqual(sent, []);
+});
+
+test('the photo of the linked number itself is passed on, once', async () => {
+  await until(() => selfPhotos.length > 0, 'own photo');
+  const before = selfPhotos.length;
+  receive({ id: 'm1', body: 'hi', fromMe: true, to: '919811112222@c.us' });
+  await until(() => events.length === 1, 'arrived');
+  await wait(150);
+  assert.equal(selfPhotos[0], 'https://pps.whatsapp.net/me.jpg');
+  assert.equal(selfPhotos.length, before);
 });

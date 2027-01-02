@@ -55,7 +55,8 @@ class Client extends EventEmitter {
   async getMessageById(id) {
     return message({ id, from: 'a@c.us', type: 'image', hasMedia: true, file: { mimetype: 'image/jpeg', data: 'b2xk' } });
   }
-  async getProfilePicUrl() {
+  async getProfilePicUrl(jid) {
+    if (jid === this.info?.wid?._serialized) return 'https://pps.whatsapp.net/me.jpg';
     return null;
   }
 }
@@ -107,7 +108,7 @@ process.on('message', (m) => {
   const client = clients.get(`p${m.pid}`);
   if (m.do === 'crash') client.close();
   if (m.do === 'ready') {
-    client.info = { wid: { user: m.number }, pushname: 'Test' };
+    client.info = { wid: { user: m.number, _serialized: `${m.number}@c.us` }, pushname: 'Test' };
     client.emit('ready');
   }
   if (m.do === 'message') {

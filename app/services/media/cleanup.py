@@ -177,7 +177,9 @@ async def project_media(db: AsyncSession, project: Project) -> list[str]:
         )
     ).all():
         urls += files_in(text, cover)
-    for settings_blob in (project.widget_settings, project.help_settings):
+    for settings_blob in (
+        project.widget_settings, project.help_settings, project.whatsapp_settings
+    ):
         if settings_blob:
             urls += _URL_IN_TEXT.findall(json.dumps(settings_blob))
     return list(dict.fromkeys(urls))
@@ -241,6 +243,7 @@ async def still_used(db: AsyncSession, url: str) -> bool:
         .where(
             cast(Project.widget_settings, String).contains(url)
             | cast(Project.help_settings, String).contains(url)
+            | cast(Project.whatsapp_settings, String).contains(url)
         )
         .limit(1),
     ]

@@ -292,6 +292,9 @@ async def whatsapp_event(
     if body.type == "ack":
         await wa.apply_ack(db, project, body.id or "", body.ack or 0)
         return {"status": "ok"}
+    if body.type == "self_photo":
+        await wa.save_self_photo(db, project, body.url or "")
+        return {"status": "ok"}
     if body.type == "photo":
         await wa.save_photo(db, project, event)
         return {"status": "ok"}

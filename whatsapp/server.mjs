@@ -124,6 +124,7 @@ function session(pid) {
       expectNumber: '', // the number typed in the Connect dialog: a scan by another phone is refused
       sendingFile: Promise.resolve(), // settles once the files being sent have their ids
       files: Promise.resolve(), // photos and files on their way to the API, one at a time
+      selfPhotoAt: 0, // when our own profile photo was last looked up
       photoAt: new Map(), // chat -> when its profile photo was last looked up
       saved: false, // has a saved login: a failed start is tried again without anyone asking
       retries: 0,
@@ -240,6 +241,20 @@ async function sendPhoto(s, chatJid, number) {
   });
 }
 
+/** The linked number's own photo, for what is sent from the phone itself (at most once a day). */
+async function sendSelfPhoto(s) {
+  const own = s.client?.info?.wid?._serialized;
+  if (!own || s.status !== 'linked' || Date.now() - s.selfPhotoAt < PHOTO_EVERY_MS) return;
+  s.selfPhotoAt = Date.now();
+  try {
+    const url = await s.client.getProfilePicUrl(own);
+    if (url) await notify({ type: 'self_photo', project_id: Number(s.pid), url: String(url) });
+  } catch (err) {
+    s.selfPhotoAt = 0; // a hiccup: again with the next message from the phone
+    log('own photo lookup failed project', s.pid, String(err?.message || err).slice(0, 120));
+  }
+}
+
 /** Photos for chats that don't have one yet, one by one so WhatsApp isn't flooded. */
 async function sendPhotos(s, chats) {
   const client = s.client;
@@ -353,7 +368,8 @@ async function relay(s, msg, fromMe) {
   });
   // After the message, so a slow photo never holds it up.
   if (delivered && isFile(msg.type)) queueFile(s, () => msg);
-  if (!fromMe) await sendPhoto(s, chatJid, number);
+  if (fromMe) await sendSelfPhoto(s);
+  else await sendPhoto(s, chatJid, number);
 }
 
 async function startSession(pid, { phone = '', mode = 'qr', importContacts } = {}) {
@@ -452,6 +468,8 @@ async function startSession(pid, { phone = '', mode = 'qr', importContacts } = {
       error: null,
     });
     log('linked project', pid);
+    s.selfPhotoAt = 0;
+    setTimeout(() => void sendSelfPhoto(s), 5_000); // once the API knows which number this is
     if (s.importContacts) {
       s.importContacts = false;
       void reportContacts(s).catch((e) => log('contact import failed', String(e?.message || e)));

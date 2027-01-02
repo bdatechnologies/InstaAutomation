@@ -39,6 +39,7 @@ from app.services.conversations import (
 )
 from app.services.media import contact_photo
 from app.services.media.attachments import AttachmentError, store_attachment
+from app.services.media.cleanup import delete_unused_media
 from app.services.project_lock import lock_project
 
 logger = logging.getLogger(__name__)
@@ -369,6 +370,7 @@ async def send_text(
 async def apply_status(db: AsyncSession, project: Project, event: dict[str, Any]) -> None:
     await lock_project(db, project)  # a teammate may be saving settings right now
     s = wa_settings(project)
+    old_photo = s.get("self_photo")
     status = str(event.get("status") or "off")
     now_ms = int(time.time() * 1000)
     if status == "linked":
@@ -377,12 +379,17 @@ async def apply_status(db: AsyncSession, project: Project, event: dict[str, Any]
             s["linked_at_ms"] = now_ms  # a new number starts its warm-up again
             s.pop("warm_shift", None)
             s.pop("max_per_day", None)
+        if s.get("self_number") != number:
+            s.pop("self_photo", None)  # someone else's face
+            s.pop("self_photo_key", None)
         s["self_number"] = number
         s["self_name"] = str(event.get("self_name") or "")[:120]
         s["error"] = ""
     elif status == "off":
         s.pop("self_number", None)
         s.pop("self_name", None)
+        s.pop("self_photo", None)
+        s.pop("self_photo_key", None)
         s.pop("linked_at_ms", None)
         s.pop("warm_shift", None)
         s.pop("max_per_day", None)
@@ -395,6 +402,43 @@ async def apply_status(db: AsyncSession, project: Project, event: dict[str, Any]
     project.whatsapp_settings = s
     tell_after_commit(db, "whatsapp")  # open Channels pages show it without a refresh
     await db.commit()
+    if old_photo and not s.get("self_photo"):
+        await delete_unused_media(db, [old_photo])
+
+
+async def save_self_photo(db: AsyncSession, project: Project, url: str) -> bool:
+    """The linked number's own WhatsApp photo, shown next to what was sent from the phone."""
+    number = wa_settings(project).get("self_number")
+    known = str(wa_settings(project).get("self_photo_key") or "")
+    new = await contact_photo.copy_of(project.id, url, contact_photo.WHATSAPP_HOSTS, known)
+    if new is None:
+        return False
+    await lock_project(db, project)
+    s = wa_settings(project)
+    if not number or s.get("self_number") != number:
+        await db.commit()  # disconnected, or another phone linked, meanwhile
+        await delete_unused_media(db, [new[0]])
+        return False
+    old = s.get("self_photo")
+    s["self_photo"], s["self_photo_key"] = new
+    project.whatsapp_settings = s
+    await db.commit()
+    if old:
+        await delete_unused_media(db, [old])
+    return True
+
+
+def phone_sender(project: Project) -> dict[str, Any]:
+    """Who sent a message typed on the phone itself: the linked WhatsApp account. Which teammate
+    held the phone, WhatsApp doesn't say."""
+    s = wa_settings(project)
+    name = str(s.get("self_name") or "").strip()
+    initials = "".join(part[0] for part in name.split()[:2]).upper()
+    return {
+        "name": f"{name} · Phone" if name else "Phone",
+        "initials": initials or "P",
+        "avatar_url": s.get("self_photo"),
+    }
 
 
 MAX_KNOWN = 5000

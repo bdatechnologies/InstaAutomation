@@ -135,6 +135,19 @@ async def _download(url: str) -> bytes | None:
         return None
 
 
+async def copy_of(
+    project_id: int, url: str, hosts: tuple[str, ...], known: str
+) -> tuple[str, str] | None:
+    """Our own copy of a picture that isn't a contact's: (its address, which picture it is).
+    None if it can't be had, or is the one we already have (`known`)."""
+    parts = _allowed(url, hosts)
+    if parts is None or parts.path[:500] == known or not configure_cloudinary():
+        return None
+    data = await _download(url)
+    copy = await _upload(project_id, data) if data is not None else None
+    return (copy, parts.path[:500]) if copy else None
+
+
 async def save_contact_photo(
     db: AsyncSession, project_id: int, lead: Lead, url: str, hosts: tuple[str, ...]
 ) -> bool:

@@ -1151,7 +1151,7 @@ async def get_thread(
                 "by_email": lead.channel == "web" and _by_email(m),
                 # Who on the team sent it (name + photo), so each reply shows its sender.
                 "author": m.author if m.role == "agent" else None,
-                "agent": profiles.get(m.author) if m.role == "agent" and m.author else None,
+                "agent": _sender(project, m, profiles),
                 # From a chat merged into this one (shown to the team only).
                 "merged_from": m.subscriber_id if m.subscriber_id != subscriber_id else None,
             }
@@ -1349,7 +1349,7 @@ async def get_thread_around(
                 "reply_to": _resolve_reply_to(m.reply_to_mid, reply_by_id, reply_by_mid),
                 "by_email": lead.channel == "web" and _by_email(m),
                 "author": m.author if m.role == "agent" else None,
-                "agent": profiles.get(m.author) if m.role == "agent" and m.author else None,
+                "agent": _sender(project, m, profiles),
                 "merged_from": m.subscriber_id if m.subscriber_id != subscriber_id else None,
             }
             for m in msgs
@@ -1650,6 +1650,19 @@ async def _agent_profile_by_username(
         "initials": _agent_initials(member.display_name),
         "avatar_url": member.avatar_url,
     }
+
+
+def _sender(
+    project: Project, m: Message, profiles: dict[str, dict[str, Any] | None]
+) -> dict[str, Any] | None:
+    """The name and photo next to a team message: the teammate's, or the phone's own."""
+    if m.role != "agent":
+        return None
+    if m.author:
+        return profiles.get(m.author)
+    from app.services import whatsapp as wa
+
+    return wa.phone_sender(project) if m.subscriber_id.startswith(wa.SUBSCRIBER_PREFIX) else None
 
 
 async def _inbox_agent_profile(db: AsyncSession, username: str) -> dict[str, Any] | None:

@@ -47,12 +47,12 @@ export function PickCard({
         onClick={selecting ? onToggleAll : onStart}
         aria-label={selecting ? (all ? 'Clear selection' : allLabel) : `Select ${what}`}
         data-tip={selecting ? undefined : `Select ${what}`}
-        className="apple-press inline-flex items-center h-full px-[8px] rounded-full text-[12.5px] font-medium text-zinc-200 disabled:opacity-40"
+        className="inline-flex items-center h-full px-[8px] rounded-full text-[12.5px] font-medium text-zinc-200 disabled:opacity-40"
       >
         <PickMark on={!selecting || all} some={selecting && !all && count > 0} />
         <span className="pick-reveal" data-open={selecting}>
           <span className="whitespace-nowrap tabular-nums">
-            <span className="block pl-2">{busy ?? (count > 0 ? `${count.toLocaleString()} selected` : 'Select all')}</span>
+            <span className="block pl-2 leading-none">{busy ?? (count > 0 ? `${count.toLocaleString()} selected` : 'Select all')}</span>
           </span>
         </span>
       </button>

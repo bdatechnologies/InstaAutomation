@@ -71,6 +71,7 @@ async def export_activity_csv(
     days: int | None = Query(None, ge=1, le=365),
     from_ms: int | None = Query(None, ge=0),
     to_ms: int | None = Query(None, ge=0),
+    tz_offset_min: int | None = Query(None, ge=-840, le=840),
     db: AsyncSession = Depends(get_db),
     _admin: dict[str, Any] = Depends(get_main_admin),
 ) -> Response:
@@ -87,7 +88,7 @@ async def export_activity_csv(
         to_ms=to_ms,
         paginate=False,
     )
-    body = render_csv(data["items"])
+    body = render_csv(data["items"], tz_offset_min=tz_offset_min)
     return Response(
         content=body,
         media_type="text/csv; charset=utf-8",

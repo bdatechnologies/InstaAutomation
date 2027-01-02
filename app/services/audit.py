@@ -9,7 +9,7 @@ import time
 from collections import Counter
 from collections.abc import AsyncGenerator, Callable
 from contextvars import ContextVar
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import Depends, Request
@@ -317,15 +317,20 @@ async def query_feed(
     }
 
 
-def render_csv(items: list[dict[str, Any]]) -> str:
-    """Serialize enriched activity entries to formula-safe RFC 4180 CSV."""
+def render_csv(items: list[dict[str, Any]], tz_offset_min: int | None = None) -> str:
+    """Serialize enriched activity entries to Excel-friendly, formula-safe RFC 4180 CSV.
+
+    `tz_offset_min` matches JS `Date.prototype.getTimezoneOffset()` (e.g. -330 for IST +05:30).
+    """
+    local_tz = timezone(timedelta(minutes=-tz_offset_min)) if tz_offset_min is not None else UTC
     buf = io.StringIO()
+    buf.write("\ufeff")  # UTF-8 BOM so Excel displays names/symbols cleanly
     writer = csv.writer(buf, lineterminator="\r\n")
     writer.writerow(
         [
             "ID",
-            "Timestamp (UTC)",
-            "Timestamp (ms)",
+            "Date",
+            "Time",
             "Username",
             "Display Name",
             "Role",
@@ -335,16 +340,18 @@ def render_csv(items: list[dict[str, Any]]) -> str:
             "Detail",
             "Project",
             "IP",
+            "Timestamp (UTC)",
         ]
     )
     for item in items:
         at_ms = item.get("at_ms") or 0
-        iso_utc = datetime.fromtimestamp(at_ms / 1000, tz=UTC).isoformat()
+        dt_utc = datetime.fromtimestamp(at_ms / 1000, tz=UTC)
+        dt_local = dt_utc.astimezone(local_tz)
         writer.writerow(
             [
                 item.get("id", ""),
-                iso_utc,
-                at_ms,
+                dt_local.strftime("%Y-%m-%d"),
+                dt_local.strftime("%I:%M:%S %p"),
                 csv_safe(item.get("username", "")),
                 csv_safe(item.get("display_name", "")),
                 csv_safe(item.get("role_label", item.get("role", ""))),
@@ -354,6 +361,7 @@ def render_csv(items: list[dict[str, Any]]) -> str:
                 csv_safe(item.get("detail", "")),
                 csv_safe(item.get("project", "")),
                 csv_safe(item.get("ip", "")),
+                dt_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
             ]
         )
     return buf.getvalue()

@@ -297,16 +297,31 @@ async def test_csv_export_formula_safe_and_filtered(
     await _seed(db)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        r = await client.get("/api/audit/export")
+        r = await client.get("/api/audit/export", params={"tz_offset_min": -330})
         assert r.status_code == 200
         assert "text/csv" in r.headers["content-type"]
         assert "activity-log.csv" in r.headers["content-disposition"]
+        assert r.text.startswith("\ufeff")
 
-        parsed = list(csv.reader(io.StringIO(r.text)))
-        assert parsed[0][0] == "ID"
-        assert parsed[0][4] == "Display Name"
-        assert parsed[0][5] == "Role"
+        parsed = list(csv.reader(io.StringIO(r.text.lstrip("\ufeff"))))
+        assert parsed[0] == [
+            "ID",
+            "Date",
+            "Time",
+            "Username",
+            "Display Name",
+            "Role",
+            "Category",
+            "Severity",
+            "Action",
+            "Detail",
+            "Project",
+            "IP",
+            "Timestamp (UTC)",
+        ]
         assert len(parsed) == 7  # header + 6 rows
+        assert parsed[1][12].endswith(" UTC")
+        assert "E+" not in parsed[1][1] and "E+" not in parsed[1][2]
 
         details = [row[9] for row in parsed[1:]]
         assert any(d.startswith("'=HYPERLINK") for d in details)
@@ -314,6 +329,6 @@ async def test_csv_export_formula_safe_and_filtered(
         assert any(d == "'-OldProject" for d in details)
 
         filtered = await client.get("/api/audit/export", params={"role": "agent"})
-        f_rows = list(csv.reader(io.StringIO(filtered.text)))
+        f_rows = list(csv.reader(io.StringIO(filtered.text.lstrip("\ufeff"))))
         assert len(f_rows) == 2
         assert f_rows[1][3] == "sam"
